@@ -175,3 +175,74 @@ class GangThreadEntry(db.Model):
             "by": self.created_by_user.username if self.created_by_user else None,
             "createdTs": created_ts(self.created_at),
         }
+
+
+# ── Mobilization ─────────────────────────────────────────────────────────────
+# One row = one gang planned for a project site: how many workers were asked
+# for, how many have reported, and when. The dashboard works out shortfall,
+# fill %, overdue and per-site totals from these rows.
+
+MOBILIZATION_STATUSES = ("Mobilized", "Partially Mobilized", "In Transit", "Pending", "Delayed")
+
+
+def auto_mobilization_status(planned, actual, planned_date, today=None):
+    """Status from the numbers: full → Mobilized, some → Partially, none and late → Delayed, else Pending."""
+    planned, actual = int(planned or 0), int(actual or 0)
+    if planned and actual >= planned:
+        return "Mobilized"
+    if actual > 0:
+        return "Partially Mobilized"
+    if planned_date and planned_date < (today or datetime.utcnow().date()):
+        return "Delayed"
+    return "Pending"
+
+
+class GangMobilization(db.Model):
+    __tablename__ = "gang_mobilizations"
+
+    id         = db.Column(db.Integer, primary_key=True)
+    gang_code  = db.Column(db.String(40), nullable=True, index=True)       # e.g. G-014; auto if blank
+    leader_id  = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)
+    trade      = db.Column(db.String(100), nullable=True)
+    contractor = db.Column(db.String(200), nullable=True)                  # labour contractor
+    site       = db.Column(db.String(200), nullable=True, index=True)      # project / site (free text, like threads)
+    origin_state = db.Column(db.String(100), nullable=True)
+    planned    = db.Column(db.Integer, nullable=False, default=0)          # planned manpower
+    actual     = db.Column(db.Integer, nullable=False, default=0)          # deployed on site
+    planned_report_date = db.Column(db.Date, nullable=True)
+    actual_report_date  = db.Column(db.Date, nullable=True)
+    status     = db.Column(db.String(30), nullable=False, default="Pending")
+    remarks    = db.Column(db.Text, nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    leader = db.relationship("GangMember", foreign_keys=[leader_id], lazy="joined")
+    created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
+
+    @property
+    def code(self):
+        return self.gang_code or f"G-{self.id:03d}"
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "gangId": self.code,
+            "gangCode": self.gang_code,
+            "leader": _mini(self.leader),
+            "gangLeader": self.leader.name if self.leader else None,
+            "trade": self.trade,
+            "contractor": self.contractor,
+            "site": self.site,
+            "originState": self.origin_state,
+            "planned": self.planned or 0,
+            "actual": self.actual or 0,
+            "plannedReportDate": self.planned_report_date.isoformat() if self.planned_report_date else None,
+            "actualReportDate": self.actual_report_date.isoformat() if self.actual_report_date else None,
+            "status": self.status,
+            "remarks": self.remarks,
+            "createdBy": self.created_by_user.username if self.created_by_user else None,
+            "updatedTs": created_ts(self.updated_at),
+            "createdTs": created_ts(self.created_at),
+        }

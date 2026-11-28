@@ -114,3 +114,49 @@ def api_thread_update(thread_id):
 @page_permission("recruitment", "EDIT")
 def api_thread_delete(thread_id):
     return ts.delete_thread(thread_id)
+
+
+# ── mobilization (planned vs deployed manpower per gang / site) ──────────────
+from . import mobilization_service as ms  # noqa: E402
+
+
+@gang_tracker_bp.route("/mobilization", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_mob_list():
+    return ms.list_mobilizations(request.args.to_dict())
+
+
+@gang_tracker_bp.route("/mobilization/options", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_mob_options():
+    return ms.mobilization_options()
+
+
+@gang_tracker_bp.route("/mobilization/<int:mid>", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_mob_get(mid):
+    return ms.get_mobilization(mid)
+
+
+@gang_tracker_bp.route("/mobilization", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_mob_create():
+    return ms.create_mobilization(request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/mobilization/<int:mid>", methods=["PUT"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_mob_update(mid):
+    return ms.update_mobilization(mid, request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/mobilization/<int:mid>", methods=["DELETE"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_mob_delete(mid):
+    return ms.delete_mobilization(mid)
