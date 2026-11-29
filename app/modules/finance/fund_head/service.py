@@ -146,10 +146,10 @@ def get_head_tree(args):
 # ══════════════════════════════════════════════════════════════════
 
 def _can_edit_fund_heads(project_code, user_id):
-    """super_admin, or fund_head.EDIT in the project (receipt / payment users may create heads, not money)."""
+    """admin / super_admin, or fund_head.EDIT in the project (receipt / payment users may create heads, not money)."""
     try:
         from flask_jwt_extended import get_jwt
-        if get_jwt().get("role") == "super_admin":
+        if get_jwt().get("role") in ("super_admin", "admin"):
             return True
     except Exception:
         pass
