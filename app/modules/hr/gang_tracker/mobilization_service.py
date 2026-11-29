@@ -8,7 +8,7 @@ from datetime import datetime
 from app.extensions import db
 from app.response import res
 from app.models.gang_tracker import (
-    GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MOBILIZATION_STATUSES,
+    GangMember, GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MOBILIZATION_STATUSES,
     auto_mobilization_status,
 )
 from .thread_service import _parse_date
@@ -34,7 +34,8 @@ def _clean(v, n=None):
 
 def list_mobilizations(params):
     q = GangMobilization.query.outerjoin(LabourGang, GangMobilization.gang_id == LabourGang.id)
-    for key, col in (("site", GangMobilization.site), ("trade", LabourGang.trade),
+    skill_col = db.func.coalesce(GangMobilization.skill, LabourGang.trade)
+    for key, col in (("site", GangMobilization.site), ("trade", LabourGang.trade), ("skill", skill_col),
                      ("status", GangMobilization.status)):
         v = (params.get(key) or "").strip()
         if v:
@@ -74,6 +75,10 @@ def _apply(m, data, user_id):
         if not t:
             raise ValueError("Conversation not found")
         m.thread = t
+    if "skill" in data:
+        m.skill = _clean(data.get("skill"), 100)
+    if not m.skill and m.gang:
+        m.skill = m.gang.trade
     if "remarks" in data:
         m.remarks = (data.get("remarks") or "").strip() or None
     if "planned" in data:
@@ -104,7 +109,7 @@ def _apply(m, data, user_id):
 
 
 # fields whose changes go into the requirement history
-_TRACKED = (("site", "Site"), ("planned", "Planned"), ("actual", "Deployed"),
+_TRACKED = (("site", "Site"), ("skill", "Skill"), ("planned", "Planned"), ("actual", "Deployed"),
             ("planned_report_date", "Planned reporting"), ("actual_report_date", "Actual reporting"),
             ("status", "Status"), ("gang_id", "Gang"))
 
@@ -132,6 +137,33 @@ def _log(m, action, before, data, user_id):
 
 
 def create_mobilization(data, user_id=None):
+    """One requirement, or a skill-wise one: `lines` = [{skill, planned, actual}] makes one row per
+    skill for the same gang, site and dates, saved together."""
+    lines = data.get("lines")
+    if lines:
+        lines = [l for l in lines if l and (str(l.get("skill") or "").strip() or l.get("planned"))]
+        if not lines:
+            return res("Add at least one skill with its planned manpower", {}, 400)
+        made = []
+        try:
+            for i, line in enumerate(lines, 1):
+                body = {**{k: v for k, v in data.items() if k != "lines"},
+                        "skill": line.get("skill"), "planned": line.get("planned"), "actual": line.get("actual")}
+                if not str(body["skill"] or "").strip():
+                    raise ValueError(f"Skill is missing on line {i}")
+                m = GangMobilization(created_by=int(user_id) if user_id else None)
+                _apply(m, body, user_id)
+                _log(m, "created", {}, body, user_id)
+                db.session.add(m)
+                db.session.flush()
+                made.append(m)
+        except ValueError as e:
+            db.session.rollback()
+            return res(str(e), {}, 400)
+        db.session.commit()
+        return res(f"Requirement added for {len(made)} skill{'s' if len(made) != 1 else ''}",
+                   [m.to_dict() for m in made], 201)
+
     m = GangMobilization(created_by=int(user_id) if user_id else None)
     try:
         _apply(m, data, user_id)
@@ -178,6 +210,8 @@ def mobilization_options():
         "statuses": list(MOBILIZATION_STATUSES),
         "sites": distinct(GangMobilization.site),
         "trades": distinct(LabourGang.trade),
+        "skills": sorted(set(distinct(GangMobilization.skill)) | set(distinct(LabourGang.trade))
+                         | set(distinct(GangMember.skill))),
         "contractors": distinct(LabourGang.contractor),
         "states": distinct(LabourGang.origin_state),
         "gangs": [{**g.mini(), "status": g.status} for g in gangs],

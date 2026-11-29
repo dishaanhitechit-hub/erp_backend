@@ -1,4 +1,4 @@
-"""requirement history, mobilization ← conversation link, member statuses Interested/Talking/Inactive
+"""requirement history, skill per requirement, mobilization ← conversation link, member statuses
 
 Revision ID: f2c6b8d4a9e1
 Revises: e7a1c3f9d2b6
@@ -38,6 +38,14 @@ def upgrade():
         SELECT id, 'created', '{}'::json, COALESCE(created_at, NOW()), created_by FROM gang_mobilizations
     """)
 
+    # requirements are skill-wise; existing rows take their gang's trade
+    op.add_column('gang_mobilizations', sa.Column('skill', sa.String(length=100), nullable=True))
+    op.create_index('ix_gang_mobilizations_skill', 'gang_mobilizations', ['skill'])
+    op.execute("""
+        UPDATE gang_mobilizations m SET skill = COALESCE(g.trade, m.trade)
+        FROM labour_gangs g WHERE g.id = m.gang_id
+    """)
+
     op.add_column('gang_mobilizations', sa.Column('thread_id', sa.Integer(), nullable=True))
     op.create_foreign_key('fk_gang_mobilizations_thread_id', 'gang_mobilizations', 'gang_threads',
                           ['thread_id'], ['id'], ondelete='SET NULL')
@@ -62,5 +70,7 @@ def downgrade():
     op.drop_index('ix_gang_mobilizations_thread_id', table_name='gang_mobilizations')
     op.drop_constraint('fk_gang_mobilizations_thread_id', 'gang_mobilizations', type_='foreignkey')
     op.drop_column('gang_mobilizations', 'thread_id')
+    op.drop_index('ix_gang_mobilizations_skill', table_name='gang_mobilizations')
+    op.drop_column('gang_mobilizations', 'skill')
     op.drop_index('ix_gang_mobilization_history_mobilization_id', table_name='gang_mobilization_history')
     op.drop_table('gang_mobilization_history')

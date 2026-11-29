@@ -266,6 +266,7 @@ class GangMobilization(db.Model):
     leader_id  = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)  # legacy, before labour_gangs
     gang_id    = db.Column(db.Integer, db.ForeignKey("labour_gangs.id", ondelete="RESTRICT"), nullable=True, index=True)
     thread_id  = db.Column(db.Integer, db.ForeignKey("gang_threads.id", ondelete="SET NULL"), nullable=True, index=True)  # conversation it came from
+    skill      = db.Column(db.String(100), nullable=True, index=True)  # skill this requirement line is for (falls back to the gang's trade)
     trade      = db.Column(db.String(100), nullable=True)
     contractor = db.Column(db.String(200), nullable=True)                  # labour contractor
     site       = db.Column(db.String(200), nullable=True, index=True)      # project / site (free text, like threads)
@@ -304,6 +305,7 @@ class GangMobilization(db.Model):
             "gangLeader": g.leader_name if g else (self.leader.name if self.leader else None),
             "leaderPhone": g.leader_phone if g else None,
             "trade": g.trade if g else self.trade,
+            "skill": self.skill or (g.trade if g else self.trade),
             "contractor": g.contractor if g else self.contractor,
             "site": self.site,
             "originState": g.origin_state if g else self.origin_state,
