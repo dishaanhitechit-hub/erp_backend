@@ -267,6 +267,7 @@ class GangMobilization(db.Model):
     gang_id    = db.Column(db.Integer, db.ForeignKey("labour_gangs.id", ondelete="RESTRICT"), nullable=True, index=True)
     thread_id  = db.Column(db.Integer, db.ForeignKey("gang_threads.id", ondelete="SET NULL"), nullable=True, index=True)  # conversation it came from
     skill      = db.Column(db.String(100), nullable=True, index=True)  # skill this requirement line is for (falls back to the gang's trade)
+    requirement_id = db.Column(db.Integer, db.ForeignKey("mob_requirements.id", ondelete="RESTRICT"), nullable=True, index=True)  # requirement this gang fills
     trade      = db.Column(db.String(100), nullable=True)
     contractor = db.Column(db.String(200), nullable=True)                  # labour contractor
     site       = db.Column(db.String(200), nullable=True, index=True)      # project / site (free text, like threads)
@@ -316,10 +317,94 @@ class GangMobilization(db.Model):
             "status": self.status,
             "remarks": self.remarks,
             "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
+            "requirementId": self.requirement_id,
+            "requirementCode": f"R-{self.requirement_id:03d}" if self.requirement_id else None,
             "createdBy": self.created_by_user.username if self.created_by_user else None,
             "updatedTs": created_ts(self.updated_at),
             "createdTs": created_ts(self.created_at),
         }
+
+
+class MobRequirement(db.Model):
+    """What a site needs: a skill, how many workers, and by when. Nothing about gangs —
+    gangs are assigned against it later (gang_mobilizations.requirement_id), and the
+    requirement shows how far those gangs fill it."""
+    __tablename__ = "mob_requirements"
+
+    id          = db.Column(db.Integer, primary_key=True)
+    site        = db.Column(db.String(200), nullable=False, index=True)
+    skill       = db.Column(db.String(100), nullable=False, index=True)
+    required    = db.Column(db.Integer, nullable=False, default=0)   # manpower needed
+    required_by = db.Column(db.Date, nullable=True)                  # when they are needed on site
+    remarks     = db.Column(db.Text, nullable=True)
+    thread_id   = db.Column(db.Integer, db.ForeignKey("gang_threads.id", ondelete="SET NULL"), nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
+    thread = db.relationship("GangThread", foreign_keys=[thread_id], lazy="joined")
+    gangs = db.relationship("GangMobilization", backref="requirement", lazy=True,
+                            foreign_keys="GangMobilization.requirement_id")
+    history = db.relationship("MobRequirementHistory", backref="requirement", lazy=True,
+                              cascade="all, delete-orphan", order_by="MobRequirementHistory.id.desc()")
+
+    @property
+    def code(self):
+        return f"R-{self.id:03d}"
+
+    def fulfilment(self):
+        assigned = sum(m.planned or 0 for m in self.gangs)
+        deployed = sum(m.actual or 0 for m in self.gangs)
+        req = self.required or 0
+        if req and deployed >= req:
+            state = "Fulfilled"
+        elif req and assigned >= req:
+            state = "Gangs assigned"
+        elif assigned:
+            state = "Partly assigned"
+        else:
+            state = "Open"
+        return {"assigned": assigned, "deployed": deployed, "unassigned": max(req - assigned, 0),
+                "short": max(req - deployed, 0), "state": state}
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "code": self.code,
+            "site": self.site,
+            "skill": self.skill,
+            "required": self.required or 0,
+            "requiredBy": self.required_by.isoformat() if self.required_by else None,
+            "remarks": self.remarks,
+            "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
+            **self.fulfilment(),
+            "gangs": [{"id": m.id, "gangId": m.code, "gangLeader": m.gang.leader_name if m.gang else None,
+                       "planned": m.planned or 0, "actual": m.actual or 0, "status": m.status} for m in self.gangs],
+            "createdBy": self.created_by_user.username if self.created_by_user else None,
+            "createdTs": created_ts(self.created_at),
+        }
+
+
+class MobRequirementHistory(db.Model):
+    """One change to a requirement (more workers, a new date…), with who, when and why."""
+    __tablename__ = "mob_requirement_history"
+
+    id             = db.Column(db.Integer, primary_key=True)
+    requirement_id = db.Column(db.Integer, db.ForeignKey("mob_requirements.id", ondelete="CASCADE"), nullable=False, index=True)
+    action         = db.Column(db.String(20), nullable=False, default="updated")
+    changes        = db.Column(db.JSON, nullable=True)
+    note           = db.Column(db.Text, nullable=True)
+    changed_at     = db.Column(db.DateTime, default=datetime.utcnow)
+    changed_by     = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    changed_by_user = db.relationship("User", foreign_keys=[changed_by], lazy=True)
+
+    def to_dict(self):
+        return {"id": self.id, "action": self.action, "changes": self.changes or {}, "note": self.note,
+                "by": self.changed_by_user.username if self.changed_by_user else None,
+                "ts": created_ts(self.changed_at)}
 
 
 class GangMobilizationHistory(db.Model):

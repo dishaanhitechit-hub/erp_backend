@@ -199,3 +199,42 @@ def api_gang_update(gid):
 @page_permission("recruitment", "EDIT")
 def api_gang_delete(gid):
     return gs.delete_gang(gid)
+
+
+# ── requirements (site · skill · manpower · by when) ─────────────────────────
+from . import requirement_service as rs  # noqa: E402
+
+
+@gang_tracker_bp.route("/mobilization/requirements", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_req_list():
+    return rs.list_requirements(request.args.to_dict())
+
+
+@gang_tracker_bp.route("/mobilization/requirements/<int:rid>", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_req_get(rid):
+    return rs.get_requirement(rid)
+
+
+@gang_tracker_bp.route("/mobilization/requirements", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_req_create():
+    return rs.create_requirements(request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/mobilization/requirements/<int:rid>", methods=["PUT"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_req_update(rid):
+    return rs.update_requirement(rid, request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/mobilization/requirements/<int:rid>", methods=["DELETE"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_req_delete(rid):
+    return rs.delete_requirement(rid)
