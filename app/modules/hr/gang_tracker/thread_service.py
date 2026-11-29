@@ -42,7 +42,7 @@ def _resolve_person(raw, user_id=None):
     if m:
         return m
     m = GangMember(name=name, mobile=(raw.get("mobile") or "").strip() or None, skill=raw.get("skill") or None,
-                   status="Follow-up", created_by=user_id)
+                   status="Talking", created_by=user_id)
     db.session.add(m)
     db.session.flush()
     return m

@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import GangMember, GangFollowupLog
+from app.models.gang_tracker import GangMember, GangFollowupLog, MEMBER_STATUSES
 
 
 def _today():
@@ -91,13 +91,15 @@ def create_member(data, user_id=None):
         except ValueError:
             pass
 
+    if data.get("status") and data["status"] not in MEMBER_STATUSES:
+        return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
     m = GangMember(
         name=name,
         skill=data.get("skill"),
         mobile=mobile or None,
         whatsapp=data.get("whatsapp"),
         location=data.get("location"),
-        status=data.get("status", "Available"),
+        status=data.get("status") or "Interested",
         site=data.get("site"),
         followup_date=followup,
         notes=data.get("notes"),
@@ -134,6 +136,8 @@ def update_member(member_id, data):
     if not m:
         return res("Member not found", {}, 404)
 
+    if data.get("status") and data["status"] not in MEMBER_STATUSES:
+        return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
     for field in ("name", "skill", "mobile", "whatsapp", "location", "status", "site", "notes"):
         if field in data:
             setattr(m, field, (data[field] or "").strip() if isinstance(data[field], str) else data[field])
@@ -179,6 +183,8 @@ def add_followup(member_id, data):
         db.session.add(log)
 
     if new_status:
+        if new_status not in MEMBER_STATUSES:
+            return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
         m.status = new_status
 
     if new_date:

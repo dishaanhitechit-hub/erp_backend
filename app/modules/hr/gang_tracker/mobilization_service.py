@@ -8,7 +8,8 @@ from datetime import datetime
 from app.extensions import db
 from app.response import res
 from app.models.gang_tracker import (
-    GangMobilization, LabourGang, MOBILIZATION_STATUSES, auto_mobilization_status,
+    GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MOBILIZATION_STATUSES,
+    auto_mobilization_status,
 )
 from .thread_service import _parse_date
 from .gang_service import apply_gang_fields, resolve_gang
@@ -55,7 +56,7 @@ def get_mobilization(mid):
     m = db.session.get(GangMobilization, mid)
     if not m:
         return res("Gang mobilization not found", {}, 404)
-    return res("ok", m.to_dict())
+    return res("ok", {**m.to_dict(), "history": [h.to_dict() for h in m.history]})
 
 
 def _apply(m, data, user_id):
@@ -68,6 +69,11 @@ def _apply(m, data, user_id):
         apply_gang_fields(m.gang, {k: v for k, v in details.items() if v not in (None, "")})
     if "site" in data:
         m.site = _clean(data.get("site"), 200)
+    if data.get("threadId"):
+        t = db.session.get(GangThread, int(data["threadId"]))
+        if not t:
+            raise ValueError("Conversation not found")
+        m.thread = t
     if "remarks" in data:
         m.remarks = (data.get("remarks") or "").strip() or None
     if "planned" in data:
@@ -83,10 +89,6 @@ def _apply(m, data, user_id):
         raise ValueError("Planned manpower is required")
     if m.gang.strength is None:
         m.gang.strength = m.planned   # a new gang's usual headcount starts as what was first planned
-    # once workers are on site, the leader shows as Deployed there in Gang Tracker
-    if m.actual and m.gang.member:
-        m.gang.member.status = "Deployed"
-        m.gang.member.site = m.site
     if not m.site:
         raise ValueError("Site is required")
 
@@ -101,6 +103,34 @@ def _apply(m, data, user_id):
         m.status = auto_mobilization_status(m.planned, m.actual, m.planned_report_date)
 
 
+# fields whose changes go into the requirement history
+_TRACKED = (("site", "Site"), ("planned", "Planned"), ("actual", "Deployed"),
+            ("planned_report_date", "Planned reporting"), ("actual_report_date", "Actual reporting"),
+            ("status", "Status"), ("gang_id", "Gang"))
+
+
+def _snapshot(m):
+    out = {}
+    for attr, label in _TRACKED:
+        v = getattr(m, attr)
+        if attr == "gang_id":
+            v = m.gang.display_code if m.gang else None
+        elif hasattr(v, "isoformat"):
+            v = v.isoformat()
+        out[label] = v
+    return out
+
+
+def _log(m, action, before, data, user_id):
+    after = _snapshot(m)
+    changes = {k: [before.get(k), v] for k, v in after.items() if before.get(k) != v}
+    note = (data.get("changeNote") or "").strip() or None
+    if action == "updated" and not changes and not note:
+        return
+    m.history.append(GangMobilizationHistory(action=action, changes=changes, note=note,
+                                             changed_by=int(user_id) if user_id else None))
+
+
 def create_mobilization(data, user_id=None):
     m = GangMobilization(created_by=int(user_id) if user_id else None)
     try:
@@ -108,6 +138,7 @@ def create_mobilization(data, user_id=None):
     except ValueError as e:
         db.session.rollback()
         return res(str(e), {}, 400)
+    _log(m, "created", {}, data, user_id)
     db.session.add(m)
     db.session.commit()
     return res("Gang mobilization added", m.to_dict(), 201)
@@ -117,11 +148,13 @@ def update_mobilization(mid, data, user_id=None):
     m = db.session.get(GangMobilization, mid)
     if not m:
         return res("Gang mobilization not found", {}, 404)
+    before = _snapshot(m)
     try:
         _apply(m, data, user_id)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), {}, 400)
+    _log(m, "updated", before, data, user_id)
     m.updated_at = datetime.utcnow()
     db.session.commit()
     return res("Gang mobilization updated", m.to_dict())

@@ -3,6 +3,11 @@ from app.extensions import db
 from datetime import datetime
 
 
+# What a gang member is to us right now. Where their gang is (mobilising / deployed)
+# is worked out from Gang Mobilization, not stored here.
+MEMBER_STATUSES = ("Interested", "Talking", "Inactive")
+
+
 class GangMember(db.Model):
     """A Gang Tracker member. A member who leads a gang is its gang leader (labour_gangs.member_id)."""
     __tablename__ = "gang_members"
@@ -14,7 +19,7 @@ class GangMember(db.Model):
     mobile   = db.Column(db.String(20), nullable=True)   # optional: names auto-registered from conversations may have no number yet
     whatsapp = db.Column(db.String(20), nullable=True)
     location = db.Column(db.String(200), nullable=True)
-    status   = db.Column(db.String(30), default="Available")   # Available / Deployed / Follow-up / Pending / Unavailable
+    status   = db.Column(db.String(30), default="Interested")  # Interested / Talking / Inactive (MEMBER_STATUSES)
     site     = db.Column(db.String(200), nullable=True)        # current site / project
     followup_date = db.Column(db.Date, nullable=True)
     notes    = db.Column(db.Text, nullable=True)
@@ -260,6 +265,7 @@ class GangMobilization(db.Model):
     gang_code  = db.Column(db.String(40), nullable=True, index=True)       # e.g. G-014; auto if blank
     leader_id  = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)  # legacy, before labour_gangs
     gang_id    = db.Column(db.Integer, db.ForeignKey("labour_gangs.id", ondelete="RESTRICT"), nullable=True, index=True)
+    thread_id  = db.Column(db.Integer, db.ForeignKey("gang_threads.id", ondelete="SET NULL"), nullable=True, index=True)  # conversation it came from
     trade      = db.Column(db.String(100), nullable=True)
     contractor = db.Column(db.String(200), nullable=True)                  # labour contractor
     site       = db.Column(db.String(200), nullable=True, index=True)      # project / site (free text, like threads)
@@ -277,6 +283,9 @@ class GangMobilization(db.Model):
 
     leader = db.relationship("GangMember", foreign_keys=[leader_id], lazy="joined")
     gang   = db.relationship("LabourGang", foreign_keys=[gang_id], lazy="joined")
+    thread = db.relationship("GangThread", foreign_keys=[thread_id], lazy="joined")
+    history = db.relationship("GangMobilizationHistory", backref="mobilization", lazy=True,
+                              cascade="all, delete-orphan", order_by="GangMobilizationHistory.id.desc()")
     created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
 
     @property
@@ -304,7 +313,34 @@ class GangMobilization(db.Model):
             "actualReportDate": self.actual_report_date.isoformat() if self.actual_report_date else None,
             "status": self.status,
             "remarks": self.remarks,
+            "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
             "createdBy": self.created_by_user.username if self.created_by_user else None,
             "updatedTs": created_ts(self.updated_at),
             "createdTs": created_ts(self.created_at),
+        }
+
+
+class GangMobilizationHistory(db.Model):
+    """One change to a requirement: the requirement moves over time (more workers asked for,
+    a new reporting date…), so every save keeps what changed, by whom and why."""
+    __tablename__ = "gang_mobilization_history"
+
+    id               = db.Column(db.Integer, primary_key=True)
+    mobilization_id  = db.Column(db.Integer, db.ForeignKey("gang_mobilizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    action           = db.Column(db.String(20), nullable=False, default="updated")   # created / updated
+    changes          = db.Column(db.JSON, nullable=True)                             # {field: [old, new]}
+    note             = db.Column(db.Text, nullable=True)                             # reason for the change
+    changed_at       = db.Column(db.DateTime, default=datetime.utcnow)
+    changed_by       = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    changed_by_user = db.relationship("User", foreign_keys=[changed_by], lazy=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "action": self.action,
+            "changes": self.changes or {},
+            "note": self.note,
+            "by": self.changed_by_user.username if self.changed_by_user else None,
+            "ts": created_ts(self.changed_at),
         }
