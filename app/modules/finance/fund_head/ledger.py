@@ -36,7 +36,7 @@ from flask import current_app, has_app_context
 from sqlalchemy import case, event, func
 
 from app.extensions import db
-from app.models.fundHead import FundHead, FundHeadEntry, FundHeadTransfer
+from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadTransfer
 
 ACTIVE_STATES = ("RESERVED", "POSTED")
 OPEN_STATUSES_PREFIX = ("Draft", "Pending", "Reback")
@@ -90,6 +90,8 @@ def source_type_of(obj):
         return "bill_payment"
     if isinstance(obj, FundHeadTransfer):
         return "fund_head_transfer"
+    if isinstance(obj, FundHeadAdjustment):
+        return "fund_head_adjustment"
     return None
 
 
@@ -118,6 +120,14 @@ def wants_for(obj, deleted=False):
             return []
         return [Want(obj.fund_head_id, _receipt_bank(obj), "OUT", amt, state,
                      obj.payment_date or date.today(), obj.project_code, obj.receipt_no)]
+
+    if st == "fund_head_adjustment":
+        amt = money(obj.amount)
+        if amt <= 0 or (obj.status or "Active") != "Active":
+            return []
+        head = obj.head or db.session.get(FundHead, obj.head_id)
+        return [Want(obj.head_id, head.bank_cash_id if head else None, obj.direction, amt, "POSTED",
+                     obj.adjustment_date or date.today(), obj.project_code, obj.adjustment_no)]
 
     # fund_head_transfer
     amt = money(obj.amount)

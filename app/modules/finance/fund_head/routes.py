@@ -119,3 +119,26 @@ def api_transfer_history(transfer_id):
 @login_required
 def api_transfer_my_status(transfer_id):
     return S.transfer_my_approval_status(transfer_id, _uid())
+
+
+# ── Manual balance adjustments ────────────────────────────────────
+@fund_head_bp.route("/adjustment/create", methods=["POST"])
+@login_required
+def api_adjustment_create():
+    """{ projectCode, headId, direction IN|OUT, amount, reason } or { projectCode, headId, setAvailable, reason }"""
+    return S.create_adjustment(_body(), _uid())
+
+
+@fund_head_bp.route("/adjustment/list", methods=["GET"])
+@login_required
+def api_adjustment_list():
+    return S.list_adjustments(request.args.to_dict())
+
+
+@fund_head_bp.route("/adjustment/delete/<int:adjustment_id>", methods=["DELETE", "POST"])
+@login_required
+def api_adjustment_delete(adjustment_id):
+    """Reverses the adjustment (kept for audit). Body / query: reason."""
+    body = _body() or {}
+    body.setdefault("reason", request.args.get("reason"))
+    return S.delete_adjustment(adjustment_id, body, _uid())

@@ -89,6 +89,7 @@ RULES = {
     # from the receipt / payment pop-up: EDIT on any of these in the projectCode sent.
     "/finance/fund-head":          (("fund_head", "receipt", "payment"), "fundHead:FundHead", None),
     "/finance/fund-head/transfer": (("fund_head",), "fundHead:FundHeadTransfer", "project_code"),
+    "/finance/fund-head/adjustment": (("fund_head",), "fundHead:FundHeadAdjustment", "project_code"),
 }
 
 # Company-wide setup writes: admin / super_admin only.

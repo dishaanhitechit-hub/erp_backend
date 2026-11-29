@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models.bankCash import BankCash
-from app.models.fundHead import FundHead, FundHeadEntry, FundHeadTransfer
+from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadTransfer
 from app.modules.work_flow import (
     create_history, get_approval_steps, get_first_approver, get_gap_level, get_history,
     get_my_approval_status, get_next_approver, is_creator, is_current_approver,
@@ -31,7 +31,8 @@ from app.utils.date_utils import created_ts
 from .ledger import FundHeadError, fmt_inr, head_balances, loan_outstanding, money, problem_for
 
 MODULE = "fund_head"
-SOURCE_LABELS = {"sale_receipt": "Sale Receipt", "bill_payment": "Bill Payment", "fund_head_transfer": "Head Transfer"}
+SOURCE_LABELS = {"sale_receipt": "Sale Receipt", "bill_payment": "Bill Payment",
+                 "fund_head_transfer": "Head Transfer", "fund_head_adjustment": "Manual Adjustment"}
 
 
 def _f(d):
@@ -144,6 +145,18 @@ def get_head_tree(args):
 # 2. CREATE / EDIT / DELETE HEAD
 # ══════════════════════════════════════════════════════════════════
 
+def _can_edit_fund_heads(project_code, user_id):
+    """super_admin, or fund_head.EDIT in the project (receipt / payment users may create heads, not money)."""
+    try:
+        from flask_jwt_extended import get_jwt
+        if get_jwt().get("role") == "super_admin":
+            return True
+    except Exception:
+        pass
+    from app.middleware.project_guard import _user_has_edit
+    return bool(user_id) and _user_has_edit(project_code, int(user_id), ("fund_head",))
+
+
 def _sibling_name_taken(name, parent_id, bank_cash_id, is_shared, exclude_id=None):
     q = FundHead.query.filter(func.lower(FundHead.head_name) == name.lower())
     q = q.filter(FundHead.parent_id == parent_id) if parent_id else q.filter(FundHead.parent_id.is_(None))
@@ -181,13 +194,32 @@ def create_head(data, user_id):
         if _sibling_name_taken(name, int(parent_id) if parent_id else None, bank_cash_id, is_shared):
             return res(f"A head named '{name}' already exists at this level", [], 409)
 
+        opening = money(data.get("openingBalance"))
+        if opening < 0:
+            return res("Opening balance cannot be negative", [], 400)
+        project_code = (data.get("projectCode") or "").strip()
+        if opening > 0 and not project_code:
+            return res("projectCode required for an opening balance", [], 400)
+        if opening > 0 and not _can_edit_fund_heads(project_code, user_id):
+            return res("Only users with edit permission on Fund Heads can put an opening balance", [], 403)
+
         h = FundHead(head_name=name, parent_id=int(parent_id) if parent_id else None,
                      bank_cash_id=bank_cash_id, is_shared=is_shared,
                      remarks=data.get("remarks"), status="Active", created_by=user_id, updated_by=user_id)
         db.session.add(h)
+        if opening > 0:
+            db.session.flush()
+            db.session.add(FundHeadAdjustment(
+                adjustment_no=_next_adjustment_no(), adjustment_date=date.today(), head_id=h.id,
+                project_code=project_code, direction="IN", amount=opening, is_opening=True,
+                reason=(data.get("openingReason") or "Opening balance").strip() or "Opening balance",
+                status="Active", created_by=user_id, updated_by=user_id))
         db.session.commit()
         return res("Fund head created", {"id": h.id, "headName": h.head_name, "path": h.path(),
                                          "bankCashId": h.bank_cash_id, "isShared": h.is_shared}, 201)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -619,4 +651,121 @@ def get_loans(args):
         rows.sort(key=lambda r: -r["outstanding"])
         return res("Loans between heads fetched", rows, 200)
     except Exception as e:
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 6. MANUAL BALANCE ADJUSTMENTS (opening balance / correction)
+# ══════════════════════════════════════════════════════════════════
+
+def _next_adjustment_no():
+    last = db.session.query(FundHeadAdjustment.adjustment_no).order_by(FundHeadAdjustment.id.desc()).first()
+    n = int(last[0][3:]) if last and last[0] and last[0][3:].isdigit() else 0
+    return f"FHA{n + 1:05d}"
+
+
+def _adjustment_json(a):
+    return {
+        "id": a.id, "adjustmentNo": a.adjustment_no, "adjustmentDate": _fmt_date(a.adjustment_date),
+        "headId": a.head_id, "head": a.head.path() if a.head else None, "projectCode": a.project_code,
+        "direction": a.direction, "amount": _f(a.amount), "reason": a.reason, "isOpening": bool(a.is_opening),
+        "status": a.status, "reversalReason": a.reversal_reason, "reversedAt": _fmt_date(a.reversed_at),
+        "createdBy": a.creator.username if a.creator else None, "createdTs": created_ts(a.created_at),
+    }
+
+
+def create_adjustment(data, user_id):
+    """
+    { projectCode, headId, direction IN|OUT, amount, reason }  — or
+    { projectCode, headId, setAvailable, reason }  sets the head's available
+    money to that figure (the difference is posted as IN or OUT).
+    """
+    try:
+        project_code = (data.get("projectCode") or "").strip()
+        if not project_code:
+            return res("projectCode required", [], 400)
+        reason = (data.get("reason") or "").strip()
+        if not reason:
+            return res("reason required", [], 400)
+        head = FundHead.query.get(int(data.get("headId") or 0))
+        if not head:
+            return res("Fund head not found", [], 404)
+        if head.status != "Active":
+            return res(f"Fund head '{head.path()}' is inactive", [], 400)
+
+        if data.get("setAvailable") not in (None, ""):
+            target = money(data.get("setAvailable"))
+            if target < 0:
+                return res("Available balance cannot be negative", [], 400)
+            now = head_balances([head.id])[head.id]["available"]
+            diff = target - now
+            if diff == 0:
+                return res(f"'{head.path()}' already has {fmt_inr(target)} available — nothing to adjust", [], 400)
+            direction, amount = ("IN", diff) if diff > 0 else ("OUT", -diff)
+        else:
+            direction = (data.get("direction") or "").upper()
+            amount = money(data.get("amount"))
+            if direction not in ("IN", "OUT"):
+                return res("direction must be IN (add) or OUT (reduce)", [], 400)
+            if amount <= 0:
+                return res("Amount must be more than zero", [], 400)
+
+        a = FundHeadAdjustment(adjustment_no=_next_adjustment_no(),
+                               adjustment_date=_parse_date(data.get("adjustmentDate")) or date.today(),
+                               head_id=head.id, project_code=project_code, direction=direction, amount=amount,
+                               reason=reason, status="Active", created_by=user_id, updated_by=user_id)
+        a.head = head
+        problem = problem_for(a)
+        if problem:
+            return res(problem, [], 400)
+        db.session.add(a)
+        db.session.commit()
+        return res("Balance adjusted", _adjustment_json(a), 201)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
+
+
+def list_adjustments(args):
+    try:
+        q = FundHeadAdjustment.query
+        if args.get("headId"):
+            q = q.filter(FundHeadAdjustment.head_id == int(args["headId"]))
+        if args.get("bankCashId"):
+            bid = int(args["bankCashId"])
+            q = q.join(FundHead, FundHead.id == FundHeadAdjustment.head_id).filter(
+                db.or_(FundHead.bank_cash_id == bid, FundHead.is_shared.is_(True)))
+        if args.get("status"):
+            q = q.filter(FundHeadAdjustment.status == args["status"])
+        rows = q.order_by(FundHeadAdjustment.id.desc()).all()
+        return res("Adjustments fetched", [_adjustment_json(a) for a in rows], 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+def delete_adjustment(adjustment_id, data, user_id):
+    """'Delete' = reverse: status Reversed, the head gets the opposite entry. Record kept for audit."""
+    try:
+        a = FundHeadAdjustment.query.get(adjustment_id)
+        if not a:
+            return res("Adjustment not found", [], 404)
+        if a.status == "Reversed":
+            return res("Adjustment is already deleted (reversed)", [], 409)
+        a.status, a.reversed_by, a.reversed_at = "Reversed", user_id, datetime.utcnow()
+        a.reversal_reason = (data.get("reason") or "").strip() or "Deleted"
+        a.updated_by = user_id
+        problem = problem_for(a)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
+        db.session.commit()
+        return res("Adjustment deleted (reversed)", _adjustment_json(a), 200)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except Exception as e:
+        db.session.rollback()
         return res(str(e), [], 500)

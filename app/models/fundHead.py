@@ -140,3 +140,43 @@ class FundHeadTransfer(db.Model):
         db.CheckConstraint("from_head_id <> to_head_id", name="ck_fund_transfer_two_heads"),
         db.CheckConstraint("transfer_type IN ('LOAN', 'REPAYMENT', 'TRANSFER')", name="ck_fund_transfer_type"),
     )
+
+
+class FundHeadAdjustment(db.Model):
+    """
+    Manual balance adjustment of one head (opening balance, correction).
+    Active → a POSTED entry (IN adds money, OUT takes it out).
+    'Deleting' an adjustment reverses it (status Reversed) — the record and
+    both entries stay for audit; an OUT cannot exceed what the head has, and
+    reversing an IN whose money is already spent is blocked.
+    """
+    __tablename__ = "fund_head_adjustments"
+
+    id              = db.Column(db.Integer, primary_key=True)
+    adjustment_no   = db.Column(db.String(50), unique=True, nullable=False)
+    adjustment_date = db.Column(db.Date, nullable=False)
+    head_id         = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False, index=True)
+    project_code    = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    direction       = db.Column(db.String(3), nullable=False)          # IN / OUT
+    amount          = db.Column(db.Numeric(14, 2), nullable=False)
+    reason          = db.Column(db.Text, nullable=False)
+    is_opening      = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text("false"))
+
+    status          = db.Column(db.String(20), nullable=False, default="Active", server_default="Active")
+    reversed_by     = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    reversed_at     = db.Column(db.DateTime, nullable=True)
+    reversal_reason = db.Column(db.Text, nullable=True)
+
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    head    = db.relationship("FundHead", foreign_keys=[head_id])
+    creator = db.relationship("User", foreign_keys=[created_by])
+
+    __table_args__ = (
+        db.CheckConstraint("amount > 0", name="ck_fund_adj_positive"),
+        db.CheckConstraint("direction IN ('IN', 'OUT')", name="ck_fund_adj_direction"),
+        db.CheckConstraint("status IN ('Active', 'Reversed')", name="ck_fund_adj_status"),
+    )
