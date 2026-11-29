@@ -21,6 +21,9 @@ class Config:
     #                              to PgBouncer per request and closes it (NullPool),
     #                              so there is no pool on top of a pool.
     # See deploy/pgbouncer/README.md.
+    # Fund Heads: when on, every Sale Receipt and Bill Payment must pick a fund head
+    # (off until the receipt / payment screens show the head pop-up).
+    FUND_HEAD_REQUIRED = (os.getenv("FUND_HEAD_REQUIRED") or "").strip().lower() in ("1", "true", "yes", "on")
     DB_POOL_MODE = (os.getenv("DB_POOL_MODE") or "app").strip().lower()
     if DB_POOL_MODE == "pgbouncer":
         from sqlalchemy.pool import NullPool

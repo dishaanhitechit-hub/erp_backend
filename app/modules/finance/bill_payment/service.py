@@ -16,6 +16,7 @@ from app.models.journalEntry import JournalEntryMaster, JournalEntryLine
 from app.models.journalVoucher import PettyCashJournalVoucher
 from app.models.paymentRequest import PaymentRequestMaster
 from app.response import res
+from app.modules.finance.fund_head.ledger import FundHeadError, problem_for as fund_problem_for
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -375,6 +376,8 @@ def _build_advance_detail_payload(r):
         "cashAcName":          r.cash_account.bank_holder_name    if r.cash_account else None,
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
+        "fundHeadId":          r.fund_head_id,
+        "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
         "utrVoucherNo":        r.utr_voucher_no,
@@ -539,6 +542,8 @@ def _build_detail_payload(r):
         "cashAcName":          r.cash_account.bank_holder_name    if r.cash_account else None,
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
+        "fundHeadId":          r.fund_head_id,
+        "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
         "utrVoucherNo":        r.utr_voucher_no,
@@ -646,6 +651,8 @@ def _build_voucher_detail_payload(r):
         "cashAcName":          r.cash_account.bank_holder_name    if r.cash_account else None,
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
+        "fundHeadId":          r.fund_head_id,
+        "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
         "utrVoucherNo":        r.utr_voucher_no,
@@ -1351,7 +1358,11 @@ def _create_voucher_payment(data, user_id, project_code):
             current_level   = 0,
             locked          = False,
             created_by      = user_id,
+            fund_head_id    = data.get("fundHeadId") or None,
         )
+        problem = fund_problem_for(r)
+        if problem:
+            return res(problem, [], 400)
         db.session.add(r)
         db.session.flush()
 
@@ -1373,6 +1384,12 @@ def _create_voucher_payment(data, user_id, project_code):
             "receiptNo":   r.receipt_no,
             "receiptUuid": r.receipt_uuid,
         }, 201)
+
+    except FundHeadError as e:
+
+        db.session.rollback()
+
+        return res(str(e), [], 400)
 
     except Exception as e:
         db.session.rollback()
@@ -1421,7 +1438,11 @@ def _create_advance_payment(data, user_id, project_code):
             current_level   = 0,
             locked          = False,
             created_by      = user_id,
+            fund_head_id    = data.get("fundHeadId") or None,
         )
+        problem = fund_problem_for(r)
+        if problem:
+            return res(problem, [], 400)
         db.session.add(r)
         db.session.flush()
         db.session.commit()
@@ -1431,6 +1452,9 @@ def _create_advance_payment(data, user_id, project_code):
             "receiptUuid": r.receipt_uuid,
         }, 201)
     except ValueError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except FundHeadError as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -1542,7 +1566,11 @@ def create_bill_payment_receipt(data, user_id):
             current_level   = 0,
             locked          = False,
             created_by      = user_id,
+            fund_head_id    = data.get("fundHeadId") or None,
         )
+        problem = fund_problem_for(r)
+        if problem:
+            return res(problem, [], 400)
         db.session.add(r)
         db.session.flush()
 
@@ -1579,6 +1607,12 @@ def create_bill_payment_receipt(data, user_id):
             "receiptNo":   r.receipt_no,
             "receiptUuid": r.receipt_uuid,
         }, 201)
+
+    except FundHeadError as e:
+
+        db.session.rollback()
+
+        return res(str(e), [], 400)
 
     except Exception as e:
         db.session.rollback()
@@ -1796,13 +1830,25 @@ def edit_bill_payment_receipt(receipt_id, data, user_id):
 
         if r.workflow_status == "Reback":
             r.correction_sent_at = None
+        if "fundHeadId" in data:
+            r.fund_head_id = data.get("fundHeadId") or None
 
         r.updated_by = user_id
         r.updated_at = datetime.utcnow()
 
+        problem = fund_problem_for(r)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
         db.session.commit()
 
         return res("Bill payment receipt updated", {"id": r.id, "receiptNo": r.receipt_no}, 200)
+
+    except FundHeadError as e:
+
+        db.session.rollback()
+
+        return res(str(e), [], 400)
 
     except Exception as e:
         db.session.rollback()
@@ -1843,11 +1889,20 @@ def _edit_advance_payment(r, data, user_id):
         _clear_receipt_rows(r)   # amount only — bill rows come from Advance Adjustments
         if r.workflow_status == "Reback":
             r.correction_sent_at = None
+        if "fundHeadId" in data:
+            r.fund_head_id = data.get("fundHeadId") or None
         r.updated_by = user_id
         r.updated_at = datetime.utcnow()
+        problem = fund_problem_for(r)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
         db.session.commit()
         return res("Advance payment updated", {"id": r.id, "receiptNo": r.receipt_no}, 200)
     except ValueError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except FundHeadError as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -1930,6 +1985,9 @@ def submit_bill_payment(receipt_id, user_id):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -2031,6 +2089,9 @@ def approve_bill_payment(receipt_id, approved_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -2090,6 +2151,9 @@ def reback_bill_payment(receipt_id, reback_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -2151,6 +2215,9 @@ def reject_bill_payment(receipt_id, rejected_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -2229,6 +2296,9 @@ def delete_bill_payment(receipt_id):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -2402,6 +2472,9 @@ def get_bill_payments_on_bill(data):
             "balanceAmount":   round(max(bill_amount - paid - adv_total - in_prog, 0), 2),
             "payments":        rows,
         }, 200)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)

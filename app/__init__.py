@@ -247,6 +247,10 @@ def create_app():
     app.register_blueprint(bill_payment_bp, url_prefix="/finance/bill-payment")
     from .modules.finance.advance_adjustment.routes import advance_adjustment_bp
     app.register_blueprint(advance_adjustment_bp, url_prefix="/finance/advance-adjustment")
+    from .modules.finance.fund_head.routes import fund_head_bp
+    app.register_blueprint(fund_head_bp, url_prefix="/finance/fund-head")
+    from .modules.finance.fund_head.ledger import register_listeners as _fund_head_listeners
+    _fund_head_listeners()   # keeps fund-head balances in step with receipts / payments / transfers
 
     from .models import billPaymentReceipt  # noqa — registers BillPaymentReceiptMaster, BillPaymentReceiptItem, BillPaymentReceiptGst with Alembic
 

@@ -58,6 +58,7 @@ BULK_MODULES = {
     "payment_voucher":      {"label": "Payment Voucher",            "prefix": "/finance/payment-voucher"},
     "bill_payment":         {"label": "Bill Payment",               "prefix": "/finance/bill-payment"},
     "contra_entry":         {"label": "Contra Entry",               "prefix": "/finance/contra-entry"},
+    "fund_head_transfer":   {"label": "Fund Head Transfer",         "prefix": "/finance/fund-head/transfer"},
     "journal_entry":        {"label": "Journal Entry",              "prefix": "/finance/journal-entry"},
     "journal_voucher":      {"label": "Journal Voucher",            "prefix": "/finance/journal-entry/journal-voucher"},
     "petty_cash_budget":    {"label": "Petty Cash Budget",          "prefix": "/finance/petty-cash/budget"},

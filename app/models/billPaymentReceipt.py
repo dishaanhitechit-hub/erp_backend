@@ -52,6 +52,8 @@ class BillPaymentReceiptMaster(db.Model):
     payment_mode    = db.Column(db.String(10),  nullable=True)   # Cash / Bank
     cash_ac_id      = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
     bank_ac_id      = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
+    # Fund Head the money goes into (receipt) / comes out of (payment) — see models/fundHead.py
+    fund_head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=True)
     utr_voucher_no  = db.Column(db.String(200), nullable=True)
     payment_remarks = db.Column(db.Text,        nullable=True)
 
@@ -89,6 +91,7 @@ class BillPaymentReceiptMaster(db.Model):
     vendor        = db.relationship("Vendor",            backref="bill_payment_receipts")
     cash_account  = db.relationship("BankCash", foreign_keys=[cash_ac_id])
     bank_account  = db.relationship("BankCash", foreign_keys=[bank_ac_id])
+    fund_head    = db.relationship("FundHead", foreign_keys=[fund_head_id])
 
     items     = db.relationship("BillPaymentReceiptItem", backref="receipt", cascade="all,delete-orphan", order_by="BillPaymentReceiptItem.sl_no")
     gst_lines = db.relationship("BillPaymentReceiptGst",  backref="receipt", cascade="all,delete-orphan", order_by="BillPaymentReceiptGst.id")

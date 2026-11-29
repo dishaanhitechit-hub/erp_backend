@@ -1,0 +1,142 @@
+"""
+Fund Heads — how the money in each Bank / Cash account is earmarked.
+
+  FundHead          a tree (head → sub-head → grandchild …). A root head sits
+                    under one Bank/Cash account, or is SHARED (usable from
+                    every bank / cash account). Children inherit the root's
+                    bank and shared flag.
+  FundHeadEntry     append-only money movements of a head:
+                      IN  — a Sale Receipt (or an approved transfer) adds money
+                      OUT — a Bill Payment (or a transfer) takes money out
+                    state RESERVED (payment saved / pending), POSTED (final),
+                    RELEASED (reservation dropped). A POSTED entry is never
+                    changed or deleted: it is reversed by an opposite entry.
+  FundHeadTransfer  Loan / Repayment / Transfer of balance between two heads,
+                    with the usual level-wise (L1/L2…) approval.
+
+Balance of a head (its own money, children not included):
+    posted    = POSTED IN − POSTED OUT
+    reserved  = RESERVED OUT
+    available = posted − reserved
+Entries are written by app/modules/finance/fund_head/ledger.py only.
+"""
+from datetime import datetime
+
+from app.extensions import db
+
+
+class FundHead(db.Model):
+    __tablename__ = "fund_heads"
+
+    id           = db.Column(db.Integer, primary_key=True)
+    head_name    = db.Column(db.String(150), nullable=False)
+    parent_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=True, index=True)
+    # NULL only for a shared head
+    bank_cash_id = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True, index=True)
+    is_shared    = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text("false"))
+    remarks      = db.Column(db.Text, nullable=True)
+    status       = db.Column(db.String(20), nullable=False, default="Active", server_default="Active")
+
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    parent    = db.relationship("FundHead", remote_side=[id], backref="children")
+    bank_cash = db.relationship("BankCash", foreign_keys=[bank_cash_id])
+    creator   = db.relationship("User", foreign_keys=[created_by])
+
+    __table_args__ = (
+        db.CheckConstraint("is_shared OR bank_cash_id IS NOT NULL", name="ck_fund_head_bank_or_shared"),
+    )
+
+    def path(self):
+        names, node, seen = [], self, set()
+        while node is not None and node.id not in seen:
+            seen.add(node.id)
+            names.append(node.head_name)
+            node = node.parent
+        return " › ".join(reversed(names))
+
+    def usable_from(self, bank_cash_id):
+        return bool(self.is_shared) or (bank_cash_id is not None and self.bank_cash_id == int(bank_cash_id))
+
+
+class FundHeadEntry(db.Model):
+    __tablename__ = "fund_head_entries"
+
+    id           = db.Column(db.Integer, primary_key=True)
+    head_id      = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False, index=True)
+    bank_cash_id = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
+    entry_date   = db.Column(db.Date, nullable=False)
+    direction    = db.Column(db.String(3), nullable=False)          # IN / OUT
+    amount       = db.Column(db.Numeric(14, 2), nullable=False)
+    state        = db.Column(db.String(10), nullable=False)          # RESERVED / POSTED / RELEASED
+
+    source_type  = db.Column(db.String(40), nullable=False)          # sale_receipt / bill_payment / fund_head_transfer
+    source_id    = db.Column(db.Integer, nullable=False)
+    source_no    = db.Column(db.String(100), nullable=True)
+    project_code = db.Column(db.String(50), nullable=True)
+
+    reverses_entry_id = db.Column(db.Integer, db.ForeignKey("fund_head_entries.id"), nullable=True)
+    is_reversed  = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text("false"))
+    remarks      = db.Column(db.Text, nullable=True)
+
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    head = db.relationship("FundHead", foreign_keys=[head_id])
+
+    __table_args__ = (
+        db.CheckConstraint("amount > 0", name="ck_fund_entry_positive"),
+        db.CheckConstraint("direction IN ('IN', 'OUT')", name="ck_fund_entry_direction"),
+        db.CheckConstraint("state IN ('RESERVED', 'POSTED', 'RELEASED')", name="ck_fund_entry_state"),
+        db.Index("ix_fund_entry_source", "source_type", "source_id"),
+    )
+
+
+class FundHeadTransfer(db.Model):
+    __tablename__ = "fund_head_transfers"
+
+    id            = db.Column(db.Integer, primary_key=True)
+    transfer_no   = db.Column(db.String(50), unique=True, nullable=False)
+    transfer_uuid = db.Column(db.String(36), unique=True, nullable=True)
+    transfer_date = db.Column(db.Date, nullable=False)
+    project_code  = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+
+    # LOAN: from-head lends to to-head (to-head now owes from-head)
+    # REPAYMENT: to-head pays back what it owes … see service for direction
+    # TRANSFER: plain move, nothing owed
+    transfer_type = db.Column(db.String(12), nullable=False, default="LOAN")
+    from_head_id  = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False)
+    to_head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False)
+    amount        = db.Column(db.Numeric(14, 2), nullable=False)
+    reason        = db.Column(db.Text, nullable=True)
+
+    workflow_status    = db.Column(db.String(30), default="Draft")
+    current_level      = db.Column(db.Integer, default=0)
+    locked             = db.Column(db.Boolean, default=False)
+    status             = db.Column(db.String(20), default="Active")
+    submitted_by       = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    submitted_at       = db.Column(db.DateTime, nullable=True)
+    approved_by        = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    final_approved_at  = db.Column(db.DateTime, nullable=True)
+    rejected_by        = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    rejected_at        = db.Column(db.DateTime, nullable=True)
+    correction_sent_at = db.Column(db.DateTime, nullable=True)
+
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    from_head = db.relationship("FundHead", foreign_keys=[from_head_id])
+    to_head   = db.relationship("FundHead", foreign_keys=[to_head_id])
+    creator   = db.relationship("User", foreign_keys=[created_by])
+
+    __table_args__ = (
+        db.CheckConstraint("amount > 0", name="ck_fund_transfer_positive"),
+        db.CheckConstraint("from_head_id <> to_head_id", name="ck_fund_transfer_two_heads"),
+        db.CheckConstraint("transfer_type IN ('LOAN', 'REPAYMENT', 'TRANSFER')", name="ck_fund_transfer_type"),
+    )

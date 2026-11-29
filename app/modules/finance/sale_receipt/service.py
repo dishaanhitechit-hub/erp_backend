@@ -1,4 +1,5 @@
 from app.utils.date_utils import created_ts
+from app.modules.finance.fund_head.ledger import FundHeadError, problem_for as fund_problem_for
 from decimal import Decimal
 from app.extensions import db
 from datetime import datetime, date
@@ -87,8 +88,12 @@ def create_sale_receipt(data, user_id):
             utr_voucher_no  = data.get("utrVoucherNo"),
             payment_remarks = data.get("paymentRemarks"),
             total_amount    = Decimal(str(data.get("totalAmount") or 0)),
+            fund_head_id    = data.get("fundHeadId") or None,
             created_by      = user_id,
         )
+        problem = fund_problem_for(receipt)
+        if problem:
+            return res(problem, [], 400)
         db.session.add(receipt)
         db.session.commit()
 
@@ -98,6 +103,9 @@ def create_sale_receipt(data, user_id):
             "receiptUuid": receipt.receipt_uuid,
         }, 201)
 
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -136,6 +144,7 @@ def get_sale_receipt_list(data):
                 "utrVoucherNo":   r.utr_voucher_no,
                 "paymentMode":    r.payment_mode,
                 "totalAmount":    float(r.total_amount or 0),
+                "fundHead":       r.fund_head.path() if r.fund_head else None,
                 "billingCount":   len(r.billings),
                 "createdBy":      r.creator.username if r.creator else None,
                 "createdAt":      _fmt_date(r.created_at),
@@ -193,6 +202,8 @@ def get_sale_receipt_details(receipt_id):
             "utrVoucherNo":   receipt.utr_voucher_no,
             "paymentRemarks": receipt.payment_remarks,
             "totalAmount":    float(receipt.total_amount or 0),
+            "fundHeadId":     receipt.fund_head_id,
+            "fundHead":       receipt.fund_head.path() if receipt.fund_head else None,
             "createdBy":      receipt.creator.username if receipt.creator else None,
             "createdAt":      _fmt_date(receipt.created_at),
             "billings":       billings,
@@ -227,13 +238,22 @@ def edit_sale_receipt(receipt_id, data, user_id):
 
         if data.get("totalAmount") is not None:
             receipt.total_amount = Decimal(str(data.get("totalAmount") or 0))
+        if "fundHeadId" in data:
+            receipt.fund_head_id = data.get("fundHeadId") or None
 
         receipt.updated_by = user_id
         receipt.updated_at = datetime.utcnow()
 
+        problem = fund_problem_for(receipt)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
         db.session.commit()
         return res("Sale receipt updated", {"id": receipt.id, "receiptNo": receipt.receipt_no}, 200)
 
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -254,13 +274,20 @@ def delete_sale_receipt(receipt_id, user_id):
             return res("Cannot delete: receipt has active child billings", [], 400)
 
         db.session.delete(receipt)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except FundHeadError as e:      # money of this receipt already spent from its head
+            db.session.rollback()
+            return res(str(e), [], 400)
 
         from app.modules.delete_manager.service import auto_complete_check
         auto_complete_check("SALE_RECEIPT", receipt_id)
 
         return res("Sale receipt deleted", {}, 200)
 
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)

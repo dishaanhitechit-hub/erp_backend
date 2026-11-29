@@ -21,6 +21,8 @@ class SaleReceiptMaster(db.Model):
     payment_mode    = db.Column(db.String(10),   nullable=True)
     cash_ac_id      = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
     bank_ac_id      = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
+    # Fund Head the money goes into (receipt) / comes out of (payment) — see models/fundHead.py
+    fund_head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=True)
     utr_voucher_no  = db.Column(db.String(200),  nullable=True)
     payment_remarks = db.Column(db.Text,         nullable=True)
 
@@ -34,6 +36,7 @@ class SaleReceiptMaster(db.Model):
     project      = db.relationship("Project",  backref="sale_receipts")
     cash_account = db.relationship("BankCash", foreign_keys=[cash_ac_id])
     bank_account = db.relationship("BankCash", foreign_keys=[bank_ac_id])
+    fund_head    = db.relationship("FundHead", foreign_keys=[fund_head_id])
     creator      = db.relationship("User", foreign_keys=[created_by])
     updater      = db.relationship("User", foreign_keys=[updated_by])
     billings     = db.relationship(

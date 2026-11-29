@@ -85,6 +85,10 @@ RULES = {
     "/finance/petty-cash/budget":         (("petty_cash",), "pettyCashBudget:PettyCashBudget", "project_code"),
     "/finance/petty-cash/docket-voucher": (("petty_cash",), "pettyCashDocketVoucher:PettyCashDocketVoucher", "project_code"),
     "/finance/accounting/opening-balance": (("accounting_opening_balance",), "accounting:AccountingLedger", "project_code"),
+    # Fund heads are company-level (under a bank / cash account) but are created
+    # from the receipt / payment pop-up: EDIT on any of these in the projectCode sent.
+    "/finance/fund-head":          (("fund_head", "receipt", "payment"), "fundHead:FundHead", None),
+    "/finance/fund-head/transfer": (("fund_head",), "fundHead:FundHeadTransfer", "project_code"),
 }
 
 # Company-wide setup writes: admin / super_admin only.
@@ -136,7 +140,7 @@ def _record_id():
 
 def _resolve_project_code(prefix, model_ref, attr):
     rec_id = _record_id()
-    if rec_id is not None:
+    if rec_id is not None and attr:
         Model = _model(model_ref)
         rec = Model.query.get(rec_id)
         if rec is None:

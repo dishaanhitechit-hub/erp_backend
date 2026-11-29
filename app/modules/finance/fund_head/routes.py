@@ -1,0 +1,121 @@
+from flask import Blueprint, g, request
+
+from app.middleware.auth_middleware import login_required
+
+from . import service as S
+
+fund_head_bp = Blueprint("fund_head", __name__)
+
+
+def _uid():
+    return g.current_user.get("id") if hasattr(g, "current_user") else None
+
+
+def _body():
+    return request.get_json(silent=True) or {}
+
+
+# ── Heads ─────────────────────────────────────────────────────────
+@fund_head_bp.route("/tree", methods=["GET"])
+@login_required
+def api_tree():
+    """?bankCashId=&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
+    return S.get_head_tree(request.args.to_dict())
+
+
+@fund_head_bp.route("/create", methods=["POST"])
+@login_required
+def api_create_head():
+    return S.create_head(_body(), _uid())
+
+
+@fund_head_bp.route("/edit/<int:head_id>", methods=["PUT"])
+@login_required
+def api_edit_head(head_id):
+    return S.edit_head(head_id, _body(), _uid())
+
+
+@fund_head_bp.route("/delete/<int:head_id>", methods=["DELETE"])
+@login_required
+def api_delete_head(head_id):
+    return S.delete_head(head_id, _uid())
+
+
+@fund_head_bp.route("/<int:head_id>/statement", methods=["GET"])
+@login_required
+def api_statement(head_id):
+    return S.get_head_statement(head_id, request.args.to_dict())
+
+
+@fund_head_bp.route("/loans", methods=["GET"])
+@login_required
+def api_loans():
+    return S.get_loans(request.args.to_dict())
+
+
+# ── Transfers (loan / repayment / transfer) ───────────────────────
+@fund_head_bp.route("/transfer/create", methods=["POST"])
+@login_required
+def api_transfer_create():
+    return S.create_transfer(_body(), _uid())
+
+
+@fund_head_bp.route("/transfer/list", methods=["GET"])
+@login_required
+def api_transfer_list():
+    return S.list_transfers(request.args.to_dict(), _uid())
+
+
+@fund_head_bp.route("/transfer/<int:transfer_id>", methods=["GET"])
+@login_required
+def api_transfer_get(transfer_id):
+    return S.get_transfer(transfer_id)
+
+
+@fund_head_bp.route("/transfer/edit/<int:transfer_id>", methods=["PUT"])
+@login_required
+def api_transfer_edit(transfer_id):
+    return S.edit_transfer(transfer_id, _body(), _uid())
+
+
+@fund_head_bp.route("/transfer/submit/<int:transfer_id>", methods=["POST"])
+@login_required
+def api_transfer_submit(transfer_id):
+    return S.submit_transfer(transfer_id, _uid())
+
+
+@fund_head_bp.route("/transfer/approve/<int:transfer_id>", methods=["POST"])
+@login_required
+def api_transfer_approve(transfer_id):
+    return S.approve_transfer(transfer_id, _uid(), _body().get("comments"))
+
+
+@fund_head_bp.route("/transfer/reback/<int:transfer_id>", methods=["POST"])
+@login_required
+def api_transfer_reback(transfer_id):
+    return S.reback_transfer(transfer_id, _uid(), _body().get("comments"))
+
+
+@fund_head_bp.route("/transfer/reject/<int:transfer_id>", methods=["POST"])
+@login_required
+def api_transfer_reject(transfer_id):
+    return S.reject_transfer(transfer_id, _uid(), _body().get("comments"))
+
+
+@fund_head_bp.route("/transfer/delete/<int:transfer_id>", methods=["DELETE"])
+@login_required
+def api_transfer_delete(transfer_id):
+    return S.delete_transfer(transfer_id, _uid())
+
+
+@fund_head_bp.route("/transfer/<int:transfer_id>/history", methods=["GET"])
+@login_required
+def api_transfer_history(transfer_id):
+    return S.transfer_history(transfer_id)
+
+
+@fund_head_bp.route("/transfer/my-approval-status/<int:transfer_id>", methods=["GET"])
+@fund_head_bp.route("/transfer/<int:transfer_id>/my-approval-status", methods=["GET"])
+@login_required
+def api_transfer_my_status(transfer_id):
+    return S.transfer_my_approval_status(transfer_id, _uid())
