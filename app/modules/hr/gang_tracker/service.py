@@ -33,10 +33,13 @@ def list_members(params):
 
     members = q.order_by(GangMember.name).all()
     talks = _open_talks_by_member()
+    from .gang_service import mobilization_by_member
+    mob = mobilization_by_member()
     rows = []
     for m in members:
         d = m.to_dict()
         d["talks"] = talks.get(m.id, {"open": 0})
+        d["mobilization"] = mob.get(m.id)
         rows.append(d)
     return res("ok", rows)
 

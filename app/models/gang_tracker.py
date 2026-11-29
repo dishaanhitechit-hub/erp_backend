@@ -4,6 +4,7 @@ from datetime import datetime
 
 
 class GangMember(db.Model):
+    """A Gang Tracker member. A member who leads a gang is its gang leader (labour_gangs.member_id)."""
     __tablename__ = "gang_members"
 
     id = db.Column(db.Integer, primary_key=True)
@@ -209,6 +210,7 @@ class LabourGang(db.Model):
     id           = db.Column(db.Integer, primary_key=True)
     code         = db.Column(db.String(40), nullable=True, unique=True)   # G-001 if left blank
     leader_name  = db.Column(db.String(200), nullable=False, index=True)
+    member_id    = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)  # leader as a Gang Tracker member
     leader_phone = db.Column(db.String(20), nullable=True)
     trade        = db.Column(db.String(100), nullable=True)
     contractor   = db.Column(db.String(200), nullable=True)
@@ -222,13 +224,14 @@ class LabourGang(db.Model):
     created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
     created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
+    member = db.relationship("GangMember", foreign_keys=[member_id], lazy="joined")
 
     @property
     def display_code(self):
         return self.code or f"G-{self.id:03d}"
 
     def mini(self):
-        return {"id": self.id, "code": self.display_code, "leaderName": self.leader_name,
+        return {"id": self.id, "code": self.display_code, "leaderName": self.leader_name, "memberId": self.member_id,
                 "leaderPhone": self.leader_phone, "trade": self.trade, "contractor": self.contractor,
                 "originState": self.origin_state}
 

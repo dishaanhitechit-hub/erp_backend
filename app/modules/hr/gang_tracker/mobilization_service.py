@@ -83,6 +83,10 @@ def _apply(m, data, user_id):
         raise ValueError("Planned manpower is required")
     if m.gang.strength is None:
         m.gang.strength = m.planned   # a new gang's usual headcount starts as what was first planned
+    # once workers are on site, the leader shows as Deployed there in Gang Tracker
+    if m.actual and m.gang.member:
+        m.gang.member.status = "Deployed"
+        m.gang.member.site = m.site
     if not m.site:
         raise ValueError("Site is required")
 

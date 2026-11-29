@@ -1,13 +1,13 @@
 """Gang master (labour_gangs): one gang under its leader, reused across mobilizations.
 
-A leader here is just a name + phone, not a Gang Tracker contact. Typing a leader name
-that has no gang yet on a mobilization creates the gang (see resolve_gang).
+Every gang leader is a Gang Tracker member (labour_gangs.member_id). Typing a leader name
+that has no gang yet creates the gang, and the member too if the name is new (see resolve_gang).
 """
 from datetime import datetime
 
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import LabourGang, GangMobilization, GANG_STATUSES
+from app.models.gang_tracker import LabourGang, GangMember, GangMobilization, GANG_STATUSES
 
 
 def _clean(v, n=None):
@@ -78,6 +78,18 @@ def apply_gang_fields(g, data, partial=True):
         raise ValueError("Gang leader name is required")
 
 
+def link_member(g, user_id=None, member=None):
+    """Tie the gang to its leader's Gang Tracker member, registering the leader if new."""
+    if member is None and g.member_id:
+        return
+    if member is None:
+        from .thread_service import _resolve_person
+        member = _resolve_person({"name": g.leader_name, "mobile": g.leader_phone, "skill": g.trade}, user_id=user_id)
+    g.member = member
+    if member and not g.leader_phone and member.mobile:
+        g.leader_phone = member.mobile
+
+
 def resolve_gang(raw, details, user_id=None):
     """Gang for a mobilization: an existing id, else the gang already under that leader name,
     else a brand-new gang. `details` (trade, contractor, phone…) are written onto the gang."""
@@ -87,7 +99,17 @@ def resolve_gang(raw, details, user_id=None):
         raw = {"leaderName": raw}
     raw = raw or {}
     g = None
-    if raw.get("id"):
+    member = None
+    if raw.get("memberId") and not raw.get("id"):
+        member = db.session.get(GangMember, int(raw["memberId"]))
+        if not member:
+            raise ValueError(f"Gang member #{raw['memberId']} not found")
+        g = LabourGang.query.filter_by(member_id=member.id).order_by(LabourGang.id).first()
+        if not g:
+            g = LabourGang(leader_name=member.name, leader_phone=member.mobile, trade=member.skill,
+                           status="Active", created_by=int(user_id) if user_id else None)
+            db.session.add(g)
+    elif raw.get("id"):
         g = db.session.get(LabourGang, int(raw["id"]))
         if not g:
             raise ValueError(f"Gang #{raw['id']} not found")
@@ -105,6 +127,7 @@ def resolve_gang(raw, details, user_id=None):
             db.session.add(g)
     # Only overwrite with values the form actually filled in, so a blank field never wipes the master.
     apply_gang_fields(g, {k: v for k, v in details.items() if v not in (None, "")}, partial=True)
+    link_member(g, user_id=user_id, member=member)
     _ensure_code(g)
     return g
 
@@ -159,6 +182,7 @@ def create_gang(data, user_id=None):
     try:
         apply_gang_fields(g, data, partial=True)
         db.session.add(g)
+        link_member(g, user_id=user_id)
         _ensure_code(g)
     except ValueError as e:
         db.session.rollback()
@@ -193,3 +217,25 @@ def delete_gang(gid):
     db.session.delete(g)
     db.session.commit()
     return res("Gang deleted", {})
+
+
+def mobilization_by_member():
+    """member_id → what that leader's gang(s) have on site, for the Gang Tracker member list."""
+    rows = (db.session.query(LabourGang.member_id, LabourGang.id, LabourGang.code, GangMobilization.site,
+                             GangMobilization.planned, GangMobilization.actual, GangMobilization.status)
+            .outerjoin(GangMobilization, GangMobilization.gang_id == LabourGang.id)
+            .filter(LabourGang.member_id.isnot(None)).all())
+    out = {}
+    for mid, gid, code, site, planned, actual, status in rows:
+        s = out.setdefault(mid, {"gangId": gid, "gangCode": code, "planned": 0, "deployed": 0,
+                                 "sites": [], "mobilizations": 0, "statuses": []})
+        if site is None and planned is None:
+            continue
+        s["mobilizations"] += 1
+        s["planned"] += int(planned or 0)
+        s["deployed"] += int(actual or 0)
+        if site and site not in s["sites"]:
+            s["sites"].append(site)
+        if status:
+            s["statuses"].append(status)
+    return out
