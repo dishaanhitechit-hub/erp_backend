@@ -77,4 +77,4 @@ from .budget import BudgetMaster, BudgetItem, BudgetItemCCCode
 from .accounting import FinancialYear, AccountingLedger, AccountingLedgerLine
 from .stockLedger import StockLedger
 from .gang_tracker import *
-from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer
+from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer, FundHeadAdjustment
