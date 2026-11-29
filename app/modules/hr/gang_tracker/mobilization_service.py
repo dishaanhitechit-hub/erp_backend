@@ -8,7 +8,7 @@ from datetime import datetime
 from app.extensions import db
 from app.response import res
 from app.models.gang_tracker import (
-    GangMember, GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MobRequirement, MOBILIZATION_STATUSES,
+    GangMember, GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MOBILIZATION_STATUSES,
     auto_mobilization_status,
 )
 from .thread_service import _parse_date
@@ -68,25 +68,14 @@ def _apply(m, data, user_id):
         m.gang = resolve_gang(data.get("gang"), details, user_id=user_id)
     elif details:
         apply_gang_fields(m.gang, {k: v for k, v in details.items() if v not in (None, "")})
-    if "requirementId" in data:
-        rid = data.get("requirementId")
-        if rid:
-            req = db.session.get(MobRequirement, int(rid))
-            if not req:
-                raise ValueError("Requirement not found")
-            m.requirement = req
-        else:
-            m.requirement = None
     if "site" in data:
         m.site = _clean(data.get("site"), 200)
-    if m.requirement:   # a gang on a requirement works at its site, in its skill
-        m.site, m.skill = m.requirement.site, m.requirement.skill
     if data.get("threadId"):
         t = db.session.get(GangThread, int(data["threadId"]))
         if not t:
             raise ValueError("Conversation not found")
         m.thread = t
-    if "skill" in data and not m.requirement:
+    if "skill" in data:
         m.skill = _clean(data.get("skill"), 100)
     if not m.skill and m.gang:
         m.skill = m.gang.trade
@@ -120,7 +109,7 @@ def _apply(m, data, user_id):
 
 
 # fields whose changes go into the requirement history
-_TRACKED = (("requirement_id", "Requirement"), ("site", "Site"), ("skill", "Skill"), ("planned", "Planned"), ("actual", "Deployed"),
+_TRACKED = (("site", "Site"), ("skill", "Skill"), ("planned", "Planned"), ("actual", "Deployed"),
             ("planned_report_date", "Planned reporting"), ("actual_report_date", "Actual reporting"),
             ("status", "Status"), ("gang_id", "Gang"))
 
@@ -131,8 +120,6 @@ def _snapshot(m):
         v = getattr(m, attr)
         if attr == "gang_id":
             v = m.gang.display_code if m.gang else None
-        elif attr == "requirement_id":
-            v = f"R-{v:03d}" if v else None
         elif hasattr(v, "isoformat"):
             v = v.isoformat()
         out[label] = v

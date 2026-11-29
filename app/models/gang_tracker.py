@@ -354,10 +354,12 @@ class MobRequirement(db.Model):
     def code(self):
         return f"R-{self.id:03d}"
 
-    def fulfilment(self):
-        assigned = sum(m.planned or 0 for m in self.gangs)
-        deployed = sum(m.actual or 0 for m in self.gangs)
+    def fulfilment(self, alloc=None):
+        """How far gangs fill this requirement. `alloc` comes from requirement_service.allocate():
+        gangs at the same site in the same skill, shared out to requirements earliest-date first."""
+        a = alloc or {"assigned": 0, "deployed": 0, "gangs": []}
         req = self.required or 0
+        assigned, deployed = a["assigned"], a["deployed"]
         if req and deployed >= req:
             state = "Fulfilled"
         elif req and assigned >= req:
@@ -367,9 +369,9 @@ class MobRequirement(db.Model):
         else:
             state = "Open"
         return {"assigned": assigned, "deployed": deployed, "unassigned": max(req - assigned, 0),
-                "short": max(req - deployed, 0), "state": state}
+                "short": max(req - deployed, 0), "state": state, "gangs": a["gangs"]}
 
-    def to_dict(self):
+    def to_dict(self, alloc=None):
         return {
             "id": self.id,
             "code": self.code,
@@ -379,9 +381,7 @@ class MobRequirement(db.Model):
             "requiredBy": self.required_by.isoformat() if self.required_by else None,
             "remarks": self.remarks,
             "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
-            **self.fulfilment(),
-            "gangs": [{"id": m.id, "gangId": m.code, "gangLeader": m.gang.leader_name if m.gang else None,
-                       "planned": m.planned or 0, "actual": m.actual or 0, "status": m.status} for m in self.gangs],
+            **self.fulfilment(alloc),
             "createdBy": self.created_by_user.username if self.created_by_user else None,
             "createdTs": created_ts(self.created_at),
         }

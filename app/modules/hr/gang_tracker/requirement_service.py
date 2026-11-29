@@ -1,10 +1,11 @@
 """Mobilization requirements: what a site needs — skill, manpower, by when.
 
-Gangs are assigned against a requirement afterwards (gang_mobilizations.requirement_id);
-each requirement reports how much of it the assigned gangs cover and have deployed.
+Requirements are made only here (the central list on Gang Mobilization). Gangs are mobilised
+separately — from a conversation or the page — with a site and skill; a gang at the same site
+in the same skill counts towards the requirement (see allocate()).
 Every change is kept in mob_requirement_history with an optional reason.
 """
-from datetime import datetime
+from datetime import date, datetime
 
 from app.extensions import db
 from app.response import res
@@ -49,6 +50,42 @@ def _log(r, action, before, note, user_id):
                                            changed_by=int(user_id) if user_id else None))
 
 
+def _key(site, skill):
+    return ((site or "").strip().lower(), (skill or "").strip().lower())
+
+
+def allocate(reqs=None):
+    """requirement id → {assigned, deployed, gangs}. Gang lines are matched to requirements by
+    site + skill; when one site has several requirements for a skill, the gangs fill them in
+    order of required-by date (earliest first), and any extra stays with the last one."""
+    reqs = reqs if reqs is not None else MobRequirement.query.all()
+    groups = {}
+    for r in reqs:
+        groups.setdefault(_key(r.site, r.skill), []).append(r)
+    if not groups:
+        return {}
+    mobs = {}
+    for m in GangMobilization.query.all():
+        mobs.setdefault(_key(m.site, m.skill), []).append(m)
+    out = {}
+    for key, rs in groups.items():
+        rs.sort(key=lambda r: (r.required_by or date.max, r.id))
+        lines = mobs.get(key, [])
+        assigned_pool = sum(m.planned or 0 for m in lines)
+        deployed_pool = sum(m.actual or 0 for m in lines)
+        gangs = [{"id": m.id, "gangId": m.code, "gangLeader": m.gang.leader_name if m.gang else None,
+                  "planned": m.planned or 0, "actual": m.actual or 0, "status": m.status} for m in lines]
+        for i, r in enumerate(rs):
+            last = i == len(rs) - 1
+            need = r.required or 0
+            a = assigned_pool if last else min(need, assigned_pool)
+            d = deployed_pool if last else min(need, deployed_pool)
+            assigned_pool -= a
+            deployed_pool -= d
+            out[r.id] = {"assigned": a, "deployed": d, "gangs": gangs}
+    return out
+
+
 def _apply(r, data):
     if "site" in data:
         r.site = _clean(data.get("site"), 200)
@@ -74,7 +111,8 @@ def list_requirements(params):
         v = (params.get(key) or "").strip()
         if v:
             q = q.filter(col == v)
-    rows = [r.to_dict() for r in q.order_by(MobRequirement.required_by.asc().nullslast(), MobRequirement.id).all()]
+    alloc = allocate()
+    rows = [r.to_dict(alloc.get(r.id)) for r in q.order_by(MobRequirement.required_by.asc().nullslast(), MobRequirement.id).all()]
     if (params.get("open") or "") in ("1", "true"):
         rows = [r for r in rows if r["unassigned"] > 0]
     return res("ok", rows)
@@ -84,7 +122,7 @@ def get_requirement(rid):
     r = db.session.get(MobRequirement, rid)
     if not r:
         return res("Requirement not found", {}, 404)
-    return res("ok", {**r.to_dict(), "history": [h.to_dict() for h in r.history]})
+    return res("ok", {**r.to_dict(allocate().get(r.id)), "history": [h.to_dict() for h in r.history]})
 
 
 def create_requirements(data, user_id=None):
@@ -116,7 +154,7 @@ def create_requirements(data, user_id=None):
         return res(str(e), {}, 400)
     db.session.commit()
     return res(f"Requirement added for {len(made)} skill{'s' if len(made) != 1 else ''}",
-               [r.to_dict() for r in made], 201)
+               [r.to_dict(allocate().get(r.id)) for r in made], 201)
 
 
 def update_requirement(rid, data, user_id=None):
@@ -129,22 +167,18 @@ def update_requirement(rid, data, user_id=None):
     except ValueError as e:
         db.session.rollback()
         return res(str(e), {}, 400)
-    # gangs assigned to it follow its site and skill
-    for m in r.gangs:
-        m.site, m.skill = r.site, r.skill
     _log(r, "updated", before, data.get("changeNote"), user_id)
     r.updated_at = datetime.utcnow()
     db.session.commit()
-    return res("Requirement updated", r.to_dict())
+    return res("Requirement updated", r.to_dict(allocate().get(r.id)))
 
 
 def delete_requirement(rid):
     r = db.session.get(MobRequirement, rid)
     if not r:
         return res("Requirement not found", {}, 404)
-    used = GangMobilization.query.filter_by(requirement_id=rid).count()
-    if used:
-        return res(f"{r.code} has {used} gang{'s' if used != 1 else ''} assigned. Remove those first.", {}, 400)
+    # gangs are matched by site + skill, so they simply stop counting towards it
+    GangMobilization.query.filter_by(requirement_id=rid).update({"requirement_id": None})
     db.session.delete(r)
     db.session.commit()
     return res("Requirement deleted", {})
