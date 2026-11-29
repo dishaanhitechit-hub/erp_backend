@@ -142,3 +142,24 @@ def api_adjustment_delete(adjustment_id):
     body = _body() or {}
     body.setdefault("reason", request.args.get("reason"))
     return S.delete_adjustment(adjustment_id, body, _uid())
+
+
+# ── Switch + change head on a submitted / approved document ───────
+@fund_head_bp.route("/settings", methods=["GET"])
+@login_required
+def api_settings_get():
+    return S.get_settings()
+
+
+@fund_head_bp.route("/settings", methods=["PUT"])
+@login_required
+def api_settings_put():
+    """{ changeHeadAfterSubmit: bool } — admin / super admin"""
+    return S.update_settings(_body(), _uid())
+
+
+@fund_head_bp.route("/change-head", methods=["POST"])
+@login_required
+def api_change_head():
+    """{ sourceType: bill_payment | sale_receipt, sourceId, fundHeadId, reason? }"""
+    return S.change_document_head(_body(), _uid())

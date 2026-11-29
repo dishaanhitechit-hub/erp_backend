@@ -769,3 +769,124 @@ def delete_adjustment(adjustment_id, data, user_id):
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 7. CHANGE ONLY THE FUND HEAD ON A SUBMITTED / APPROVED DOCUMENT
+#    (switch: app_setting 'fund_head_change_after_submit' — on until turned off)
+# ══════════════════════════════════════════════════════════════════
+
+CHANGE_AFTER_SUBMIT_KEY = "fund_head_change_after_submit"
+
+
+def change_after_submit_enabled():
+    from app.models.issueTracker import AppSetting
+    row = db.session.get(AppSetting, CHANGE_AFTER_SUBMIT_KEY)
+    return True if row is None or row.value is None else bool(row.value)
+
+
+def _role():
+    try:
+        from flask_jwt_extended import get_jwt
+        return get_jwt().get("role")
+    except Exception:
+        return None
+
+
+def get_settings():
+    return res("Fund head settings", {
+        "changeHeadAfterSubmit": change_after_submit_enabled(),
+        "canChangeSettings": _role() in ("admin", "super_admin"),
+    }, 200)
+
+
+def update_settings(data, user_id):
+    from app.models.issueTracker import AppSetting
+    if _role() not in ("admin", "super_admin"):
+        return res("Only admin can change this", [], 403)
+    if "changeHeadAfterSubmit" not in data:
+        return res("changeHeadAfterSubmit is required", [], 400)
+    row = db.session.get(AppSetting, CHANGE_AFTER_SUBMIT_KEY) or AppSetting(key=CHANGE_AFTER_SUBMIT_KEY)
+    row.value = bool(data["changeHeadAfterSubmit"])
+    row.updated_by = user_id
+    row.updated_at = datetime.utcnow()
+    db.session.add(row)
+    db.session.commit()
+    return res("Turned on" if row.value else "Turned off", {"changeHeadAfterSubmit": row.value}, 200)
+
+
+_CHANGE_SOURCES = {
+    # source_type: (model path, page code that may change it, history module)
+    "bill_payment": ("app.models.billPaymentReceipt:BillPaymentReceiptMaster", "payment", "payment"),
+    "sale_receipt": ("app.models.saleReceipt:SaleReceiptMaster", "receipt", None),
+}
+
+
+def change_document_head(data, user_id):
+    """
+    { sourceType: bill_payment | sale_receipt, sourceId, fundHeadId, reason? }
+    Changes ONLY the fund head of the document — allowed on a submitted /
+    approved document while the switch is on (Draft / Reback documents are
+    edited normally). Money moves to the new head: a reservation moves, a
+    posted amount is reversed on the old head and posted on the new one.
+    """
+    import importlib
+    try:
+        st = data.get("sourceType")
+        if st not in _CHANGE_SOURCES:
+            return res("sourceType must be bill_payment or sale_receipt", [], 400)
+        path, page, history_module = _CHANGE_SOURCES[st]
+        mod, cls = path.split(":")
+        Model = getattr(importlib.import_module(mod), cls)
+        doc = db.session.get(Model, int(data.get("sourceId") or 0))
+        if not doc:
+            return res("Document not found", [], 404)
+
+        locked = st == "bill_payment" and (doc.workflow_status or "Draft") not in ("Draft", "Reback")
+        if locked and not change_after_submit_enabled():
+            return res("Changing the fund head after submit / approval is switched off", [], 403)
+        if st == "bill_payment" and doc.workflow_status in ("Rejected", "Cancelled"):
+            return res(f"Payment is {doc.workflow_status} — nothing to change", [], 400)
+
+        if _role() not in ("admin", "super_admin"):
+            from app.middleware.project_guard import _user_has_edit
+            if not (user_id and _user_has_edit(doc.project_code, int(user_id), (page, "fund_head"))):
+                return res(f"You do not have edit permission for this page in project {doc.project_code}", [], 403)
+
+        new_id = int(data["fundHeadId"]) if data.get("fundHeadId") else None
+        old = doc.fund_head
+        if (old.id if old else None) == new_id:
+            return res("That is already the fund head of this document", [], 400)
+
+        doc.fund_head_id = new_id
+        doc.fund_head = db.session.get(FundHead, new_id) if new_id else None
+        doc.updated_by = user_id
+        problem = problem_for(doc, require_head=False)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
+
+        if history_module:
+            from app.modules.work_flow import create_history
+            sp = db.session.begin_nested()
+            try:
+                create_history(project_code=doc.project_code, module_code=history_module, record_id=doc.id,
+                               level_no=getattr(doc, "current_level", None), action="FUND_HEAD_CHANGED",
+                               action_by=user_id,
+                               comments=f"Fund head: {old.path() if old else '—'} → "
+                                        f"{doc.fund_head.path() if doc.fund_head else '—'}"
+                                        + (f". {data['reason']}" if data.get("reason") else ""))
+                db.session.flush()
+                sp.commit()
+            except Exception:
+                sp.rollback()
+
+        db.session.commit()
+        return res("Fund head changed", {"sourceType": st, "sourceId": doc.id, "fundHeadId": doc.fund_head_id,
+                                         "fundHead": doc.fund_head.path() if doc.fund_head else None}, 200)
+    except FundHeadError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
