@@ -160,3 +160,42 @@ def api_mob_update(mid):
 @page_permission("recruitment", "EDIT")
 def api_mob_delete(mid):
     return ms.delete_mobilization(mid)
+
+
+# ── gang master (Gang List) ──────────────────────────────────────────────────
+from . import gang_service as gs  # noqa: E402
+
+
+@gang_tracker_bp.route("/gangs", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_gang_list():
+    return gs.list_gangs(request.args.to_dict())
+
+
+@gang_tracker_bp.route("/gangs/<int:gid>", methods=["GET"])
+@jwt_required()
+@page_permission("recruitment", "VIEW")
+def api_gang_get(gid):
+    return gs.get_gang(gid)
+
+
+@gang_tracker_bp.route("/gangs", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_gang_create():
+    return gs.create_gang(request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/gangs/<int:gid>", methods=["PUT"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_gang_update(gid):
+    return gs.update_gang(gid, request.get_json() or {}, user_id=get_jwt_identity())
+
+
+@gang_tracker_bp.route("/gangs/<int:gid>", methods=["DELETE"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_gang_delete(gid):
+    return gs.delete_gang(gid)

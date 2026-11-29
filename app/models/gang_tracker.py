@@ -197,12 +197,66 @@ def auto_mobilization_status(planned, actual, planned_date, today=None):
     return "Pending"
 
 
+GANG_STATUSES = ("Active", "Inactive")
+
+
+class LabourGang(db.Model):
+    """Gang master: one labour gang under its leader. Separate from Gang Tracker contacts,
+    so a leader here need not be a contact there. Typing a new leader name on a
+    mobilization creates the gang on the fly."""
+    __tablename__ = "labour_gangs"
+
+    id           = db.Column(db.Integer, primary_key=True)
+    code         = db.Column(db.String(40), nullable=True, unique=True)   # G-001 if left blank
+    leader_name  = db.Column(db.String(200), nullable=False, index=True)
+    leader_phone = db.Column(db.String(20), nullable=True)
+    trade        = db.Column(db.String(100), nullable=True)
+    contractor   = db.Column(db.String(200), nullable=True)
+    origin_state = db.Column(db.String(100), nullable=True)
+    strength     = db.Column(db.Integer, nullable=True)                    # usual headcount
+    status       = db.Column(db.String(20), nullable=False, default="Active")
+    remarks      = db.Column(db.Text, nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
+
+    @property
+    def display_code(self):
+        return self.code or f"G-{self.id:03d}"
+
+    def mini(self):
+        return {"id": self.id, "code": self.display_code, "leaderName": self.leader_name,
+                "leaderPhone": self.leader_phone, "trade": self.trade, "contractor": self.contractor,
+                "originState": self.origin_state}
+
+    def to_dict(self, stats=None):
+        st = stats or {}
+        return {
+            **self.mini(),
+            "gangCode": self.code,
+            "strength": self.strength,
+            "status": self.status,
+            "remarks": self.remarks,
+            "mobilizations": st.get("count", 0),
+            "sites": st.get("sites", []),
+            "planned": st.get("planned", 0),
+            "deployed": st.get("deployed", 0),
+            "createdBy": self.created_by_user.username if self.created_by_user else None,
+            "updatedTs": created_ts(self.updated_at),
+            "createdTs": created_ts(self.created_at),
+        }
+
+
 class GangMobilization(db.Model):
     __tablename__ = "gang_mobilizations"
 
     id         = db.Column(db.Integer, primary_key=True)
     gang_code  = db.Column(db.String(40), nullable=True, index=True)       # e.g. G-014; auto if blank
-    leader_id  = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)
+    leader_id  = db.Column(db.Integer, db.ForeignKey("gang_members.id", ondelete="SET NULL"), nullable=True, index=True)  # legacy, before labour_gangs
+    gang_id    = db.Column(db.Integer, db.ForeignKey("labour_gangs.id", ondelete="RESTRICT"), nullable=True, index=True)
     trade      = db.Column(db.String(100), nullable=True)
     contractor = db.Column(db.String(200), nullable=True)                  # labour contractor
     site       = db.Column(db.String(200), nullable=True, index=True)      # project / site (free text, like threads)
@@ -219,23 +273,28 @@ class GangMobilization(db.Model):
     created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
     leader = db.relationship("GangMember", foreign_keys=[leader_id], lazy="joined")
+    gang   = db.relationship("LabourGang", foreign_keys=[gang_id], lazy="joined")
     created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
 
     @property
     def code(self):
+        if self.gang:
+            return self.gang.display_code
         return self.gang_code or f"G-{self.id:03d}"
 
     def to_dict(self):
+        g = self.gang
         return {
             "id": self.id,
             "gangId": self.code,
-            "gangCode": self.gang_code,
-            "leader": _mini(self.leader),
-            "gangLeader": self.leader.name if self.leader else None,
-            "trade": self.trade,
-            "contractor": self.contractor,
+            "gangCode": g.code if g else self.gang_code,
+            "gang": g.mini() if g else None,
+            "gangLeader": g.leader_name if g else (self.leader.name if self.leader else None),
+            "leaderPhone": g.leader_phone if g else None,
+            "trade": g.trade if g else self.trade,
+            "contractor": g.contractor if g else self.contractor,
             "site": self.site,
-            "originState": self.origin_state,
+            "originState": g.origin_state if g else self.origin_state,
             "planned": self.planned or 0,
             "actual": self.actual or 0,
             "plannedReportDate": self.planned_report_date.isoformat() if self.planned_report_date else None,

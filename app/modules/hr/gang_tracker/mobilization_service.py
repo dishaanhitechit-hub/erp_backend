@@ -8,9 +8,10 @@ from datetime import datetime
 from app.extensions import db
 from app.response import res
 from app.models.gang_tracker import (
-    GangMobilization, MOBILIZATION_STATUSES, auto_mobilization_status,
+    GangMobilization, LabourGang, MOBILIZATION_STATUSES, auto_mobilization_status,
 )
-from .thread_service import _parse_date, _resolve_person
+from .thread_service import _parse_date
+from .gang_service import apply_gang_fields, resolve_gang
 
 
 def _int(v, field):
@@ -31,18 +32,21 @@ def _clean(v, n=None):
 
 
 def list_mobilizations(params):
-    q = GangMobilization.query
-    for key, col in (("site", GangMobilization.site), ("trade", GangMobilization.trade),
+    q = GangMobilization.query.outerjoin(LabourGang, GangMobilization.gang_id == LabourGang.id)
+    for key, col in (("site", GangMobilization.site), ("trade", LabourGang.trade),
                      ("status", GangMobilization.status)):
         v = (params.get(key) or "").strip()
         if v:
             q = q.filter(col == v)
+    gang_id = (params.get("gangId") or "").strip()
+    if gang_id.isdigit():
+        q = q.filter(GangMobilization.gang_id == int(gang_id))
     search = (params.get("search") or "").strip()
     if search:
         like = f"%{search}%"
-        q = q.filter(db.or_(GangMobilization.gang_code.ilike(like), GangMobilization.site.ilike(like),
-                            GangMobilization.trade.ilike(like), GangMobilization.contractor.ilike(like),
-                            GangMobilization.remarks.ilike(like)))
+        q = q.filter(db.or_(LabourGang.code.ilike(like), LabourGang.leader_name.ilike(like),
+                            GangMobilization.site.ilike(like), LabourGang.trade.ilike(like),
+                            LabourGang.contractor.ilike(like), GangMobilization.remarks.ilike(like)))
     rows = q.order_by(GangMobilization.planned_report_date.asc().nullslast(), GangMobilization.id).all()
     return res("ok", [r.to_dict() for r in rows])
 
@@ -55,14 +59,15 @@ def get_mobilization(mid):
 
 
 def _apply(m, data, user_id):
-    if "gangCode" in data:
-        m.gang_code = _clean(data.get("gangCode"), 40)
-    if "leader" in data:
-        m.leader = _resolve_person(data.get("leader"), user_id=user_id)
-    for key, attr, n in (("trade", "trade", 100), ("contractor", "contractor", 200),
-                         ("site", "site", 200), ("originState", "origin_state", 100)):
-        if key in data:
-            setattr(m, attr, _clean(data.get(key), n))
+    # The gang: an existing one by id, or a leader name — a name with no gang yet becomes a new gang.
+    details = {k: data.get(k) for k in ("gangCode", "leaderPhone", "trade", "contractor", "originState")
+               if k in data}
+    if "gang" in data or not m.gang:
+        m.gang = resolve_gang(data.get("gang"), details, user_id=user_id)
+    elif details:
+        apply_gang_fields(m.gang, {k: v for k, v in details.items() if v not in (None, "")})
+    if "site" in data:
+        m.site = _clean(data.get("site"), 200)
     if "remarks" in data:
         m.remarks = (data.get("remarks") or "").strip() or None
     if "planned" in data:
@@ -76,6 +81,8 @@ def _apply(m, data, user_id):
 
     if not m.planned:
         raise ValueError("Planned manpower is required")
+    if m.gang.strength is None:
+        m.gang.strength = m.planned   # a new gang's usual headcount starts as what was first planned
     if not m.site:
         raise ValueError("Site is required")
 
@@ -129,10 +136,12 @@ def mobilization_options():
     """Distinct sites / trades / contractors / states used so far, for the form's suggestions."""
     def distinct(col):
         return sorted({r[0] for r in db.session.query(col).filter(col.isnot(None)).distinct().all() if r[0]})
+    gangs = LabourGang.query.order_by(LabourGang.code, LabourGang.id).all()
     return res("ok", {
         "statuses": list(MOBILIZATION_STATUSES),
         "sites": distinct(GangMobilization.site),
-        "trades": distinct(GangMobilization.trade),
-        "contractors": distinct(GangMobilization.contractor),
-        "states": distinct(GangMobilization.origin_state),
+        "trades": distinct(LabourGang.trade),
+        "contractors": distinct(LabourGang.contractor),
+        "states": distinct(LabourGang.origin_state),
+        "gangs": [{**g.mini(), "status": g.status} for g in gangs],
     })
