@@ -56,6 +56,15 @@ def upgrade():
                           ['requirement_id'], ['id'], ondelete='RESTRICT')
     op.create_index('ix_gang_mobilizations_requirement_id', 'gang_mobilizations', ['requirement_id'])
 
+    # gang_mobilizations.skill was added to f2c6b8d4a9e1 after an earlier copy of that migration had
+    # already run on some databases (live), so make sure the column exists before using it.
+    op.execute("ALTER TABLE gang_mobilizations ADD COLUMN IF NOT EXISTS skill VARCHAR(100)")
+    op.execute("CREATE INDEX IF NOT EXISTS ix_gang_mobilizations_skill ON gang_mobilizations (skill)")
+    op.execute("""
+        UPDATE gang_mobilizations m SET skill = COALESCE(g.trade, m.trade)
+        FROM labour_gangs g WHERE g.id = m.gang_id AND m.skill IS NULL
+    """)
+
     # backfill: one requirement per existing gang line
     op.execute("""
         INSERT INTO mob_requirements (site, skill, required, required_by, thread_id, created_at, updated_at, created_by, src_mob_id)
