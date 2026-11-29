@@ -238,3 +238,12 @@ def api_req_update(rid):
 @page_permission("recruitment", "EDIT")
 def api_req_delete(rid):
     return rs.delete_requirement(rid)
+
+
+# ── gang list bulk upload ────────────────────────────────────────────────────
+@gang_tracker_bp.route("/bulk", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_member_bulk():
+    from . import service as svc
+    return svc.bulk_members(request.get_json() or {}, user_id=get_jwt_identity())

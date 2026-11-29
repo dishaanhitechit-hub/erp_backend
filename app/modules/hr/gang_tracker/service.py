@@ -201,3 +201,74 @@ def add_followup(member_id, data):
 def list_skills():
     rows = db.session.query(GangMember.skill).filter(GangMember.skill.isnot(None)).distinct().all()
     return res("ok", sorted(r[0] for r in rows))
+
+
+# ── bulk upload (Excel / CSV parsed in the browser) ──────────────────────────
+def _digits(v):
+    return "".join(ch for ch in str(v or "") if ch.isdigit())
+
+
+def bulk_members(data, user_id=None):
+    """rows: [{rowNo, name, mobile, whatsapp, skill, location, status, notes}].
+    Each row comes back as ok / skip (already in the list, or repeated in the file) / error.
+    With dryRun nothing is saved; otherwise the ok rows are added in one go."""
+    rows = data.get("rows") or []
+    dry = bool(data.get("dryRun"))
+    if not rows:
+        return res("The file has no rows", {}, 400)
+    if len(rows) > 2000:
+        return res("Upload at most 2000 rows at a time", {}, 400)
+
+    existing = GangMember.query.with_entities(GangMember.id, GangMember.name, GangMember.mobile).all()
+    by_mobile = {_digits(m)[-10:]: n for _, n, m in existing if len(_digits(m)) >= 10}
+    by_name = {(n or "").strip().lower(): n for _, n, _m in existing}
+    seen_mobile, seen_name = {}, {}
+    results, to_add = [], []
+
+    for i, r in enumerate(rows, 1):
+        row_no = r.get("rowNo") or i + 1
+        name = " ".join(str(r.get("name") or "").split())
+        mobile = _digits(r.get("mobile"))
+        whatsapp = _digits(r.get("whatsapp"))
+        status = (str(r.get("status") or "").strip().title() or "Interested")
+        errors = []
+        if not name:
+            errors.append("Name is required")
+        if mobile and len(mobile) < 10:
+            errors.append("Mobile must have 10 digits")
+        if whatsapp and len(whatsapp) < 10:
+            errors.append("WhatsApp must have 10 digits")
+        if status not in MEMBER_STATUSES:
+            errors.append(f"Status must be one of: {', '.join(MEMBER_STATUSES)}")
+        out = {"rowNo": row_no, "name": name, "mobile": mobile[-10:] if mobile else ""}
+        if errors:
+            results.append({**out, "result": "error", "message": "; ".join(errors)})
+            continue
+        m10 = mobile[-10:] if mobile else ""
+        dup = (m10 and by_mobile.get(m10)) or by_name.get(name.lower())
+        if dup:
+            results.append({**out, "result": "skip", "message": f"Already in the gang list as {dup}"})
+            continue
+        again = (m10 and seen_mobile.get(m10)) or seen_name.get(name.lower())
+        if again:
+            results.append({**out, "result": "skip", "message": f"Same person as row {again} in this file"})
+            continue
+        if m10:
+            seen_mobile[m10] = row_no
+        seen_name[name.lower()] = row_no
+        results.append({**out, "result": "ok", "message": ""})
+        to_add.append(GangMember(
+            name=name[:200], mobile=m10 or None, whatsapp=(whatsapp[-10:] or None),
+            skill=(str(r.get("skill") or "").strip()[:100] or None),
+            location=(str(r.get("location") or "").strip()[:200] or None),
+            status=status, notes=(str(r.get("notes") or "").strip() or None), created_by=user_id,
+        ))
+
+    counts = {k: sum(1 for x in results if x["result"] == k) for k in ("ok", "skip", "error")}
+    if dry:
+        return res("checked", {"rows": results, "counts": counts})
+    if counts["error"]:
+        return res("Fix the rows with errors first", {"rows": results, "counts": counts}, 400)
+    db.session.add_all(to_add)
+    db.session.commit()
+    return res(f"{len(to_add)} gang leader{'s' if len(to_add) != 1 else ''} added", {"rows": results, "counts": counts}, 201)
