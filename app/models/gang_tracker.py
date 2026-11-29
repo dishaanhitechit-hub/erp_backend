@@ -325,13 +325,77 @@ class GangMobilization(db.Model):
         }
 
 
+class MobRequirementSet(db.Model):
+    """A central requirement: one site, a required-by date, and many skill lines
+    (mob_requirements). Many gangs fill it; it shows one overall status."""
+    __tablename__ = "mob_requirement_sets"
+
+    id          = db.Column(db.Integer, primary_key=True)
+    site        = db.Column(db.String(200), nullable=False, index=True)
+    required_by = db.Column(db.Date, nullable=True)
+    remarks     = db.Column(db.Text, nullable=True)
+    thread_id   = db.Column(db.Integer, db.ForeignKey("gang_threads.id", ondelete="SET NULL"), nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_by_user = db.relationship("User", foreign_keys=[created_by], lazy=True)
+    thread = db.relationship("GangThread", foreign_keys=[thread_id], lazy="joined")
+    lines = db.relationship("MobRequirement", backref="req_set", lazy=True, cascade="all, delete-orphan",
+                            order_by="MobRequirement.id")
+    history = db.relationship("MobRequirementHistory", backref="req_set", lazy=True, cascade="all, delete-orphan",
+                              order_by="MobRequirementHistory.id.desc()",
+                              primaryjoin="MobRequirementSet.id == MobRequirementHistory.set_id")
+
+    @property
+    def code(self):
+        return f"R-{self.id:03d}"
+
+    def to_dict(self, alloc=None):
+        """`alloc`: requirement_service.allocate() — per skill line, what gangs at this site cover."""
+        alloc = alloc or {}
+        lines = [l.to_dict(alloc.get(l.id)) for l in self.lines]
+        tot = lambda k: sum(l[k] for l in lines)
+        required, assigned, deployed = tot("required"), tot("assigned"), tot("deployed")
+        if lines and all(l["state"] == "Fulfilled" for l in lines):
+            state = "Fulfilled"
+        elif lines and all(l["unassigned"] == 0 for l in lines):
+            state = "Gangs assigned"
+        elif assigned:
+            state = "Partly assigned"
+        else:
+            state = "Open"
+        gangs = {}
+        for l in lines:
+            for g in l["gangs"]:
+                cur = gangs.setdefault(g["gangId"], {"gangId": g["gangId"], "gangLeader": g["gangLeader"], "planned": 0, "actual": 0})
+                cur["planned"] += g["planned"]; cur["actual"] += g["actual"]
+        return {
+            "id": self.id,
+            "code": self.code,
+            "site": self.site,
+            "requiredBy": self.required_by.isoformat() if self.required_by else None,
+            "remarks": self.remarks,
+            "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
+            "lines": lines,
+            "skills": [l["skill"] for l in lines],
+            "required": required, "assigned": assigned, "deployed": deployed,
+            "unassigned": tot("unassigned"), "short": tot("short"), "pending": max(assigned - deployed, 0),
+            "state": state,
+            "gangs": list(gangs.values()),
+            "createdBy": self.created_by_user.username if self.created_by_user else None,
+            "createdTs": created_ts(self.created_at),
+        }
+
+
 class MobRequirement(db.Model):
-    """What a site needs: a skill, how many workers, and by when. Nothing about gangs —
-    gangs are assigned against it later (gang_mobilizations.requirement_id), and the
-    requirement shows how far those gangs fill it."""
+    """One skill line of a requirement set: a skill and how many workers. Gangs at the same
+    site in the same skill count towards it (requirement_service.allocate)."""
     __tablename__ = "mob_requirements"
 
     id          = db.Column(db.Integer, primary_key=True)
+    set_id      = db.Column(db.Integer, db.ForeignKey("mob_requirement_sets.id", ondelete="CASCADE"), nullable=True, index=True)
     site        = db.Column(db.String(200), nullable=False, index=True)
     skill       = db.Column(db.String(100), nullable=False, index=True)
     required    = db.Column(db.Integer, nullable=False, default=0)   # manpower needed
@@ -348,7 +412,8 @@ class MobRequirement(db.Model):
     gangs = db.relationship("GangMobilization", backref="requirement", lazy=True,
                             foreign_keys="GangMobilization.requirement_id")
     history = db.relationship("MobRequirementHistory", backref="requirement", lazy=True,
-                              cascade="all, delete-orphan", order_by="MobRequirementHistory.id.desc()")
+                              cascade="all, delete-orphan", order_by="MobRequirementHistory.id.desc()",
+                              primaryjoin="MobRequirement.id == MobRequirementHistory.requirement_id")
 
     @property
     def code(self):
@@ -369,7 +434,8 @@ class MobRequirement(db.Model):
         else:
             state = "Open"
         return {"assigned": assigned, "deployed": deployed, "unassigned": max(req - assigned, 0),
-                "short": max(req - deployed, 0), "state": state, "gangs": a["gangs"]}
+                "short": max(req - deployed, 0), "pending": max(assigned - deployed, 0),
+                "state": state, "gangs": a["gangs"]}
 
     def to_dict(self, alloc=None):
         return {
@@ -382,6 +448,7 @@ class MobRequirement(db.Model):
             "remarks": self.remarks,
             "thread": {"id": self.thread.id, "topic": self.thread.topic} if self.thread else None,
             **self.fulfilment(alloc),
+            "setId": self.set_id,
             "createdBy": self.created_by_user.username if self.created_by_user else None,
             "createdTs": created_ts(self.created_at),
         }
@@ -392,7 +459,8 @@ class MobRequirementHistory(db.Model):
     __tablename__ = "mob_requirement_history"
 
     id             = db.Column(db.Integer, primary_key=True)
-    requirement_id = db.Column(db.Integer, db.ForeignKey("mob_requirements.id", ondelete="CASCADE"), nullable=False, index=True)
+    requirement_id = db.Column(db.Integer, db.ForeignKey("mob_requirements.id", ondelete="CASCADE"), nullable=True, index=True)  # older per-line history
+    set_id         = db.Column(db.Integer, db.ForeignKey("mob_requirement_sets.id", ondelete="CASCADE"), nullable=True, index=True)
     action         = db.Column(db.String(20), nullable=False, default="updated")
     changes        = db.Column(db.JSON, nullable=True)
     note           = db.Column(db.Text, nullable=True)

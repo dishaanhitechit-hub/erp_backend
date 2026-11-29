@@ -1,4 +1,5 @@
-"""Mobilization requirements: what a site needs — skill, manpower, by when.
+"""Mobilization requirements: what a site needs — one requirement (site, required-by date) with
+many skill lines (skill, manpower).
 
 Requirements are made only here (the central list on Gang Mobilization). Gangs are mobilised
 separately — from a conversation or the page — with a site and skill; a gang at the same site
@@ -9,7 +10,9 @@ from datetime import date, datetime
 
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import GangMobilization, GangThread, MobRequirement, MobRequirementHistory
+from app.models.gang_tracker import (
+    GangMobilization, GangThread, MobRequirement, MobRequirementHistory, MobRequirementSet,
+)
 from .thread_service import _parse_date
 
 
@@ -28,26 +31,23 @@ def _int(v, field):
     return n
 
 
-_TRACKED = (("site", "Site"), ("skill", "Skill"), ("required", "Manpower"), ("required_by", "Required by"),
-            ("remarks", "Remarks"))
-
-
-def _snapshot(r):
-    out = {}
-    for attr, label in _TRACKED:
-        v = getattr(r, attr)
-        out[label] = v.isoformat() if hasattr(v, "isoformat") else v
+def _snapshot(rs):
+    """Header fields plus one entry per skill line, so the history reads "Mason: 20 → 24"."""
+    out = {"Site": rs.site, "Required by": rs.required_by.isoformat() if rs.required_by else None, "Remarks": rs.remarks}
+    for l in rs.lines:
+        out[l.skill] = l.required
     return out
 
 
-def _log(r, action, before, note, user_id):
-    after = _snapshot(r)
-    changes = {k: [before.get(k), v] for k, v in after.items() if before.get(k) != v}
+def _log(rs, action, before, note, user_id):
+    after = _snapshot(rs)
+    keys = list(after) + [k for k in before if k not in after]
+    changes = {k: [before.get(k), after.get(k)] for k in keys if before.get(k) != after.get(k)}
     note = (note or "").strip() or None
     if action == "updated" and not changes and not note:
         return
-    r.history.append(MobRequirementHistory(action=action, changes=changes, note=note,
-                                           changed_by=int(user_id) if user_id else None))
+    rs.history.append(MobRequirementHistory(action=action, changes=changes, note=note,
+                                            changed_by=int(user_id) if user_id else None))
 
 
 def _key(site, skill):
@@ -86,99 +86,116 @@ def allocate(reqs=None):
     return out
 
 
-def _apply(r, data):
+def _apply(rs, data, user_id=None):
+    """Header (site, requiredBy, remarks) + lines [{id?, skill, required}]: a line with an id is
+    updated, one without is added, and a line left out is removed."""
     if "site" in data:
-        r.site = _clean(data.get("site"), 200)
-    if "skill" in data:
-        r.skill = _clean(data.get("skill"), 100)
-    if "required" in data:
-        r.required = _int(data.get("required"), "Manpower")
+        rs.site = _clean(data.get("site"), 200)
     if "requiredBy" in data:
-        r.required_by = _parse_date(data.get("requiredBy"))
+        rs.required_by = _parse_date(data.get("requiredBy"))
     if "remarks" in data:
-        r.remarks = (data.get("remarks") or "").strip() or None
-    if not r.site:
+        rs.remarks = (data.get("remarks") or "").strip() or None
+    if not rs.site:
         raise ValueError("Site is required")
-    if not r.skill:
-        raise ValueError("Skill is required")
-    if not r.required:
-        raise ValueError("Manpower is required")
+    if "lines" in data:
+        raw = [l for l in (data.get("lines") or []) if l and (_clean(l.get("skill")) or l.get("required"))]
+        if not raw:
+            raise ValueError("Add at least one skill with its manpower")
+        by_id = {l.id: l for l in rs.lines}
+        keep, seen = [], set()
+        for i, l in enumerate(raw, 1):
+            skill = _clean(l.get("skill"), 100)
+            if not skill:
+                raise ValueError(f"Line {i}: skill is required")
+            if skill.lower() in seen:
+                raise ValueError(f"{skill} is listed twice — put its manpower on one line")
+            seen.add(skill.lower())
+            try:
+                required = _int(l.get("required"), "Manpower")
+            except ValueError as e:
+                raise ValueError(f"{skill}: {e}")
+            line = by_id.get(int(l["id"])) if l.get("id") else None
+            if line is None:
+                line = MobRequirement(created_by=int(user_id) if user_id else None)
+                rs.lines.append(line)
+            line.skill, line.required = skill, required
+            keep.append(line)
+        for l in list(rs.lines):
+            if l not in keep:
+                rs.lines.remove(l)
+    # lines carry the header's site and date too: gangs are matched to them by site + skill
+    for l in rs.lines:
+        l.site, l.required_by, l.thread_id = rs.site, rs.required_by, rs.thread_id
+
+
+def _out(rs):
+    return rs.to_dict(allocate())
 
 
 def list_requirements(params):
-    q = MobRequirement.query
-    for key, col in (("site", MobRequirement.site), ("skill", MobRequirement.skill)):
-        v = (params.get(key) or "").strip()
-        if v:
-            q = q.filter(col == v)
+    q = MobRequirementSet.query
+    site = (params.get("site") or "").strip()
+    if site:
+        q = q.filter(MobRequirementSet.site == site)
     alloc = allocate()
-    rows = [r.to_dict(alloc.get(r.id)) for r in q.order_by(MobRequirement.required_by.asc().nullslast(), MobRequirement.id).all()]
+    rows = [r.to_dict(alloc) for r in q.order_by(MobRequirementSet.required_by.asc().nullslast(), MobRequirementSet.id).all()]
+    skill = (params.get("skill") or "").strip().lower()
+    if skill:
+        rows = [r for r in rows if any(s.lower() == skill for s in r["skills"])]
     if (params.get("open") or "") in ("1", "true"):
         rows = [r for r in rows if r["unassigned"] > 0]
     return res("ok", rows)
 
 
-def get_requirement(rid):
-    r = db.session.get(MobRequirement, rid)
-    if not r:
+def get_requirement(sid):
+    rs = db.session.get(MobRequirementSet, sid)
+    if not rs:
         return res("Requirement not found", {}, 404)
-    return res("ok", {**r.to_dict(allocate().get(r.id)), "history": [h.to_dict() for h in r.history]})
+    return res("ok", {**_out(rs), "history": [h.to_dict() for h in rs.history]})
 
 
 def create_requirements(data, user_id=None):
-    """Site + one line per skill: lines = [{skill, required, requiredBy}]."""
-    lines = data.get("lines") or [{"skill": data.get("skill"), "required": data.get("required"),
-                                   "requiredBy": data.get("requiredBy")}]
-    lines = [l for l in lines if l and (_clean(l.get("skill")) or l.get("required"))]
-    if not lines:
-        return res("Add at least one skill with its manpower", {}, 400)
-    thread = None
+    """One requirement: site, requiredBy, remarks, lines = [{skill, required}]."""
+    rs = MobRequirementSet(created_by=int(user_id) if user_id else None)
     if data.get("threadId"):
-        thread = db.session.get(GangThread, int(data["threadId"]))
-    made = []
+        rs.thread = db.session.get(GangThread, int(data["threadId"]))
     try:
-        for i, line in enumerate(lines, 1):
-            r = MobRequirement(created_by=int(user_id) if user_id else None, thread=thread)
-            try:
-                _apply(r, {"site": data.get("site"), "remarks": data.get("remarks"),
-                           "skill": line.get("skill"), "required": line.get("required"),
-                           "requiredBy": line.get("requiredBy") or data.get("requiredBy")})
-            except ValueError as e:
-                raise ValueError(f"Line {i}: {e}" if len(lines) > 1 else str(e))
-            _log(r, "created", {}, None, user_id)
-            db.session.add(r)
-            db.session.flush()
-            made.append(r)
+        _apply(rs, {**data, "lines": data.get("lines") or []}, user_id)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), {}, 400)
+    db.session.add(rs)
+    db.session.flush()
+    _log(rs, "created", {}, None, user_id)
     db.session.commit()
-    return res(f"Requirement added for {len(made)} skill{'s' if len(made) != 1 else ''}",
-               [r.to_dict(allocate().get(r.id)) for r in made], 201)
+    n = len(rs.lines)
+    return res(f"Requirement {rs.code} added with {n} skill{'s' if n != 1 else ''}", _out(rs), 201)
 
 
-def update_requirement(rid, data, user_id=None):
-    r = db.session.get(MobRequirement, rid)
-    if not r:
+def update_requirement(sid, data, user_id=None):
+    rs = db.session.get(MobRequirementSet, sid)
+    if not rs:
         return res("Requirement not found", {}, 404)
-    before = _snapshot(r)
+    before = _snapshot(rs)
     try:
-        _apply(r, data)
+        _apply(rs, data, user_id)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), {}, 400)
-    _log(r, "updated", before, data.get("changeNote"), user_id)
-    r.updated_at = datetime.utcnow()
+    _log(rs, "updated", before, data.get("changeNote"), user_id)
+    rs.updated_at = datetime.utcnow()
     db.session.commit()
-    return res("Requirement updated", r.to_dict(allocate().get(r.id)))
+    return res("Requirement updated", _out(rs))
 
 
-def delete_requirement(rid):
-    r = db.session.get(MobRequirement, rid)
-    if not r:
+def delete_requirement(sid):
+    rs = db.session.get(MobRequirementSet, sid)
+    if not rs:
         return res("Requirement not found", {}, 404)
-    # gangs are matched by site + skill, so they simply stop counting towards it
-    GangMobilization.query.filter_by(requirement_id=rid).update({"requirement_id": None})
-    db.session.delete(r)
+    ids = [l.id for l in rs.lines]
+    if ids:   # gangs are matched by site + skill, so they simply stop counting towards it
+        GangMobilization.query.filter(GangMobilization.requirement_id.in_(ids)).update(
+            {"requirement_id": None}, synchronize_session=False)
+    db.session.delete(rs)
     db.session.commit()
     return res("Requirement deleted", {})
