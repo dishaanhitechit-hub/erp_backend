@@ -1,8 +1,8 @@
-"""sale order item cc added
+"""sale order item cc added mg
 
-Revision ID: 8caac36597b2
-Revises: e3c9f1a7b5d4
-Create Date: 2026-11-30 01:37:15.616723
+Revision ID: b6dd5d8260a8
+Revises: f5a2c8e1d3b9
+Create Date: 2026-11-30 11:39:13.073844
 
 """
 from alembic import op
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '8caac36597b2'
-down_revision = 'e3c9f1a7b5d4'
+revision = 'b6dd5d8260a8'
+down_revision = 'f5a2c8e1d3b9'
 branch_labels = None
 depends_on = None
 
