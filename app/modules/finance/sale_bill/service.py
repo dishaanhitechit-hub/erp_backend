@@ -328,16 +328,6 @@ def get_orders_with_pending_bills(data):
                 else:
                     lock_status = "Booked"
 
-                # Hide fully-used cert bills where only Approved sale bills
-                # reference them (Booked) and all basic amount is billed.
-                # Remaining would be GST-only which is already on the approved bill.
-                if lock_status == "Booked":
-                    basic_billed = sum(
-                        Decimal(str(v)) for v in billed_by_cc.values()
-                    ) if billed_by_cc else Decimal("0")
-                    if basic_billed >= total_basic and total_basic > 0:
-                        continue
-
                 # First item CC for backward compatibility
                 first_cc = all_items[0].cc_code if all_items else (boq_items[0].cc_code if boq_items else None)
                 pending_bills.append({
