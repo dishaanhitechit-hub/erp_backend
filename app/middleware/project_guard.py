@@ -16,8 +16,6 @@ Not checked here:
     approval path (is_current_approver).
   * super_admin.
 
-Company-wide accounting setup (financial year, historical posting, GST fix)
-is admin / super_admin only (ADMIN_ONLY).
 """
 import importlib
 
@@ -92,12 +90,6 @@ RULES = {
     "/finance/fund-head/adjustment": (("fund_head",), "fundHead:FundHeadAdjustment", "project_code"),
 }
 
-# Company-wide setup writes: admin / super_admin only.
-# ADMIN_ONLY = {
-#     "/finance/accounting/financial-year",
-#     "/finance/accounting/historical-posting",
-#     "/finance/accounting/fix-gst-lines",
-# }
 ADMIN_ROLES = {"admin", "super_admin","user"}
 
 # Records here may have no project (company-level); those need an admin.
@@ -185,13 +177,6 @@ def register_project_guard(app):
     @app.before_request
     def project_permission_guard():
         if request.method not in WRITE_METHODS:
-            return None
-
-        if request.path in ADMIN_ONLY:
-            if not _has_valid_token():
-                return None
-            if get_jwt().get("role") not in ADMIN_ROLES:
-                return res("Only admin can do this", [], 403)
             return None
 
         prefix = _match(request.path)
