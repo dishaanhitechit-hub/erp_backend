@@ -81,6 +81,17 @@ class BankTransaction(db.Model):
         db.ForeignKey("petty_cash_docket_voucher.id", ondelete="SET NULL"),
         nullable=True, unique=True,
     )
+    # CR line ↔ Sale Receipt, DR line ↔ Bill Payment (same one-line-one-document rule as dockets)
+    linked_receipt_id = db.Column(
+        db.Integer,
+        db.ForeignKey("sale_receipt_master.id", ondelete="SET NULL"),
+        nullable=True, unique=True,
+    )
+    linked_payment_id = db.Column(
+        db.Integer,
+        db.ForeignKey("bill_payment_receipt_master.id", ondelete="SET NULL"),
+        nullable=True, unique=True,
+    )
     linked_by        = db.Column(db.Integer, db.ForeignKey("users.id"))
     linked_at        = db.Column(db.DateTime)
     reconciled_by    = db.Column(db.Integer, db.ForeignKey("users.id"))
@@ -93,6 +104,10 @@ class BankTransaction(db.Model):
     batch         = db.relationship("BankStatementBatch", backref=db.backref("transactions", passive_deletes=True))
     linked_docket = db.relationship("PettyCashDocketVoucher", foreign_keys=[linked_docket_id],
                                     backref=db.backref("bank_transaction", uselist=False, passive_deletes=True))
+    linked_receipt = db.relationship("SaleReceiptMaster", foreign_keys=[linked_receipt_id],
+                                     backref=db.backref("bank_transaction", uselist=False, passive_deletes=True))
+    linked_payment = db.relationship("BillPaymentReceiptMaster", foreign_keys=[linked_payment_id],
+                                     backref=db.backref("bank_transaction", uselist=False, passive_deletes=True))
 
 
 class BankTransactionLog(db.Model):
@@ -103,8 +118,9 @@ class BankTransactionLog(db.Model):
     id             = db.Column(db.Integer, primary_key=True)
     transaction_id = db.Column(db.Integer, db.ForeignKey("bank_transaction.id", ondelete="CASCADE"),
                                nullable=False, index=True)
-    docket_id      = db.Column(db.Integer, nullable=True)          # kept even if the docket is deleted
-    docket_no      = db.Column(db.String(30), nullable=True)
+    doc_type       = db.Column(db.String(20), nullable=True)       # DOCKET / RECEIPT / PAYMENT (NULL = old docket rows)
+    docket_id      = db.Column(db.Integer, nullable=True)          # linked document id, kept even if it is deleted
+    docket_no      = db.Column(db.String(50), nullable=True)       # linked document number
     action         = db.Column(db.String(30), nullable=False)      # LINK / UNLINK / RECONCILE / UNRECONCILE
     note           = db.Column(db.String(255), nullable=True)
     action_by      = db.Column(db.Integer, db.ForeignKey("users.id"))

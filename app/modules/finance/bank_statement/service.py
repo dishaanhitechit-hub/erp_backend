@@ -31,7 +31,7 @@ from datetime import datetime, date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from flask import g
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 
 from app.extensions import db
 from app.response import res
@@ -212,11 +212,16 @@ def _bank_account(account_id):
     return acc, None
 
 
-def _audit(txn, action, user_id, docket=None, note=None):
+def _audit(txn, action, user_id, doc=None, note=None):
+    if doc is not None:
+        _, spec = _kind_of(doc)
+    else:
+        _, spec, doc = _linked_doc(txn)
     db.session.add(BankTransactionLog(
         transaction_id=txn.id,
-        docket_id=docket.id if docket is not None else txn.linked_docket_id,
-        docket_no=docket.voucher_no if docket is not None else None,
+        doc_type=spec["doc_type"] if spec else None,
+        docket_id=doc.id if doc is not None else None,
+        docket_no=(spec["no"](doc) if doc is not None else None),
         action=action, note=(note or "")[:255] or None, action_by=user_id,
     ))
 
@@ -241,15 +246,21 @@ def _txn_payload(t, with_link=False):
         "refNo":           t.reference_number,
         "isUpi":           bool(t.is_upi),
         "status":          t.reconciliation_status,
-        "reserved":        bool(t.linked_docket_id) and t.reconciliation_status != "Reconciled",
+        "reserved":        _is_linked(t) and t.reconciliation_status != "Reconciled",
         "linkedDocketId":  t.linked_docket_id,
+        "linkedReceiptId": t.linked_receipt_id,
+        "linkedPaymentId": t.linked_payment_id,
         "createdTs":       created_ts(t.created_at),
     }
     if with_link:
-        d = t.linked_docket
+        kind, spec, d = _linked_doc(t)
         out.update({
-            "linkedDocketNo":     d.voucher_no if d else None,
-            "linkedDocketStatus": d.workflow_status if d else None,
+            "linkedDocType":      kind,                               # docket / receipt / payment
+            "linkedDocId":        d.id if d is not None else None,
+            "linkedDocNo":        spec["no"](d) if d is not None else None,
+            "linkedDocStatus":    spec["status"](d) if d is not None else None,
+            "linkedDocketNo":     t.linked_docket.voucher_no if t.linked_docket else None,
+            "linkedDocketStatus": t.linked_docket.workflow_status if t.linked_docket else None,
             "reconciledAt":       _fmt(t.reconciled_at),
         })
     return out
@@ -520,7 +531,7 @@ def list_batches(args, user_id):
         batches = q.order_by(BankStatementBatch.id.desc()).limit(500).all()
         linked = dict(db.session.query(BankTransaction.import_batch_id, func.count(BankTransaction.id))
                       .filter(BankTransaction.import_batch_id.in_([b.id for b in batches] or [0]),
-                              BankTransaction.linked_docket_id.isnot(None))
+                              _linked_sql())
                       .group_by(BankTransaction.import_batch_id))
         out = []
         for b in batches:
@@ -544,11 +555,13 @@ def revert_batch(batch_id, user_id):
             return res("Import already reverted", [], 400)
         # lock the batch's lines so no docket can link one while we delete them
         locked = (db.session.query(BankTransaction.id, BankTransaction.linked_docket_id,
+                                   BankTransaction.linked_receipt_id, BankTransaction.linked_payment_id,
                                    BankTransaction.reconciliation_status)
                   .filter(BankTransaction.import_batch_id == b.id).with_for_update().all())
-        busy = sum(1 for _, linked, st in locked if linked or st == "Reconciled")
+        busy = sum(1 for _, d, r, p, st in locked if d or r or p or st == "Reconciled")
         if busy:
-            return res(f"{busy} transaction(s) of this import are linked to petty cash dockets — unlink them first", [], 400)
+            return res(f"{busy} transaction(s) of this import are linked to dockets / receipts / payments "
+                       "— unlink them first", [], 400)
         n = BankTransaction.query.filter_by(import_batch_id=b.id).delete(synchronize_session=False)
         b.status = "Reverted"
         b.reverted_by = user_id
@@ -580,9 +593,9 @@ def list_transactions(args, user_id):
         if st == "Reconciled":
             q = q.filter(BankTransaction.reconciliation_status == "Reconciled")
         elif st == "Reserved":
-            q = q.filter(BankTransaction.reconciliation_status == "Unreconciled", BankTransaction.linked_docket_id.isnot(None))
+            q = q.filter(BankTransaction.reconciliation_status == "Unreconciled", _linked_sql())
         elif st == "Unreconciled":
-            q = q.filter(BankTransaction.reconciliation_status == "Unreconciled", BankTransaction.linked_docket_id.is_(None))
+            q = q.filter(BankTransaction.reconciliation_status == "Unreconciled", _unlinked_sql())
         if args.get("fromDate"):
             q = q.filter(BankTransaction.transaction_date >= args["fromDate"])
         if args.get("toDate"):
@@ -623,7 +636,8 @@ def transaction_history(txn_id, user_id):
         return res("History fetched", {
             "transaction": _txn_payload(t, with_link=True),
             "importedBy": _username(t.created_by), "importedAt": _fmt(t.created_at),
-            "history": [{"action": l.action, "docketId": l.docket_id, "docketNo": l.docket_no, "note": l.note,
+            "history": [{"action": l.action, "docType": (l.doc_type or "DOCKET") if l.docket_id else None,
+                         "docketId": l.docket_id, "docketNo": l.docket_no, "note": l.note,
                          "by": l.user.username if l.user else None, "at": _fmt(l.action_at)} for l in logs],
         }, 200)
     except Exception as e:
@@ -639,8 +653,8 @@ def update_transaction_site(txn_id, data, user_id):
             return res("Transaction not found", [], 404)
         if not _can_account(user_id, t.bank_account_id, "EDIT"):
             return res("You do not have edit access to this bank account's statements", [], 403)
-        if t.linked_docket_id or t.reconciliation_status == "Reconciled":
-            return res("This line is already linked to a docket — unlink it from the docket before changing the site", [], 400)
+        if _is_linked(t) or t.reconciliation_status == "Reconciled":
+            return res("This line is already linked to a document — unlink it there before changing the site", [], 400)
 
         site = _s(data.get("site")).upper() or None
         if site:
@@ -664,18 +678,92 @@ def update_transaction_site(txn_id, data, user_id):
 
 
 # ══════════════════════════════════════════════════════════════════
-# PETTY CASH DOCKET — picker + link lifecycle
+# DOCUMENT LINKS — petty cash docket (DR), sale receipt (CR), bill payment (DR)
+# One bank line ↔ one document. Reserve on save, reconcile when the document
+# is final (docket / payment: final approval; receipt: on save — it has no
+# approval). Reject / delete / cancel / unlink frees the line.
 # ══════════════════════════════════════════════════════════════════
 
-def available_for_docket(args, user_id):
-    """Unreconciled DR lines of this site + bank account that no other docket holds."""
-    try:
+def _kinds():
+    from app.models.pettyCashDocketVoucher import PettyCashDocketVoucher
+    from app.models.saleReceipt import SaleReceiptMaster
+    from app.models.billPaymentReceipt import BillPaymentReceiptMaster
+    return {
+        "docket": dict(model=PettyCashDocketVoucher, col="linked_docket_id", rel="linked_docket", type="DR",
+                       doc_type="DOCKET", label="docket", page="petty_cash",
+                       bank=lambda d: d.bank_cash_id, amount=lambda d: d.total_amount, no=lambda d: d.voucher_no,
+                       total_label="Docket total", status=lambda d: d.workflow_status),
+        "receipt": dict(model=SaleReceiptMaster, col="linked_receipt_id", rel="linked_receipt", type="CR",
+                        doc_type="RECEIPT", label="receipt", page="receipt",
+                        bank=lambda d: d.bank_ac_id, amount=lambda d: d.total_amount, no=lambda d: d.receipt_no,
+                        total_label="Receipt amount", status=lambda d: "Posted"),
+        "payment": dict(model=BillPaymentReceiptMaster, col="linked_payment_id", rel="linked_payment", type="DR",
+                        doc_type="PAYMENT", label="payment", page="payment",
+                        bank=lambda d: d.bank_ac_id, amount=lambda d: d.total_invoice_amount, no=lambda d: d.receipt_no,
+                        total_label="Payment amount", status=lambda d: d.workflow_status),
+    }
+
+
+_LINK_COLS = ("linked_docket_id", "linked_receipt_id", "linked_payment_id")
+
+
+def _kind_of(doc):
+    for k, spec in _kinds().items():
+        if isinstance(doc, spec["model"]):
+            return k, spec
+    raise LinkError("This document type cannot be linked to a bank transaction")
+
+
+def _is_linked(t):
+    return any(getattr(t, c) for c in _LINK_COLS)
+
+
+def _linked_sql():
+    return or_(*[getattr(BankTransaction, c).isnot(None) for c in _LINK_COLS])
+
+
+def _unlinked_sql():
+    return and_(*[getattr(BankTransaction, c).is_(None) for c in _LINK_COLS])
+
+
+def _linked_doc(t):
+    """(kind, spec, document) the line is linked to, or (None, None, None)."""
+    for k, spec in _kinds().items():
+        if getattr(t, spec["col"]):
+            return k, spec, getattr(t, spec["rel"])
+    return None, None, None
+
+
+def _line_amount(t):
+    return Decimal(str((t.debit_amount if t.transaction_type == "DR" else t.credit_amount) or 0)).quantize(_TWO)
+
+
+def _mode(doc):
+    return (getattr(doc, "mode_of_payment", None) or getattr(doc, "payment_mode", None) or "").lower()
+
+
+def _can_pick(kind, project_code, user_id):
+    if _is_super(user_id):
+        return True
+    if kind == "docket":
         from app.modules.work_flow import is_creator
+        return is_creator(project_code, "petty_cash", user_id)
+    from app.middleware.project_guard import _user_has_edit
+    return _user_has_edit(project_code, int(user_id), (_kinds()[kind]["page"],))
+
+
+def available_lines(kind, args, user_id):
+    """Unreconciled lines of this site + bank account (DR for docket / payment, CR for receipt)
+    that no other document holds; the document being edited keeps seeing its own line."""
+    try:
+        spec = _kinds().get(kind)
+        if not spec:
+            return res("Unknown document type", [], 400)
         project_code = args.get("projectCode")
         if not project_code:
             return res("projectCode required", [], 400)
-        if not is_creator(project_code, "petty_cash", user_id):
-            return res("You are not authorized to create docket vouchers", [], 403)
+        if not _can_pick(kind, project_code, user_id):
+            return res(f"You are not authorized to create {spec['label']}s in {project_code}", [], 403)
         acc, err = _bank_account(args.get("bankCashId"))
         if err:
             return err
@@ -683,21 +771,20 @@ def available_for_docket(args, user_id):
         if not project or not BankCashProject.query.filter_by(bank_cash_id=acc.id, project_id=project.id).first():
             return res("This account is not linked to the project", [], 400)
 
-        docket_id = int(args["docketId"]) if str(args.get("docketId") or "").isdigit() else None
+        raw_doc = args.get("docId") or args.get("docketId")
+        doc_id = int(raw_doc) if str(raw_doc or "").isdigit() else None
+        col = getattr(BankTransaction, spec["col"])
         q = BankTransaction.query.filter(
             BankTransaction.bank_account_id == acc.id,
             BankTransaction.site_code == project.project_code,        # site filter is mandatory
-            BankTransaction.transaction_type == "DR",
-            BankTransaction.reconciliation_status == "Unreconciled",
+            BankTransaction.transaction_type == spec["type"],
         )
-        if docket_id:
-            q = q.filter(or_(BankTransaction.linked_docket_id.is_(None), BankTransaction.linked_docket_id == docket_id))
-        else:
-            q = q.filter(BankTransaction.linked_docket_id.is_(None))
-        kind = (args.get("kind") or "all").lower()
-        if kind == "upi":
+        free = and_(BankTransaction.reconciliation_status == "Unreconciled", _unlinked_sql())
+        q = q.filter(or_(free, col == doc_id) if doc_id else free)
+        kind_f = (args.get("kind") or "all").lower()
+        if kind_f == "upi":
             q = q.filter(BankTransaction.is_upi.is_(True))
-        elif kind == "bank":
+        elif kind_f == "bank":
             q = q.filter(BankTransaction.is_upi.is_(False))
         if args.get("fromDate"):
             q = q.filter(BankTransaction.transaction_date >= args["fromDate"])
@@ -709,13 +796,18 @@ def available_for_docket(args, user_id):
                              BankTransaction.to_cr.ilike(t), BankTransaction.reference_number.ilike(t)))
         rows = q.order_by(BankTransaction.transaction_date.desc(), BankTransaction.id.desc()).limit(500).all()
         return res("Transactions fetched", {"site": project.project_code, "bankCode": acc.bank_code,
-                                            "list": [_txn_payload(t) for t in rows]}, 200)
+                                            "type": spec["type"], "list": [_txn_payload(t) for t in rows]}, 200)
     except Exception as e:
         return res(str(e), [], 500)
 
 
-def reserve_for_docket(txn_id, voucher, user_id):
+def available_for_docket(args, user_id):
+    return available_lines("docket", args, user_id)
+
+
+def reserve_line(txn_id, doc, user_id):
     """Lock + validate + link. Caller commits. Raises LinkError on a rule failure."""
+    kind, spec = _kind_of(doc)
     try:
         txn_id = int(txn_id)
     except (TypeError, ValueError):
@@ -723,63 +815,138 @@ def reserve_for_docket(txn_id, voucher, user_id):
     t = BankTransaction.query.filter_by(id=txn_id).with_for_update().first()
     if not t:
         raise LinkError("Bank transaction not found")
-    if (voucher.mode_of_payment or "").lower() == "cash":
-        raise LinkError("A Cash docket cannot be linked to a bank transaction")
-    if t.transaction_type != "DR":
-        raise LinkError("Only DR (outgoing) bank transactions can be linked to an expense docket")
-    if t.bank_account_id != voucher.bank_cash_id:
-        raise LinkError("The bank transaction belongs to a different bank account than the docket")
-    if (t.site_code or "").upper() != (voucher.project_code or "").upper():
-        raise LinkError(f"The bank transaction belongs to site {t.site_code or '(none)'}, not {voucher.project_code}")
-    if t.reconciliation_status == "Reconciled" and t.linked_docket_id != voucher.id:
-        raise LinkError("This bank transaction is already reconciled")
-    if t.linked_docket_id and t.linked_docket_id != voucher.id:
-        raise LinkError("This bank transaction is already linked to another docket — fetch the list again")
-    total = Decimal(str(voucher.total_amount or 0)).quantize(_TWO)
-    if total != Decimal(str(t.debit_amount or 0)).quantize(_TWO):
-        raise LinkError(f"Docket total {total:,.2f} must equal the bank transaction DR amount {t.debit_amount:,.2f}")
-    if t.linked_docket_id != voucher.id:
-        t.linked_docket_id = voucher.id
+    if _mode(doc) == "cash":
+        raise LinkError(f"A Cash {spec['label']} cannot be linked to a bank transaction")
+    if t.transaction_type != spec["type"]:
+        direction = "DR (outgoing)" if spec["type"] == "DR" else "CR (incoming)"
+        raise LinkError(f"Only {direction} bank transactions can be linked to a {spec['label']}")
+    if t.bank_account_id != spec["bank"](doc):
+        raise LinkError(f"The bank transaction belongs to a different bank account than the {spec['label']}")
+    if (t.site_code or "").upper() != (doc.project_code or "").upper():
+        raise LinkError(f"The bank transaction belongs to site {t.site_code or '(none)'}, not {doc.project_code}")
+    mine = getattr(t, spec["col"]) == doc.id
+    if not mine:
+        if t.reconciliation_status == "Reconciled":
+            raise LinkError("This bank transaction is already reconciled")
+        if _is_linked(t):
+            _, ospec, odoc = _linked_doc(t)
+            other = f"{ospec['label']} {ospec['no'](odoc)}" if odoc is not None else f"another {ospec['label']}"
+            raise LinkError(f"This bank transaction is already linked to {other} — fetch the list again")
+    total = Decimal(str(spec["amount"](doc) or 0)).quantize(_TWO)
+    line = _line_amount(t)
+    if total != line:
+        raise LinkError(f"{spec['total_label']} {total:,.2f} must equal the bank transaction "
+                        f"{spec['type']} amount {line:,.2f}")
+    if not mine:
+        setattr(t, spec["col"], doc.id)
         t.linked_by = user_id
         t.linked_at = datetime.utcnow()
-        _audit(t, "LINK", user_id, voucher)
+        _audit(t, "LINK", user_id, doc)
     return t
 
 
-def release_for_docket(voucher, user_id, note=None):
-    """Unlink whatever transaction this docket holds (not if already reconciled). Caller commits."""
-    t = BankTransaction.query.filter_by(linked_docket_id=voucher.id).with_for_update().first()
+def release_line(doc, user_id, note=None, force=False):
+    """Unlink whatever line this document holds. A reconciled line is only freed with
+    force=True (receipt edit / delete, cancellation); otherwise LinkError. Caller commits."""
+    kind, spec = _kind_of(doc)
+    if not getattr(doc, "id", None):
+        return None
+    t = BankTransaction.query.filter(getattr(BankTransaction, spec["col"]) == doc.id).with_for_update().first()
     if not t:
         return None
     if t.reconciliation_status == "Reconciled":
-        raise LinkError("The linked bank transaction is already reconciled and cannot be unlinked")
-    _audit(t, "UNLINK", user_id, voucher, note)
-    t.linked_docket_id = None
+        if not force:
+            raise LinkError("The linked bank transaction is already reconciled and cannot be unlinked")
+        t.reconciliation_status = "Unreconciled"
+        t.reconciled_by = None
+        t.reconciled_at = None
+        _audit(t, "UNRECONCILE", user_id, doc, note)
+    _audit(t, "UNLINK", user_id, doc, note)
+    setattr(t, spec["col"], None)
     t.linked_by = None
     t.linked_at = None
     return t
 
 
-def current_txn_id(voucher):
-    t = BankTransaction.query.filter_by(linked_docket_id=voucher.id).first()
+def current_line_id(doc):
+    kind, spec = _kind_of(doc)
+    if not getattr(doc, "id", None):
+        return None
+    t = BankTransaction.query.filter(getattr(BankTransaction, spec["col"]) == doc.id).first()
     return t.id if t else None
 
 
-def reconcile_for_docket(voucher, user_id):
-    """Final approval → Reconciled. Caller commits."""
-    t = BankTransaction.query.filter_by(linked_docket_id=voucher.id).with_for_update().first()
+def reconcile_line(doc, user_id, note=None):
+    """Document is final → Reconciled. Caller commits."""
+    kind, spec = _kind_of(doc)
+    t = BankTransaction.query.filter(getattr(BankTransaction, spec["col"]) == doc.id).with_for_update().first()
     if not t or t.reconciliation_status == "Reconciled":
         return t
-    total = Decimal(str(voucher.total_amount or 0)).quantize(_TWO)
-    if total != Decimal(str(t.debit_amount or 0)).quantize(_TWO):
-        raise LinkError(f"Docket total {total:,.2f} no longer equals the linked bank DR amount {t.debit_amount:,.2f}")
+    total = Decimal(str(spec["amount"](doc) or 0)).quantize(_TWO)
+    if total != _line_amount(t):
+        raise LinkError(f"{spec['total_label']} {total:,.2f} no longer equals the linked bank "
+                        f"{spec['type']} amount {_line_amount(t):,.2f}")
     t.reconciliation_status = "Reconciled"
     t.reconciled_by = user_id
     t.reconciled_at = datetime.utcnow()
-    _audit(t, "RECONCILE", user_id, voucher, "Docket final approved")
+    _audit(t, "RECONCILE", user_id, doc, note or f"{spec['label'].capitalize()} final")
     return t
 
 
-def docket_link_payload(voucher):
-    t = BankTransaction.query.filter_by(linked_docket_id=voucher.id).first()
+def unreconcile_line(doc, user_id, note=None):
+    """Approval undone (reback after approval): the line stays linked = reserved. Caller commits."""
+    kind, spec = _kind_of(doc)
+    t = BankTransaction.query.filter(getattr(BankTransaction, spec["col"]) == doc.id).with_for_update().first()
+    if t and t.reconciliation_status == "Reconciled":
+        t.reconciliation_status = "Unreconciled"
+        t.reconciled_by = None
+        t.reconciled_at = None
+        _audit(t, "UNRECONCILE", user_id, doc, note)
+    return t
+
+
+def sync_line(doc, data, user_id, note="Changed on edit"):
+    """Apply the bankTxnId the form sent (only when the key is present):
+    '' / null → unlink, same id → re-check amount, other id → swap. Caller commits."""
+    if "bankTxnId" not in data:
+        return None
+    raw = data.get("bankTxnId")
+    new_id = int(raw) if str(raw or "").strip().isdigit() else None
+    if _mode(doc) == "cash":
+        new_id = None
+    cur = current_line_id(doc)
+    if cur and cur != new_id:
+        release_line(doc, user_id, note, force=True)
+    if new_id:
+        return reserve_line(new_id, doc, user_id)
+    return None
+
+
+def line_payload(doc):
+    kind, spec = _kind_of(doc)
+    if not getattr(doc, "id", None):
+        return None
+    t = BankTransaction.query.filter(getattr(BankTransaction, spec["col"]) == doc.id).first()
     return _txn_payload(t) if t else None
+
+
+# ── petty cash docket names (kept for existing callers) ──────────
+
+def reserve_for_docket(txn_id, voucher, user_id):
+    return reserve_line(txn_id, voucher, user_id)
+
+
+def release_for_docket(voucher, user_id, note=None):
+    return release_line(voucher, user_id, note)
+
+
+def current_txn_id(voucher):
+    return current_line_id(voucher)
+
+
+def reconcile_for_docket(voucher, user_id):
+    return reconcile_line(voucher, user_id, "Docket final approved")
+
+
+def docket_link_payload(voucher):
+    return line_payload(voucher)

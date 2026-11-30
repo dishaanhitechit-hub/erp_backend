@@ -208,10 +208,8 @@ def reverse_for_reback(entry, record, user_id, remarks=None):
 
 
 def _release_bank_line(record, user_id):
-    U = _U()
-    U._unreconcile_bank_line(record, user_id)
-    from app.modules.finance.bank_statement.service import release_for_docket
-    release_for_docket(record, user_id, "Docket cancelled")
+    from app.modules.finance.bank_statement.service import release_line
+    release_line(record, user_id, "Cancelled", force=True)
 
 
 def write_cancel_history(project_code, module_code, record_id, level_no, user_id, comments):
