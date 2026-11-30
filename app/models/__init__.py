@@ -76,5 +76,6 @@ from .journalVoucher import PettyCashJournalVoucher, PettyCashJournalLine
 from .budget import BudgetMaster, BudgetItem, BudgetItemCCCode
 from .accounting import FinancialYear, AccountingLedger, AccountingLedgerLine
 from .stockLedger import StockLedger
+from .closingStock import ClosingStockMaster, ClosingStockItem
 from .gang_tracker import *
 from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer, FundHeadAdjustment

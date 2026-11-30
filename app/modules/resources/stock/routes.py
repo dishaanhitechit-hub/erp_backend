@@ -1,10 +1,18 @@
 from flask import Blueprint, request
-from flask_jwt_extended import jwt_required
+from flask_jwt_extended import jwt_required, get_jwt_identity
+from datetime import datetime
 
 from app.response import res
 from app.modules.resources.stock.service import (
     get_stock_list,
     get_stock_item_detail,
+    get_stock_ledger_summary,
+    get_stock_ledger_movements,
+    get_closing_stock_list,
+    get_closing_stock_detail,
+    create_closing_stock,
+    finalize_closing_stock,
+    delete_closing_stock,
 )
 
 stock_bp = Blueprint("stock", __name__)
@@ -70,3 +78,92 @@ def stock_item_detail():
         gin_page=gin_page,
         entries_limit=entries_limit,
     )
+
+
+# ══════════════════════════════════════════════════════════════════
+# GET /resource/stock/ledger-summary
+# Stock positions from stock_ledger (WAC-based), grouped by CC
+# ══════════════════════════════════════════════════════════════════
+
+@stock_bp.route("/ledger-summary", methods=["GET"])
+@jwt_required()
+def stock_ledger_summary():
+    project_code = request.args.get("project_code", "").strip()
+    as_of_date = request.args.get("as_of_date", "").strip() or None
+    if not project_code:
+        return res("project_code is required", [], 400)
+    return get_stock_ledger_summary(project_code, as_of_date)
+
+
+# ══════════════════════════════════════════════════════════════════
+# GET /resource/stock/ledger-movements
+# Chronological stock_ledger entries for one item
+# ══════════════════════════════════════════════════════════════════
+
+@stock_bp.route("/ledger-movements", methods=["GET"])
+@jwt_required()
+def stock_ledger_movements():
+    project_code = request.args.get("project_code", "").strip()
+    item_code = request.args.get("item_code", "").strip()
+    location_id = request.args.get("location_id", "").strip() or None
+    from_date = request.args.get("from_date", "").strip() or None
+    to_date = request.args.get("to_date", "").strip() or None
+    page = int(request.args.get("page", 1))
+    limit = int(request.args.get("limit", 50))
+
+    if not project_code:
+        return res("project_code is required", [], 400)
+    if not item_code:
+        return res("item_code is required", [], 400)
+
+    return get_stock_ledger_movements(
+        project_code, item_code, location_id, from_date, to_date, page, limit
+    )
+
+
+# ══════════════════════════════════════════════════════════════════
+# CLOSING STOCK ROUTES
+# ══════════════════════════════════════════════════════════════════
+
+@stock_bp.route("/closing-stock/list", methods=["GET"])
+@jwt_required()
+def closing_stock_list():
+    project_code = request.args.get("project_code", "").strip()
+    if not project_code:
+        return res("project_code is required", [], 400)
+    return get_closing_stock_list(project_code)
+
+
+@stock_bp.route("/closing-stock/<int:closing_stock_id>", methods=["GET"])
+@jwt_required()
+def closing_stock_detail(closing_stock_id):
+    return get_closing_stock_detail(closing_stock_id)
+
+
+@stock_bp.route("/closing-stock/create", methods=["POST"])
+@jwt_required()
+def closing_stock_create():
+    user_id = get_jwt_identity()
+    data = request.get_json() or {}
+    project_code = data.get("project_code", "").strip()
+    financial_year_id = data.get("financial_year_id")
+    closing_date = data.get("closing_date", "").strip()
+    description = data.get("description", "").strip()
+
+    if not project_code or not financial_year_id or not closing_date:
+        return res("project_code, financial_year_id, and closing_date are required", None, 400)
+
+    return create_closing_stock(project_code, financial_year_id, closing_date, description, user_id)
+
+
+@stock_bp.route("/closing-stock/<int:closing_stock_id>/finalize", methods=["POST"])
+@jwt_required()
+def closing_stock_finalize(closing_stock_id):
+    user_id = get_jwt_identity()
+    return finalize_closing_stock(closing_stock_id, user_id)
+
+
+@stock_bp.route("/closing-stock/<int:closing_stock_id>", methods=["DELETE"])
+@jwt_required()
+def closing_stock_delete(closing_stock_id):
+    return delete_closing_stock(closing_stock_id)

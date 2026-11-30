@@ -358,3 +358,412 @@ def get_stock_item_detail(project_code, item_code=None, is_asset=False, search=N
         return res("Stock item detail fetched", detail, 200)
 
     return res("itemCode or search is required", [], 400)
+
+
+# ══════════════════════════════════════════════════════════════════
+# STOCK LEDGER SUMMARY  —  from stock_ledger table (WAC-based)
+# Groups by CC code, shows each item's running qty/value/WAC
+# ══════════════════════════════════════════════════════════════════
+
+def get_stock_ledger_summary(project_code, as_of_date=None):
+    from app.models.stockLedger import StockLedger
+    from sqlalchemy import func as sqlfunc
+
+    # Subquery: latest stock_ledger entry per (item, project, location)
+    filters = [
+        StockLedger.is_reversal == False,
+        StockLedger.project_code == project_code,
+    ]
+    if as_of_date:
+        filters.append(StockLedger.transaction_date <= as_of_date)
+
+    sub = (
+        db.session.query(
+            StockLedger.item_id,
+            StockLedger.item_code,
+            StockLedger.location_id,
+            sqlfunc.max(StockLedger.id).label("max_id"),
+        )
+        .filter(*filters)
+        .group_by(StockLedger.item_id, StockLedger.item_code, StockLedger.location_id)
+        .subquery()
+    )
+
+    rows = (
+        db.session.query(
+            StockLedger.item_id,
+            StockLedger.item_code,
+            StockLedger.location_id,
+            StockLedger.running_qty,
+            StockLedger.running_value,
+        )
+        .join(sub, StockLedger.id == sub.c.max_id)
+        .filter(StockLedger.running_qty > 0)
+        .all()
+    )
+
+    if not rows:
+        return res("Stock ledger summary fetched", [], 200)
+
+    # Enrich with item master + CC code info
+    item_codes = list({r.item_code for r in rows if r.item_code})
+    item_map = {}
+    if item_codes:
+        for i in db.session.query(Item).filter(Item.item_code.in_(item_codes)).all():
+            item_map[i.item_code] = i
+
+    cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})
+    cc_map = {}
+    if cc_ids:
+        for cc in db.session.query(CCCode).filter(CCCode.id.in_(cc_ids)).all():
+            cc_map[cc.id] = cc
+
+    groups = defaultdict(lambda: {"items": [], "totalValue": Decimal("0")})
+
+    for r in rows:
+        rq = Decimal(str(r.running_qty or 0))
+        rv = Decimal(str(r.running_value or 0))
+        wac = (rv / rq).quantize(Decimal("0.01")) if rq > 0 else Decimal("0")
+
+        master = item_map.get(r.item_code)
+        cc_id = master.cc_code_id if master else None
+        cc = cc_map.get(cc_id) if cc_id else None
+        group_key = cc_id or "__none__"
+
+        groups[group_key]["ccCode"] = cc.cc_code if cc else None
+        groups[group_key]["ccName"] = cc.cc_name if cc else None
+        groups[group_key]["totalValue"] += rv
+        groups[group_key]["items"].append({
+            "itemId": r.item_id,
+            "itemCode": r.item_code,
+            "itemName": master.item_name if master else None,
+            "unit": master.unit.unit_name if master and master.unit else None,
+            "locationId": r.location_id,
+            "closingQty": float(rq),
+            "wacRate": float(wac),
+            "closingValue": float(rv),
+        })
+
+    result = []
+    for sl, gdata in enumerate(groups.values(), start=1):
+        result.append({
+            "slNo": sl,
+            "ccCode": gdata["ccCode"],
+            "ccName": gdata["ccName"],
+            "totalValue": float(gdata["totalValue"]),
+            "items": [
+                {"slNo": f"{sl}.{i}", **item}
+                for i, item in enumerate(gdata["items"], start=1)
+            ],
+        })
+
+    return res("Stock ledger summary fetched", result, 200)
+
+
+# ══════════════════════════════════════════════════════════════════
+# STOCK LEDGER MOVEMENTS  —  chronological entries for one item
+# ══════════════════════════════════════════════════════════════════
+
+def get_stock_ledger_movements(project_code, item_code, location_id=None,
+                                from_date=None, to_date=None, page=1, limit=50):
+    from app.models.stockLedger import StockLedger
+
+    q = (
+        StockLedger.query
+        .filter(
+            StockLedger.project_code == project_code,
+            StockLedger.item_code == item_code,
+        )
+        .order_by(StockLedger.transaction_date.asc(), StockLedger.id.asc())
+    )
+    if location_id:
+        q = q.filter(StockLedger.location_id == location_id)
+    if from_date:
+        q = q.filter(StockLedger.transaction_date >= from_date)
+    if to_date:
+        q = q.filter(StockLedger.transaction_date <= to_date)
+
+    total = q.count()
+    total_pages = max(1, -(-total // limit))
+    page = max(1, min(page, total_pages))
+    entries = q.offset((page - 1) * limit).limit(limit).all()
+
+    # Get item master for name/unit
+    master = db.session.query(Item).filter(Item.item_code == item_code).first()
+
+    movements = []
+    for e in entries:
+        qty = float(e.quantity or 0)
+        movements.append({
+            "id": e.id,
+            "date": _fmt_date(e.transaction_date),
+            "sourceType": e.source_type,
+            "sourceId": e.source_id,
+            "type": "GRN" if qty > 0 else "GIN",
+            "qty": abs(qty),
+            "rate": float(e.rate or 0),
+            "amount": float(e.amount or 0),
+            "runningQty": float(e.running_qty or 0),
+            "runningValue": float(e.running_value or 0),
+            "wacRate": round(float(e.running_value or 0) / float(e.running_qty), 2)
+                       if e.running_qty and float(e.running_qty) > 0 else 0,
+            "locationId": e.location_id,
+            "isReversal": e.is_reversal,
+        })
+
+    return res("Stock ledger movements fetched", {
+        "item": {
+            "itemCode": item_code,
+            "itemName": master.item_name if master else None,
+            "unit": master.unit.unit_name if master and master.unit else None,
+        },
+        "pagination": {
+            "currentPage": page,
+            "totalPages": total_pages,
+            "total": total,
+            "limit": limit,
+        },
+        "movements": movements,
+    }, 200)
+
+
+# ══════════════════════════════════════════════════════════════════
+# CLOSING STOCK  —  CRUD
+# ══════════════════════════════════════════════════════════════════
+
+def get_closing_stock_list(project_code):
+    from app.models.closingStock import ClosingStockMaster
+    from app.models.accounting import FinancialYear
+
+    records = (
+        ClosingStockMaster.query
+        .filter(ClosingStockMaster.project_code == project_code)
+        .order_by(ClosingStockMaster.closing_date.desc())
+        .all()
+    )
+
+    result = []
+    for r in records:
+        fy = db.session.query(FinancialYear).get(r.financial_year_id)
+        result.append({
+            "id": r.id,
+            "closingDate": _fmt_date(r.closing_date),
+            "fyCode": fy.fy_code if fy else None,
+            "fyStartDate": _fmt_date(fy.start_date) if fy else None,
+            "fyEndDate": _fmt_date(fy.end_date) if fy else None,
+            "description": r.description,
+            "totalItems": r.total_items,
+            "totalValue": float(r.total_value or 0),
+            "status": r.status,
+            "createdAt": r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else None,
+        })
+
+    return res("Closing stock list fetched", result, 200)
+
+
+def get_closing_stock_detail(closing_stock_id):
+    from app.models.closingStock import ClosingStockMaster, ClosingStockItem
+    from app.models.accounting import FinancialYear
+
+    master = ClosingStockMaster.query.get(closing_stock_id)
+    if not master:
+        return res("Closing stock not found", None, 404)
+
+    fy = db.session.query(FinancialYear).get(master.financial_year_id)
+    items = ClosingStockItem.query.filter_by(closing_stock_id=master.id).all()
+
+    # Group items by CC code
+    groups = defaultdict(lambda: {"items": [], "totalValue": Decimal("0")})
+    for item in items:
+        gk = item.cc_code or "__none__"
+        groups[gk]["ccCode"] = item.cc_code
+        groups[gk]["ccName"] = item.cc_name
+        groups[gk]["totalValue"] += Decimal(str(item.closing_value or 0))
+        groups[gk]["items"].append({
+            "id": item.id,
+            "itemCode": item.item_code,
+            "itemName": item.item_name,
+            "unit": item.unit,
+            "locationId": item.location_id,
+            "closingQty": float(item.closing_qty or 0),
+            "wacRate": float(item.wac_rate or 0),
+            "closingValue": float(item.closing_value or 0),
+        })
+
+    grouped = []
+    for sl, gdata in enumerate(groups.values(), start=1):
+        grouped.append({
+            "slNo": sl,
+            "ccCode": gdata["ccCode"],
+            "ccName": gdata["ccName"],
+            "totalValue": float(gdata["totalValue"]),
+            "items": [
+                {"slNo": f"{sl}.{i}", **it}
+                for i, it in enumerate(gdata["items"], start=1)
+            ],
+        })
+
+    return res("Closing stock detail fetched", {
+        "id": master.id,
+        "closingDate": _fmt_date(master.closing_date),
+        "fyCode": fy.fy_code if fy else None,
+        "description": master.description,
+        "totalItems": master.total_items,
+        "totalValue": float(master.total_value or 0),
+        "status": master.status,
+        "groups": grouped,
+    }, 200)
+
+
+def create_closing_stock(project_code, financial_year_id, closing_date, description, user_id):
+    """
+    Snapshot the stock_ledger running balances as of closing_date
+    and store them as a ClosingStock record.
+    """
+    from app.models.closingStock import ClosingStockMaster, ClosingStockItem
+    from app.models.stockLedger import StockLedger
+    from app.models.accounting import FinancialYear
+    from sqlalchemy import func as sqlfunc
+
+    fy = FinancialYear.query.get(financial_year_id)
+    if not fy:
+        return res("Financial year not found", None, 404)
+
+    # Check duplicate
+    existing = ClosingStockMaster.query.filter_by(
+        financial_year_id=financial_year_id,
+        project_code=project_code,
+    ).first()
+    if existing:
+        return res(
+            f"Closing stock already exists for FY {fy.fy_code} (ID: {existing.id}). "
+            "Delete the existing one first to recreate.",
+            None, 409
+        )
+
+    # Get latest stock position per (item, location) as of closing_date
+    sub = (
+        db.session.query(
+            StockLedger.item_id,
+            StockLedger.item_code,
+            StockLedger.location_id,
+            sqlfunc.max(StockLedger.id).label("max_id"),
+        )
+        .filter(
+            StockLedger.is_reversal == False,
+            StockLedger.project_code == project_code,
+            StockLedger.transaction_date <= closing_date,
+        )
+        .group_by(StockLedger.item_id, StockLedger.item_code, StockLedger.location_id)
+        .subquery()
+    )
+
+    rows = (
+        db.session.query(
+            StockLedger.item_id,
+            StockLedger.item_code,
+            StockLedger.location_id,
+            StockLedger.running_qty,
+            StockLedger.running_value,
+        )
+        .join(sub, StockLedger.id == sub.c.max_id)
+        .filter(StockLedger.running_qty > 0)
+        .all()
+    )
+
+    # Enrich with item + CC info
+    item_codes = list({r.item_code for r in rows if r.item_code})
+    item_map = {}
+    if item_codes:
+        for i in db.session.query(Item).filter(Item.item_code.in_(item_codes)).all():
+            item_map[i.item_code] = i
+
+    cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})
+    cc_map = {}
+    if cc_ids:
+        for cc in db.session.query(CCCode).filter(CCCode.id.in_(cc_ids)).all():
+            cc_map[cc.id] = cc
+
+    # Create master
+    master = ClosingStockMaster(
+        closing_date=closing_date,
+        financial_year_id=financial_year_id,
+        project_code=project_code,
+        description=description or f"Closing Stock as on {closing_date}",
+        status="Draft",
+        created_by=user_id,
+    )
+    db.session.add(master)
+    db.session.flush()
+
+    total_value = Decimal("0")
+    total_items = 0
+
+    for r in rows:
+        rq = Decimal(str(r.running_qty or 0))
+        rv = Decimal(str(r.running_value or 0))
+        if rq <= 0:
+            continue
+
+        wac = (rv / rq).quantize(Decimal("0.01")) if rq > 0 else Decimal("0")
+        m = item_map.get(r.item_code)
+        cc_id = m.cc_code_id if m else None
+        cc = cc_map.get(cc_id) if cc_id else None
+
+        item_entry = ClosingStockItem(
+            closing_stock_id=master.id,
+            item_id=r.item_id,
+            item_code=r.item_code,
+            item_name=m.item_name if m else None,
+            unit=m.unit.unit_name if m and m.unit else None,
+            cc_code=cc.cc_code if cc else None,
+            cc_name=cc.cc_name if cc else None,
+            location_id=r.location_id,
+            closing_qty=rq,
+            wac_rate=wac,
+            closing_value=rv,
+        )
+        db.session.add(item_entry)
+        total_value += rv
+        total_items += 1
+
+    master.total_items = total_items
+    master.total_value = total_value
+    db.session.commit()
+
+    return res("Closing stock created successfully", {
+        "id": master.id,
+        "totalItems": total_items,
+        "totalValue": float(total_value),
+    }, 201)
+
+
+def finalize_closing_stock(closing_stock_id, user_id):
+    from app.models.closingStock import ClosingStockMaster
+
+    master = ClosingStockMaster.query.get(closing_stock_id)
+    if not master:
+        return res("Closing stock not found", None, 404)
+    if master.status == "Finalized":
+        return res("Closing stock is already finalized", None, 400)
+
+    master.status = "Finalized"
+    master.finalized_by = user_id
+    master.finalized_at = datetime.utcnow()
+    db.session.commit()
+
+    return res("Closing stock finalized", {"id": master.id}, 200)
+
+
+def delete_closing_stock(closing_stock_id):
+    from app.models.closingStock import ClosingStockMaster
+
+    master = ClosingStockMaster.query.get(closing_stock_id)
+    if not master:
+        return res("Closing stock not found", None, 404)
+    if master.status == "Finalized":
+        return res("Cannot delete a finalized closing stock", None, 400)
+
+    db.session.delete(master)
+    db.session.commit()
+    return res("Closing stock deleted", None, 200)
