@@ -80,6 +80,33 @@ def _build_detail_payload(bill):
     # Build source index map for items
     source_id_to_index = {s.id: idx for idx, s in enumerate(bill.sources)}
 
+    # Pre-fetch certified bill items for each source (for multi-CC edit support)
+    cert_bill_items_map = {}
+    cc_names = {}
+    for s in bill.sources:
+        if s.certified_bill_id and s.certified_bill_id not in cert_bill_items_map:
+            items = BillingItem.query.filter_by(billing_id=s.certified_bill_id).all()
+            boq   = BillingBoqItem.query.filter_by(billing_id=s.certified_bill_id).all()
+            all_items = list(items) + list(boq)
+            cert_items = []
+            for i in all_items:
+                if i.cc_code and i.cc_code not in cc_names:
+                    cc_names[i.cc_code] = None
+                cert_items.append({
+                    "ccCode":     i.cc_code,
+                    "amount":     float(i.amount or 0),
+                    "gstPercent": float(i.gst_percent or 0),
+                    "gstAmount":  float(i.gst_amount or 0),
+                })
+            cert_bill_items_map[s.certified_bill_id] = cert_items
+    # Resolve CC names
+    if cc_names:
+        for cc in CCCode.query.filter(CCCode.cc_code.in_(cc_names.keys())).all():
+            cc_names[cc.cc_code] = cc.cc_name
+        for cid, items in cert_bill_items_map.items():
+            for it in items:
+                it["ccName"] = cc_names.get(it["ccCode"]) if it["ccCode"] else None
+
     return {
         "id":                  bill.id,
         "saleBillNo":          bill.sale_bill_no,
@@ -137,6 +164,7 @@ def _build_detail_payload(bill):
                 "billingNo":        (s.certified_bill.billing_no or s.certified_bill.erp_no) if s.certified_bill else s.certified_bill_no,
                 "billingDate":      _fmt_date(s.billing_date),
                 "basicAmount":      float(s.basic_amount or 0),
+                "certBillItems":    cert_bill_items_map.get(s.certified_bill_id, []),
             }
             for s in bill.sources
         ],
