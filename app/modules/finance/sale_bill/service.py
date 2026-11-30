@@ -64,16 +64,8 @@ _INACTIVE_STATUSES = ("Draft", "Reback", "Rejected")
 
 
 def _get_cert_bill_total_billed(cert_bill_id):
-    """Sum of basic_amount billed from a cert bill across all active sale bills."""
-    total = db.session.query(
-        func.coalesce(func.sum(SaleBillSource.basic_amount), 0)
-    ).join(
-        SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
-    ).filter(
-        SaleBillSource.certified_bill_id == cert_bill_id,
-        SaleBillMaster.workflow_status.notin_(_INACTIVE_STATUSES),
-    ).scalar()
-    return Decimal(str(total))
+    """Sum of basic + prorated GST billed from a cert bill across active sale bills."""
+    return _calc_total_billed(cert_bill_id, exclude_sale_bill_id=None)
 
 
 def _build_detail_payload(bill):
@@ -249,7 +241,7 @@ def get_orders_with_pending_bills(data):
 
             pending_bills = []
             for b in cert_map.values():
-                original = Decimal(str(b.this_bill_claim or 0))
+                original = Decimal(str(b.this_bill_claim or 0)) + Decimal(str(b.gst_amount or 0))
                 if exclude_sale_bill_id:
                     already_billed = _get_cert_bill_total_billed_excluding(b.id, exclude_sale_bill_id)
                 else:
@@ -388,10 +380,10 @@ def _resolve_sources(data, project_code, exclude_sale_bill_id=None):
 
         basic_amount = Decimal(str(src.get("basicAmount") or 0))
 
-        # Validate partial billing balance
+        # Validate partial billing balance (basic + GST)
         # When editing, exclude the current sale bill's own sources from the already-billed sum
         already_billed = _get_cert_bill_total_billed_excluding(cert_bill.id, exclude_sale_bill_id)
-        original       = Decimal(str(cert_bill.this_bill_claim or 0))
+        original       = Decimal(str(cert_bill.this_bill_claim or 0)) + Decimal(str(cert_bill.gst_amount or 0))
         remaining      = max(original - already_billed, Decimal("0"))
 
         if basic_amount <= 0:
@@ -419,12 +411,20 @@ def _resolve_sources(data, project_code, exclude_sale_bill_id=None):
 
 
 def _get_cert_bill_total_billed_excluding(cert_bill_id, exclude_sale_bill_id=None):
+    """Sum of basic + prorated GST billed, optionally excluding a sale bill."""
+    return _calc_total_billed(cert_bill_id, exclude_sale_bill_id=exclude_sale_bill_id)
+
+
+def _calc_total_billed(cert_bill_id, exclude_sale_bill_id=None):
     """
-    Sum of basicAmount billed from a cert bill across active sale bills,
-    optionally excluding a specific sale bill (for edits).
+    Total (basic + GST) billed from a cert bill across active sale bills.
+    Basic is summed from actual SaleBillItems linked to this cert bill's sources.
+    GST is prorated: (source_basic / bill_basic) * bill_selected_gst.
     """
+    # Find all active sale bills that reference this cert bill
     q = db.session.query(
-        func.coalesce(func.sum(SaleBillSource.basic_amount), 0)
+        SaleBillSource.sale_bill_id,
+        SaleBillSource.id,
     ).join(
         SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
     ).filter(
@@ -433,7 +433,37 @@ def _get_cert_bill_total_billed_excluding(cert_bill_id, exclude_sale_bill_id=Non
     )
     if exclude_sale_bill_id:
         q = q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
-    return Decimal(str(q.scalar()))
+    source_rows = q.all()
+
+    if not source_rows:
+        return Decimal("0")
+
+    total = Decimal("0")
+    seen_bills = {}
+
+    for sale_bill_id, source_id in source_rows:
+        # Basic billed for this source
+        src_basic = Decimal(str(
+            db.session.query(func.coalesce(func.sum(SaleBillItem.basic_amount), 0))
+            .filter(SaleBillItem.source_id == source_id).scalar()
+        ))
+        total += src_basic
+
+        # Accumulate per-bill info for GST proration
+        if sale_bill_id not in seen_bills:
+            bill = SaleBillMaster.query.get(sale_bill_id)
+            bill_basic = Decimal(str(bill.basic_amount or 0))
+            bill_gst = Decimal(str(bill.gst_amount or 0))
+            seen_bills[sale_bill_id] = {"bill_basic": bill_basic, "bill_gst": bill_gst, "src_basic": Decimal("0")}
+        seen_bills[sale_bill_id]["src_basic"] += src_basic
+
+    # Add prorated GST for each bill
+    for info in seen_bills.values():
+        if info["bill_basic"] > 0 and info["bill_gst"] > 0:
+            ratio = info["src_basic"] / info["bill_basic"]
+            total += (info["bill_gst"] * ratio).quantize(Decimal("0.01"))
+
+    return total
 
 
 def create_sale_bill(data, user_id):
