@@ -566,7 +566,7 @@ def list_transactions(args, user_id):
         q = BankTransaction.query
         if allowed is not None:
             if not allowed:
-                return res("Transactions fetched", {"list": [], "total": 0}, 200)
+                return res("Transactions fetched", {"list": [], "total": 0, "totals": {"dr": 0, "cr": 0, "net": 0}}, 200)
             q = q.filter(BankTransaction.bank_account_id.in_(allowed))
         if args.get("bankAccountId"):
             q = q.filter(BankTransaction.bank_account_id == int(args["bankAccountId"]))
@@ -591,14 +591,23 @@ def list_transactions(args, user_id):
             t = f"%{args['search']}%"
             q = q.filter(or_(BankTransaction.description.ilike(t), BankTransaction.by_dr.ilike(t),
                              BankTransaction.to_cr.ilike(t), BankTransaction.reference_number.ilike(t)))
-        total = q.count()
+        # Totals over the whole filtered set (not just this page)
+        cnt, dr_sum, cr_sum = q.with_entities(
+            func.count(BankTransaction.id),
+            func.coalesce(func.sum(BankTransaction.debit_amount), 0),
+            func.coalesce(func.sum(BankTransaction.credit_amount), 0),
+        ).order_by(None).first()
+        total = int(cnt or 0)
+        totals = {"dr": float(dr_sum or 0), "cr": float(cr_sum or 0),
+                  "net": round(float(cr_sum or 0) - float(dr_sum or 0), 2)}
         page = max(int(args.get("page") or 1), 1)
         size = min(max(int(args.get("limit") or args.get("pageSize") or 50), 1), 500)
         rows = (q.order_by(BankTransaction.transaction_date.desc(), BankTransaction.id.desc())
                 .offset((page - 1) * size).limit(size).all())
         set_pagination(total, page, size)  # standard top-level "pagination"
         return res("Transactions fetched", {"list": [_txn_payload(t, with_link=True) for t in rows],
-                                            "total": total, "page": page, "pageSize": size}, 200)
+                                            "total": total, "totals": totals,
+                                            "page": page, "pageSize": size}, 200)
     except Exception as e:
         return res(str(e), [], 500)
 
