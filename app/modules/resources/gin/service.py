@@ -559,6 +559,17 @@ def submit_gin(gin_id, submitted_by=None):
         gin.updated_by = submitted_by
         gin.updated_at = datetime.utcnow()
 
+        if gin.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
+                from app.modules.finance.accounting.posting_engine import post_document
+                post_gin_stock(gin.id, user_id=submitted_by)
+                post_document("gin", gin.id, user_id=submitted_by)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Posting failed for GIN {gin.id}: {e}")
+
         db.session.commit()
 
         try:

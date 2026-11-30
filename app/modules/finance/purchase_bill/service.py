@@ -944,6 +944,15 @@ def submit_purchase_bill(bill_id, user_id):
         bill.updated_by   = user_id
         bill.updated_at   = datetime.utcnow()
 
+        if bill.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("purchase_bill", bill.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for PurchaseBill {bill.id}: {e}")
+
         db.session.commit()
 
         try:

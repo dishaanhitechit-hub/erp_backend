@@ -685,6 +685,17 @@ def submit_grn(grn_id, submitted_by=None):
         grn.updated_by = submitted_by
         grn.updated_at = datetime.utcnow()
 
+        if grn.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
+                from app.modules.finance.accounting.posting_engine import post_document
+                post_grn_stock(grn.id, user_id=submitted_by)
+                post_document("grn", grn.id, user_id=submitted_by)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Posting failed for GRN {grn.id}: {e}")
+
         db.session.commit()
 
         try:

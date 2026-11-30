@@ -396,6 +396,15 @@ def submit_debit_note(dn_id, user_id):
         dn.updated_by   = user_id
         dn.updated_at   = datetime.utcnow()
 
+        if dn.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("debit_note", dn.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for DebitNote {dn.id}: {e}")
+
         db.session.commit()
         return res("Debit note submitted", {"id": dn.id, "workflowStatus": dn.workflow_status}, 200)
 

@@ -452,6 +452,15 @@ def submit_journal_entry(entry_id, user_id):
         entry.updated_by   = user_id
         entry.updated_at   = datetime.utcnow()
 
+        if entry.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("journal_entry", entry.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for JournalEntry {entry.id}: {e}")
+
         db.session.commit()
 
         return res("Journal entry submitted", {

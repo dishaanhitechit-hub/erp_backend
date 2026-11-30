@@ -392,6 +392,15 @@ def submit_credit_note(cn_id, user_id):
         cn.updated_by   = user_id
         cn.updated_at   = datetime.utcnow()
 
+        if cn.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("credit_note", cn.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for CreditNote {cn.id}: {e}")
+
         db.session.commit()
         return res("Credit note submitted", {"id": cn.id, "workflowStatus": cn.workflow_status}, 200)
 

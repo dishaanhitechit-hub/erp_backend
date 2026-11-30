@@ -359,6 +359,15 @@ def submit_contra_entry(entry_id, user_id):
         entry.updated_by   = user_id
         entry.updated_at   = datetime.utcnow()
 
+        if entry.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("contra_entry", entry.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for ContraEntry {entry.id}: {e}")
+
         db.session.commit()
 
         return res("Contra entry submitted", {

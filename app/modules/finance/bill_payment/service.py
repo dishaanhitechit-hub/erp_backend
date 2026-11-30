@@ -1979,6 +1979,13 @@ def submit_bill_payment(receipt_id, user_id):
 
         if r.workflow_status == "Approved":       # no approvers → final at once
             _reconcile_bank_line(r, user_id, "Payment approved (no approvers)")
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("bill_payment", r.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for BillPayment {r.id}: {e}")
         db.session.commit()
 
         try:

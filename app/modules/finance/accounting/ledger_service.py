@@ -72,6 +72,14 @@ def _fmt_date(d):
     return d.strftime("%Y-%m-%d")
 
 
+def _bc_display_name(bc):
+    """Bank/Cash display: name (Acc: number) or just name."""
+    label = bc.bank_name or bc.bank_holder_name or bc.bank_code or ""
+    if bc.bank_account_number:
+        return f"{label} (Acc: {bc.bank_account_number})"
+    return label
+
+
 # ── Source type display names ─────────────────────────────────────────────
 
 # ── P&L income / expense group classification ──────────────────────────────
@@ -212,7 +220,7 @@ def _build_particulars_map(posting_ids, current_account_type, current_account_id
     bc_names = {}
     if bc_ids:
         for bc in BankCash.query.filter(BankCash.id.in_(list(bc_ids))).all():
-            bc_names[bc.id] = bc.bank_name or bc.bank_holder_name or bc.bank_code
+            bc_names[bc.id] = _bc_display_name(bc)
 
     # Build posting_id → set of unique counterparty names
     posting_counterparties = {}
@@ -401,7 +409,7 @@ def _get_account_name(account_type, account_id):
         return f"{v.ledger_code} - {v.ledger_name}" if v else str(account_id)
     elif account_type == "BankCash":
         bc = BankCash.query.get(account_id)
-        return f"{bc.bank_code} - {bc.bank_name or bc.bank_holder_name or ''}" if bc else str(account_id)
+        return f"{bc.bank_code} - {_bc_display_name(bc)}" if bc else str(account_id)
     return str(account_id)
 
 
@@ -486,7 +494,7 @@ def get_trial_balance(params):
             return f"{v.ledger_code} - {v.ledger_name}" if v else str(acct_id)
         elif acct_type == "BankCash":
             bc = bc_cache.get(acct_id)
-            return f"{bc.bank_code} - {bc.bank_name or bc.bank_holder_name or ''}" if bc else str(acct_id)
+            return f"{bc.bank_code} - {_bc_display_name(bc)}" if bc else str(acct_id)
         return str(acct_id)
 
     rows = []
@@ -1069,7 +1077,7 @@ def get_balance_sheet_report(params):
                 "type": "account",
                 "ccId": f"bank_{bc.id}",
                 "ccCode": bc.bank_code,
-                "ccName": bc.bank_name or bc.bank_holder_name or "",
+                "ccName": _bc_display_name(bc),
                 "debit": float(_d(dr)),
                 "credit": float(_d(cr)),
                 "net": float(side_net),
@@ -1089,7 +1097,7 @@ def get_balance_sheet_report(params):
             "type": "bankCash",
             "id": bc.id,
             "code": bc.bank_code,
-            "name": bc.bank_name or bc.bank_holder_name or "",
+            "name": _bc_display_name(bc),
             "accountType": bc.type,
             "balance": float(abs(net)),
         }
@@ -1413,7 +1421,7 @@ def get_day_book(params):
             name_cache[("Vendor", v.id)] = f"{v.ledger_code} - {v.ledger_name}"
     if db_bc_ids:
         for bc in BankCash.query.filter(BankCash.id.in_(list(db_bc_ids))).all():
-            name_cache[("BankCash", bc.id)] = f"{bc.bank_code} - {bc.bank_name or bc.bank_holder_name or ''}"
+            name_cache[("BankCash", bc.id)] = f"{bc.bank_code} - {_bc_display_name(bc)}"
 
     entries = []
     for posting in postings:

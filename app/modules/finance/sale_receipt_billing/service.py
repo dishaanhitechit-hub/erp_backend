@@ -789,6 +789,15 @@ def submit_srb(srb_id, user_id):
         srb.updated_by   = user_id
         srb.updated_at   = datetime.utcnow()
 
+        if srb.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("sale_receipt_billing", srb.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for SRB {srb.id}: {e}")
+
         db.session.commit()
 
         return res("Sale receipt billing submitted", {

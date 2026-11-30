@@ -427,6 +427,15 @@ def submit_payment_voucher(pvm_id, user_id):
         pvm.updated_by   = user_id
         pvm.updated_at   = datetime.utcnow()
 
+        if pvm.workflow_status == "Approved":
+            db.session.flush()
+            try:
+                from app.modules.finance.accounting import post_document
+                post_document("payment_voucher", pvm.id, user_id)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Accounting posting failed for PaymentVoucher {pvm.id}: {e}")
+
         db.session.commit()
 
         try:
