@@ -224,6 +224,7 @@ def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, 
     # ── GRN entries ──────────────────────────────────────────────
     grn_q = (
         db.session.query(
+            GrnMaster.id.label("grn_id"),
             GrnMaster.grn_no,
             GrnMaster.grn_date,
             GrnItem.current_received_qty,
@@ -253,6 +254,7 @@ def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, 
         total_received_qty += qty
         total_received_amt += amount
         grn_entries.append({
+            "grnId":         r.grn_id,
             "grnNo":         r.grn_no,
             "grnDate":       _fmt_date(r.grn_date),
             "receivedQty":   float(qty),
@@ -264,6 +266,7 @@ def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, 
     # ── GIN entries ──────────────────────────────────────────────
     gin_q = (
         db.session.query(
+            GinMaster.id.label("gin_id"),
             GinMaster.gin_no,
             GinMaster.gin_date,
             GinItem.issue_qty,
@@ -294,6 +297,7 @@ def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, 
         total_issued_qty += qty
         total_issued_amt += amount
         gin_entries.append({
+            "ginId":       r.gin_id,
             "ginNo":       r.gin_no,
             "ginDate":     _fmt_date(r.gin_date),
             "issuedQty":   float(qty),
