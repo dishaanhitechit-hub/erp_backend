@@ -525,10 +525,10 @@ def create_sale_bill(data, user_id):
             return err
 
         items = data.get("items", [])
-        if not items:
-            return res("At least one BASIC item required", [], 400)
-
         gst_lines = data.get("gstLines", [])
+        has_selected_gst = any(g.get("isSelected") and Decimal(str(g.get("gstAmount") or 0)) > 0 for g in gst_lines)
+        if not items and not has_selected_gst:
+            return res("At least one BASIC item or GST selection required", [], 400)
 
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
         # GST total: sum of per-item GST amounts (item.basicAmount × item.gstPercent / 100)
@@ -743,10 +743,10 @@ def edit_sale_bill(bill_id, data, user_id):
             return res("You are not authorized to edit sale bills", [], 403)
 
         items = data.get("items", [])
-        if not items:
-            return res("At least one BASIC item required", [], 400)
-
         gst_lines = data.get("gstLines", [])
+        has_selected_gst = any(g.get("isSelected") and Decimal(str(g.get("gstAmount") or 0)) > 0 for g in gst_lines)
+        if not items and not has_selected_gst:
+            return res("At least one BASIC item or GST selection required", [], 400)
 
         # Update header fields
         if data.get("mode") and data.get("mode") in VALID_MODES:
