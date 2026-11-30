@@ -28,7 +28,7 @@ _POSTING_ORDER = [
     ("purchase_bill", "PurchaseBillMaster", "purchase_bill_master", "workflow_status", "processing_date", "purchase_bill_no"),
     ("sale_bill", "SaleBillMaster", "sale_bill_master", "workflow_status", "invoice_date", "sale_bill_no"),
     ("payment_voucher", "PaymentVoucherMaster", "payment_voucher_master", "workflow_status", "payment_date", "payment_vouch_no"),
-    # petty_cash_docket removed — PCDV does not post to GL; GL posting is via bulk_docket JE
+    ("petty_cash_docket", "PettyCashDocketVoucher", "petty_cash_docket_voucher", "workflow_status", "voucher_date", "voucher_no"),
     ("bill_payment", "BillPaymentReceiptMaster", "bill_payment_receipt_master", "workflow_status", "payment_date", "receipt_no"),
     ("advance_adjustment", "AdvanceAdjustmentMaster", "advance_adjustment_master", "workflow_status", "adjustment_date", "adjustment_no"),
     ("sale_receipt_billing", "SaleReceiptBillingMaster", "sale_receipt_billing", "workflow_status", "srb_date", "srb_no"),

@@ -591,6 +591,12 @@ def submit_petty_cash_docket_voucher(voucher_id, user_id):
         voucher.updated_by   = user_id
         voucher.updated_at   = datetime.utcnow()
 
+        if voucher.workflow_status == "Approved":       # no approvers → approved on submit
+            err = _post_docket_or_error(voucher, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
+
         db.session.commit()
 
         return res("Docket voucher submitted", {"id": voucher.id, "workflowStatus": voucher.workflow_status}, 200)
@@ -605,6 +611,27 @@ def submit_petty_cash_docket_voucher(voucher_id, user_id):
         db.session.rollback()
         return res(str(e), [], 500)
 
+
+
+def _post_docket_or_error(voucher, user_id):
+    """
+    Book the docket's expense on approval (Dr expense CC / Cr Docket Clearing).
+    Returns an error message — the approval must not go through without it.
+    """
+    from app.modules.finance.accounting import post_document
+    from app.modules.finance.accounting.posting_engine import PostingError
+    db.session.flush()
+    sp = db.session.begin_nested()
+    try:
+        post_document("petty_cash_docket", voucher.id, user_id)
+        sp.commit()
+        return None
+    except PostingError as e:
+        sp.rollback()
+        return f"Cannot approve — accounting posting failed: {e}"
+    except Exception as e:
+        sp.rollback()
+        return f"Cannot approve — accounting posting failed: {str(e).splitlines()[0][:200]}"
 
 # ══════════════════════════════════════════════════════════════════
 # 7. APPROVE
@@ -651,8 +678,13 @@ def approve_petty_cash_docket_voucher(voucher_id, approved_by, comments=None):
         voucher.updated_by = approved_by
         voucher.updated_at = datetime.utcnow()
 
-        # PCDV does not post to GL — it is a collection/reconciliation voucher only.
-        # GL posting happens when the PCJV (bulk_docket Journal Entry) is approved.
+        # Expense Docket books the expense in the P&L (Dr expense / Cr Docket Clearing);
+        # the bulk-docket journal later clears it against the staff (see posting_rules).
+        if voucher.workflow_status == "Approved":
+            err = _post_docket_or_error(voucher, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 

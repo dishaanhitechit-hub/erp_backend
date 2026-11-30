@@ -594,7 +594,8 @@ def _post_sale_receipt_billing(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 8. Journal Entry (skip bulk_docket to avoid triple-posting with PCDV)
+# 8. Journal Entry — a bulk_docket journal's CC (expense) lines post to Docket
+#    Clearing: the expense was already booked by the Expense Dockets.
 # ---------------------------------------------------------------------------
 
 def _post_journal_entry(source_id):
@@ -607,7 +608,20 @@ def _post_journal_entry(source_id):
 
     lines = []
 
+    is_bulk_docket = je.entry_mode == "bulk_docket"
+
     for jel in je.lines:
+        if is_bulk_docket and jel.account_type == "CC" and jel.cc_id:
+            orig = jel.cc.cc_code if getattr(jel, "cc", None) else str(jel.cc_id)
+            for side, amt in (("Dr", _d(jel.debit_amount)), ("Cr", _d(jel.credit_amount))):
+                if amt > 0:
+                    lines.append(_cc_line(
+                        DOCKET_CLEARING_CC, side, amt,
+                        project_code=je.project_code,
+                        source_line_id=jel.id,
+                        narration=f"JB {je.voucher_no}: docket expense {orig} reimbursed (booked on the docket)",
+                    ))
+            continue
         if jel.account_type == "CC" and jel.cc_id:
             if _d(jel.debit_amount) > 0:
                 lines.append({
@@ -826,6 +840,12 @@ def _post_credit_note(source_id):
 # 12. Petty Cash Docket Voucher
 # ---------------------------------------------------------------------------
 
+# Expense Docket → P&L. The docket books the expense (Dr expense CC / Cr Docket
+# Clearing); the Bulk Docket journal (entry_mode bulk_docket) books
+# Dr Docket Clearing / Cr staff — so the expense is counted once, on the docket.
+DOCKET_CLEARING_CC = "DCLR"
+
+
 def _post_petty_cash_docket(source_id):
     from app.models.pettyCashDocketVoucher import PettyCashDocketVoucher
 
@@ -846,12 +866,15 @@ def _post_petty_cash_docket(source_id):
                 narration=f"PCDV expense: {detail.cc_code}",
             ))
 
-    total = _d(pcdv.total_amount)
-    if total > 0 and pcdv.bank_cash_id:
-        lines.append(_bank_line(
-            pcdv.bank_cash_id, "Cr", total,
+    # Staff spent the money and is reimbursed later through the Bulk Docket
+    # journal (Cr staff) + Bill Payment. Until then the amount waits on the
+    # Docket Clearing account; the bulk-docket journal debits it back.
+    expense = sum((l["amount"] for l in lines), Decimal("0"))
+    if expense > 0:
+        lines.append(_cc_line(
+            DOCKET_CLEARING_CC, "Cr", expense,
             project_code=pcdv.project_code,
-            narration=f"PCDV payment: {pcdv.voucher_no}",
+            narration=f"Docket expense awaiting reimbursement: {pcdv.voucher_no} ({pcdv.expenses_by})",
         ))
 
     header = {
@@ -1064,7 +1087,7 @@ _POSTING_RULES = {
     "contra_entry": _post_contra_entry,
     "debit_note": _post_debit_note,
     "credit_note": _post_credit_note,
-    # petty_cash_docket removed — PCDV does not post to GL; GL posting is via bulk_docket JE
+    "petty_cash_docket": _post_petty_cash_docket,   # expense in P&L from the docket (Cr Docket Clearing)
     "grn": _post_grn,
     "gin": _post_gin,
     "sale_claim_bill": _post_sale_claim_bill,
