@@ -96,8 +96,11 @@ def _build_rows(raw_rows, og_sale_order_id, model_class, allowed_amendment_ids=(
     total_gst   = Decimal('0')
 
     for idx, row in enumerate(raw_rows, start=1):
+        item_name = (row.get("itemName") or "").strip()
         order_qty   = Decimal(str(row.get("orderQty")   or 0))
         rate        = Decimal(str(row.get("rate")        or 0))
+        if not item_name and order_qty == 0 and rate == 0:
+            continue
         gst_percent = Decimal(str(row.get("gstPercent")  or 0))
         amount      = order_qty * rate
         gst_amount  = (amount * gst_percent) / 100
