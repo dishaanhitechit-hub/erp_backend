@@ -60,7 +60,7 @@ def generate_sale_bill_no(project_code, invoice_date):
     return f"{prefix}{str(count + 1).zfill(3)}{project_code}"
 
 
-_INACTIVE_STATUSES = ("Draft", "Reback", "Rejected", "Cancelled")
+_DEAD_STATUSES = ("Rejected", "Cancelled")
 
 
 def _get_cert_bill_total_billed(cert_bill_id):
@@ -302,11 +302,31 @@ def get_orders_with_pending_bills(data):
                         SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
                     ).filter(
                         SaleBillSource.certified_bill_id == b.id,
-                        SaleBillMaster.workflow_status.notin_(_INACTIVE_STATUSES),
+                        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
                     ).group_by(SaleBillItem.cc_code).all()
                     for cc, amt in billed_rows:
                         if cc:
                             billed_by_cc[cc] = float(amt or 0)
+
+                # Determine lock status (like purchase bills: Free/Pending/Booked)
+                lock_q = db.session.query(
+                    SaleBillMaster.workflow_status
+                ).join(
+                    SaleBillSource, SaleBillSource.sale_bill_id == SaleBillMaster.id
+                ).filter(
+                    SaleBillSource.certified_bill_id == b.id,
+                    SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
+                )
+                if exclude_sale_bill_id:
+                    lock_q = lock_q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
+                active_statuses = {r[0] for r in lock_q.all()}
+
+                if not active_statuses:
+                    lock_status = "Free"
+                elif active_statuses - {"Approved"}:
+                    lock_status = "Pending"
+                else:
+                    lock_status = "Booked"
 
                 # First item CC for backward compatibility
                 first_cc = all_items[0].cc_code if all_items else (boq_items[0].cc_code if boq_items else None)
@@ -319,6 +339,7 @@ def get_orders_with_pending_bills(data):
                     "alreadyBilled": float(already_billed),
                     "remaining":     float(remaining),
                     "billingStatus": "PARTIALLY_BILLED" if already_billed > 0 else "UNBILLED",
+                    "lockStatus":    lock_status,
                     "ccCode":        first_cc,
                     "ccName":        cc_map.get(first_cc) if first_cc else None,
                     "gstPercent":    gst_pct,
@@ -448,7 +469,7 @@ def _calc_total_billed(cert_bill_id, exclude_sale_bill_id=None):
         SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
     ).filter(
         SaleBillSource.certified_bill_id == cert_bill_id,
-        SaleBillMaster.workflow_status.notin_(_INACTIVE_STATUSES),
+        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
     )
     if exclude_sale_bill_id:
         q = q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
