@@ -154,12 +154,12 @@ def _build_srb_payload(srb):
     if receipt and mode_upper == "BANK" and receipt.bank_account:
         ac = receipt.bank_account
         label = ac.bank_name or ac.bank_holder_name or ""
-        payment_ac_name = f"{ac.bank_code} — {label} ({ac.bank_account_number})" if ac.bank_account_number else f"{ac.bank_code} — {label}"
+        payment_ac_name = f"{label} ({ac.bank_account_number})" if ac.bank_account_number else label
         payment_ac_code = ac.bank_code or "BANK"
     elif receipt and mode_upper == "CASH" and receipt.cash_account:
         ac = receipt.cash_account
         label = ac.bank_name or ac.bank_holder_name or ""
-        payment_ac_name = f"{ac.bank_code} — {label} ({ac.bank_account_number})" if ac.bank_account_number else f"{ac.bank_code} — {label}"
+        payment_ac_name = f"{label} ({ac.bank_account_number})" if ac.bank_account_number else label
         payment_ac_code = ac.bank_code or "CASH"
     else:
         payment_ac_name = receipt.payment_mode if receipt else None
