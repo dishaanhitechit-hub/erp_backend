@@ -131,6 +131,8 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
         stockQty    = receivedQty - issuedQty
         stockAmount = receivedAmt - issuedAmt
 
+        rate = (receivedAmt / receivedQty) if receivedQty else Decimal('0')
+
         cc_id     = master.cc_code_id if master else None
         cc        = cc_map.get(cc_id) if cc_id else None
         group_key = cc_id or "__none__"
@@ -139,14 +141,17 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
         groups[group_key]["ccName"] = cc.cc_name if cc else None
         groups[group_key]["totalStockAmount"] = groups[group_key]["totalStockAmount"] + stockAmount
         groups[group_key]["items"].append({
-            "itemCode":    code,
-            "itemName":    item_name,
-            "unit":        master.unit.unit_name if master and master.unit else None,
-            "isAsset":     bool(row.is_asset),
-            "receivedQty": float(receivedQty),
-            "issuedQty":   float(issuedQty),
-            "stockQty":    float(stockQty),
-            "stockAmount": float(stockAmount),
+            "itemCode":       code,
+            "itemName":       item_name,
+            "unit":           master.unit.unit_name if master and master.unit else None,
+            "isAsset":        bool(row.is_asset),
+            "rate":           float(rate),
+            "receivedQty":    float(receivedQty),
+            "receivedAmount": float(receivedAmt),
+            "issuedQty":      float(issuedQty),
+            "issuedAmount":   float(issuedAmt),
+            "stockQty":       float(stockQty),
+            "stockAmount":    float(stockAmount),
         })
 
     # ── filter by cc_codes (case-insensitive, multi-value) ───────
@@ -542,9 +547,19 @@ def get_closing_stock_list(project_code):
         .all()
     )
 
+    if not records:
+        return res("Closing stock list fetched", [], 200)
+
+    # Batch-load all referenced FY records in one query (avoid N+1)
+    fy_ids = list({r.financial_year_id for r in records if r.financial_year_id})
+    fy_map = {}
+    if fy_ids:
+        for fy in db.session.query(FinancialYear).filter(FinancialYear.id.in_(fy_ids)).all():
+            fy_map[fy.id] = fy
+
     result = []
     for r in records:
-        fy = db.session.query(FinancialYear).get(r.financial_year_id)
+        fy = fy_map.get(r.financial_year_id)
         result.append({
             "id": r.id,
             "closingDate": _fmt_date(r.closing_date),
