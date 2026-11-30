@@ -150,12 +150,13 @@ def _srb_items_with_desc(srb):
 def _build_srb_payload(srb):
     # Payment account from parent receipt (single FK access — no N+1)
     receipt = srb.receipt
-    if receipt and receipt.payment_mode == "BANK" and receipt.bank_account:
+    mode_upper = (receipt.payment_mode or "").upper() if receipt else ""
+    if receipt and mode_upper == "BANK" and receipt.bank_account:
         ac = receipt.bank_account
         ac_no = ac.bank_account_number
         payment_ac_name = f"{ac.bank_holder_name} (Acc: {ac_no})" if ac_no else ac.bank_holder_name
         payment_ac_code = "BANK"
-    elif receipt and receipt.payment_mode == "CASH" and receipt.cash_account:
+    elif receipt and mode_upper == "CASH" and receipt.cash_account:
         ac = receipt.cash_account
         ac_no = ac.bank_account_number
         payment_ac_name = f"{ac.bank_holder_name} (Acc: {ac_no})" if ac_no else ac.bank_holder_name
