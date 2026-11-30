@@ -891,8 +891,9 @@ def submit_sale_bill(bill_id, user_id):
             return res("Sale bill not found", [], 404)
         if bill.workflow_status not in ("Draft", "Reback"):
             return res("Sale bill already submitted", [], 400)
-        if not bill.items:
-            return res("Sale bill has no items", [], 400)
+        has_selected_gst = any(g.is_selected and (g.gst_amount or 0) > 0 for g in bill.gst_lines)
+        if not bill.items and not has_selected_gst:
+            return res("Sale bill has no items or GST selections", [], 400)
 
         if bill.workflow_status == "Reback":
             bill.current_level = 0
