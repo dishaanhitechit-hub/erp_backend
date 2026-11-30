@@ -258,7 +258,7 @@ def get_orders_with_pending_bills(data):
                 total_basic = Decimal("0")
                 total_gst   = Decimal("0")
                 for i in list(all_items) + list(boq_items):
-                    basic = Decimal(str(i.basic_amount or 0))
+                    basic = Decimal(str(i.amount or 0))
                     gst   = Decimal(str(i.gst_amount or 0))
                     total_basic += basic
                     total_gst   += gst
