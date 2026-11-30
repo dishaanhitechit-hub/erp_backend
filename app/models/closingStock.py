@@ -49,6 +49,8 @@ class ClosingStockMaster(db.Model):
             "financial_year_id", "project_code",
             name="uq_closing_stock_fy_project"
         ),
+        db.Index("ix_closing_stock_master_project", "project_code"),
+        db.Index("ix_closing_stock_master_fy", "financial_year_id"),
     )
 
     def __repr__(self):
@@ -60,7 +62,9 @@ class ClosingStockItem(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     closing_stock_id = db.Column(
-        db.Integer, db.ForeignKey("closing_stock_master.id"), nullable=False
+        db.Integer,
+        db.ForeignKey("closing_stock_master.id", ondelete="CASCADE"),
+        nullable=False,
     )
     item_id = db.Column(db.Integer, nullable=False)
     item_code = db.Column(db.String(100), nullable=False)
@@ -73,6 +77,10 @@ class ClosingStockItem(db.Model):
     closing_qty = db.Column(db.Numeric(14, 3), nullable=False, default=0)
     wac_rate = db.Column(db.Numeric(14, 2), nullable=False, default=0)
     closing_value = db.Column(db.Numeric(14, 2), nullable=False, default=0)
+
+    __table_args__ = (
+        db.Index("ix_closing_stock_item_master", "closing_stock_id"),
+    )
 
     def __repr__(self):
         return f"<ClosingStockItem {self.item_code} qty={self.closing_qty}>"
