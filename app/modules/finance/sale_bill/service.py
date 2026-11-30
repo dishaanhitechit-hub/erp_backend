@@ -7,7 +7,7 @@ from datetime import datetime
 import uuid as _uuid
 
 from app.models.saleBill import SaleBillMaster, SaleBillItem, SaleBillGst, SaleBillSource
-from app.models.billingMaster import BillingMaster, BillingItem
+from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.cc_code import CCCode
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
@@ -231,12 +231,47 @@ def get_orders_with_pending_bills(data):
                 if remaining <= 0:
                     continue
 
-                first_item = BillingItem.query.filter_by(billing_id=b.id).order_by(BillingItem.sl_no).first()
-                item_cc_code = first_item.cc_code if first_item else None
-                item_cc_name = None
-                if item_cc_code:
-                    cc_obj = CCCode.query.filter_by(cc_code=item_cc_code).first()
-                    item_cc_name = cc_obj.cc_name if cc_obj else item_cc_code
+                # Collect all items (non-BOQ + BOQ) with their CC and GST
+                all_items = BillingItem.query.filter_by(billing_id=b.id).order_by(BillingItem.sl_no).all()
+                boq_items = BillingBoqItem.query.filter_by(billing_id=b.id).order_by(BillingBoqItem.sl_no).all()
+
+                item_cc_codes = list({i.cc_code for i in all_items if i.cc_code}
+                                   | {i.cc_code for i in boq_items if i.cc_code})
+                cc_map = {}
+                if item_cc_codes:
+                    for cc in CCCode.query.filter(CCCode.cc_code.in_(item_cc_codes)).all():
+                        cc_map[cc.cc_code] = cc.cc_name
+
+                # Determine GST percent from first item that has it
+                gst_pct = None
+                for i in all_items:
+                    if i.gst_percent and float(i.gst_percent) > 0:
+                        gst_pct = float(i.gst_percent)
+                        break
+                if gst_pct is None:
+                    for i in boq_items:
+                        if i.gst_percent and float(i.gst_percent) > 0:
+                            gst_pct = float(i.gst_percent)
+                            break
+
+                items_data = []
+                total_basic = Decimal("0")
+                total_gst   = Decimal("0")
+                for i in list(all_items) + list(boq_items):
+                    basic = Decimal(str(i.basic_amount or 0))
+                    gst   = Decimal(str(i.gst_amount or 0))
+                    total_basic += basic
+                    total_gst   += gst
+                    items_data.append({
+                        "ccCode":     i.cc_code,
+                        "ccName":     cc_map.get(i.cc_code) if i.cc_code else None,
+                        "amount":     float(basic),
+                        "gstPercent": float(i.gst_percent or 0),
+                        "gstAmount":  float(gst),
+                    })
+
+                # First item CC for backward compatibility
+                first_cc = all_items[0].cc_code if all_items else (boq_items[0].cc_code if boq_items else None)
                 pending_bills.append({
                     "id":            b.id,
                     "billingNo":     b.billing_no or b.erp_no,
@@ -246,8 +281,13 @@ def get_orders_with_pending_bills(data):
                     "alreadyBilled": float(already_billed),
                     "remaining":     float(remaining),
                     "billingStatus": "PARTIALLY_BILLED" if already_billed > 0 else "UNBILLED",
-                    "ccCode":        item_cc_code,
-                    "ccName":        item_cc_name,
+                    "ccCode":        first_cc,
+                    "ccName":        cc_map.get(first_cc) if first_cc else None,
+                    "gstPercent":    gst_pct,
+                    "gstAmount":     float(b.gst_amount or 0),
+                    "totalBasic":    float(total_basic),
+                    "totalGst":      float(total_gst),
+                    "items":         items_data,
                 })
 
             if not pending_bills:
