@@ -60,7 +60,7 @@ def generate_sale_bill_no(project_code, invoice_date):
     return f"{prefix}{str(count + 1).zfill(3)}{project_code}"
 
 
-_INACTIVE_STATUSES = ("Draft", "Reback", "Rejected")
+_INACTIVE_STATUSES = ("Draft", "Reback", "Rejected", "Cancelled")
 
 
 def _get_cert_bill_total_billed(cert_bill_id):
@@ -290,6 +290,24 @@ def get_orders_with_pending_bills(data):
                         "gstAmount":  float(gst),
                     })
 
+                # Per-CC already-billed amounts (for partial billing)
+                billed_by_cc = {}
+                if already_billed > 0:
+                    billed_rows = db.session.query(
+                        SaleBillItem.cc_code,
+                        func.sum(SaleBillItem.basic_amount),
+                    ).join(
+                        SaleBillSource, SaleBillSource.id == SaleBillItem.source_id
+                    ).join(
+                        SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
+                    ).filter(
+                        SaleBillSource.certified_bill_id == b.id,
+                        SaleBillMaster.workflow_status.notin_(_INACTIVE_STATUSES),
+                    ).group_by(SaleBillItem.cc_code).all()
+                    for cc, amt in billed_rows:
+                        if cc:
+                            billed_by_cc[cc] = float(amt or 0)
+
                 # First item CC for backward compatibility
                 first_cc = all_items[0].cc_code if all_items else (boq_items[0].cc_code if boq_items else None)
                 pending_bills.append({
@@ -308,6 +326,7 @@ def get_orders_with_pending_bills(data):
                     "totalBasic":    float(total_basic),
                     "totalGst":      float(total_gst),
                     "items":         items_data,
+                    "billedByCc":    billed_by_cc,
                 })
 
             if not pending_bills:
