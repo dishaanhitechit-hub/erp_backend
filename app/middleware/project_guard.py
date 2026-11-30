@@ -93,12 +93,12 @@ RULES = {
 }
 
 # Company-wide setup writes: admin / super_admin only.
-ADMIN_ONLY = {
-    "/finance/accounting/financial-year",
-    "/finance/accounting/historical-posting",
-    "/finance/accounting/fix-gst-lines",
-}
-ADMIN_ROLES = {"admin", "super_admin"}
+# ADMIN_ONLY = {
+#     "/finance/accounting/financial-year",
+#     "/finance/accounting/historical-posting",
+#     "/finance/accounting/fix-gst-lines",
+# }
+ADMIN_ROLES = {"admin", "super_admin","user"}
 
 # Records here may have no project (company-level); those need an admin.
 NULLABLE_PROJECT = {"/finance/accounting/opening-balance"}
