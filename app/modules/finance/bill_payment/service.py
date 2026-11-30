@@ -17,6 +17,10 @@ from app.models.journalVoucher import PettyCashJournalVoucher
 from app.models.paymentRequest import PaymentRequestMaster
 from app.response import res
 from app.modules.finance.fund_head.ledger import FundHeadError, problem_for as fund_problem_for
+from app.modules.finance.bank_statement.service import (
+    LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
+    release_line as _release_bank_line, line_payload as _bank_line_payload,
+)
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -377,6 +381,7 @@ def _build_advance_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
@@ -543,6 +548,7 @@ def _build_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
@@ -652,6 +658,7 @@ def _build_voucher_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
         "bankAcNo":            r.bank_account.bank_account_number if r.bank_account else None,
@@ -1378,6 +1385,8 @@ def _create_voucher_payment(data, user_id, project_code):
                 current_amount = Decimal(str(row.get("currentAmount") or 0)),
             ))
 
+        db.session.flush()
+        _sync_bank_line(r, data, user_id)   # bank statement DR line, reserved until final approval
         db.session.commit()
         return res("Voucher payment receipt created", {
             "id":          r.id,
@@ -1385,7 +1394,7 @@ def _create_voucher_payment(data, user_id, project_code):
             "receiptUuid": r.receipt_uuid,
         }, 201)
 
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
 
         db.session.rollback()
 
@@ -1445,6 +1454,7 @@ def _create_advance_payment(data, user_id, project_code):
             return res(problem, [], 400)
         db.session.add(r)
         db.session.flush()
+        _sync_bank_line(r, data, user_id)
         db.session.commit()
         return res("Advance payment created", {
             "id":          r.id,
@@ -1454,7 +1464,7 @@ def _create_advance_payment(data, user_id, project_code):
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -1600,6 +1610,8 @@ def create_bill_payment_receipt(data, user_id):
                 is_selected    = bool(g.get("isSelected")),
             ))
 
+        db.session.flush()
+        _sync_bank_line(r, data, user_id)
         db.session.commit()
 
         return res("Bill payment receipt created", {
@@ -1608,7 +1620,7 @@ def create_bill_payment_receipt(data, user_id):
             "receiptUuid": r.receipt_uuid,
         }, 201)
 
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
 
         db.session.rollback()
 
@@ -1840,11 +1852,13 @@ def edit_bill_payment_receipt(receipt_id, data, user_id):
         if problem:
             db.session.rollback()
             return res(problem, [], 400)
+        db.session.flush()
+        _sync_bank_line(r, data, user_id, "Changed on payment edit")
         db.session.commit()
 
         return res("Bill payment receipt updated", {"id": r.id, "receiptNo": r.receipt_no}, 200)
 
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
 
         db.session.rollback()
 
@@ -1897,12 +1911,14 @@ def _edit_advance_payment(r, data, user_id):
         if problem:
             db.session.rollback()
             return res(problem, [], 400)
+        db.session.flush()
+        _sync_bank_line(r, data, user_id, "Changed on payment edit")
         db.session.commit()
         return res("Advance payment updated", {"id": r.id, "receiptNo": r.receipt_no}, 200)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -1961,6 +1977,8 @@ def submit_bill_payment(receipt_id, user_id):
         r.updated_by   = user_id
         r.updated_at   = datetime.utcnow()
 
+        if r.workflow_status == "Approved":       # no approvers → final at once
+            _reconcile_bank_line(r, user_id, "Payment approved (no approvers)")
         db.session.commit()
 
         try:
@@ -1985,7 +2003,7 @@ def submit_bill_payment(receipt_id, user_id):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -2052,6 +2070,7 @@ def approve_bill_payment(receipt_id, approved_by, comments=None):
             except Exception as e:
                 import logging
                 logging.getLogger(__name__).warning(f"Accounting posting failed for BPR {r.id}: {e}")
+            _reconcile_bank_line(r, approved_by, "Payment final approved")
 
         db.session.commit()
 
@@ -2089,7 +2108,7 @@ def approve_bill_payment(receipt_id, approved_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -2151,7 +2170,7 @@ def reback_bill_payment(receipt_id, reback_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -2190,6 +2209,7 @@ def reject_bill_payment(receipt_id, rejected_by, comments=None):
             record_id=r.id, level_no=r.current_level,
             action="REJECT", action_by=rejected_by, comments=comments,
         )
+        _release_bank_line(r, rejected_by, "Payment rejected")
 
         db.session.commit()
 
@@ -2215,7 +2235,7 @@ def reject_bill_payment(receipt_id, rejected_by, comments=None):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -2286,6 +2306,7 @@ def delete_bill_payment(receipt_id):
         can_delete, msg = check_posted_before_delete("BillPaymentReceiptMaster", receipt_id)
         if not can_delete:
             return res(msg, [], 400)
+        _release_bank_line(receipt, None, "Payment deleted")
         BillPaymentReceiptGst.query.filter_by(receipt_id=receipt.id).delete()
         BillPaymentReceiptItem.query.filter_by(receipt_id=receipt.id).delete()
         db.session.delete(receipt)
@@ -2296,7 +2317,7 @@ def delete_bill_payment(receipt_id):
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -2472,7 +2493,7 @@ def get_bill_payments_on_bill(data):
             "balanceAmount":   round(max(bill_amount - paid - adv_total - in_prog, 0), 2),
             "payments":        rows,
         }, 200)
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:

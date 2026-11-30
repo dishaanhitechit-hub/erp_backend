@@ -4,12 +4,13 @@ Bank statement import — batches, transactions and the link audit log.
 Re-uses existing masters: bank account = ``bank_cash`` (Master > Bank/Cash),
 site = ``projects.project_code`` (there is no separate site master), users.
 
-A transaction is "available" for a petty cash docket when it is a DR,
-``reconciliation_status == 'Unreconciled'`` and ``linked_docket_id`` is NULL.
-Saving a docket with the transaction reserves it (sets linked_docket_id); final
-approval of the docket marks it 'Reconciled'. Reject / delete / unlink release it.
-``linked_docket_id`` is UNIQUE, so one transaction ↔ one docket at DB level, and
-ON DELETE SET NULL frees the transaction if a docket row is removed by any path.
+One bank line can be mapped to many documents (petty cash dockets and bill
+payments take DR lines, sale receipts take CR lines) through
+``BankTransactionLink``. Each link carries the document's full amount; the
+links of a line may not add up to more than the line. A link is reconciled the
+moment it is saved; ``reconciliation_status`` follows the mapped total:
+Unreconciled (nothing) → Partly reconciled → Reconciled (fully used).
+Deleting a document removes its link (ON DELETE CASCADE).
 """
 
 from datetime import datetime
@@ -76,11 +77,6 @@ class BankTransaction(db.Model):
     dedupe_key       = db.Column(db.String(64), nullable=False)        # sha256 of normalised fields
 
     reconciliation_status = db.Column(db.String(20), default="Unreconciled", nullable=False, index=True)
-    linked_docket_id = db.Column(
-        db.Integer,
-        db.ForeignKey("petty_cash_docket_voucher.id", ondelete="SET NULL"),
-        nullable=True, unique=True,
-    )
     linked_by        = db.Column(db.Integer, db.ForeignKey("users.id"))
     linked_at        = db.Column(db.DateTime)
     reconciled_by    = db.Column(db.Integer, db.ForeignKey("users.id"))
@@ -91,8 +87,7 @@ class BankTransaction(db.Model):
 
     bank_account  = db.relationship("BankCash", foreign_keys=[bank_account_id])
     batch         = db.relationship("BankStatementBatch", backref=db.backref("transactions", passive_deletes=True))
-    linked_docket = db.relationship("PettyCashDocketVoucher", foreign_keys=[linked_docket_id],
-                                    backref=db.backref("bank_transaction", uselist=False, passive_deletes=True))
+
 
 
 class BankTransactionLog(db.Model):
@@ -103,11 +98,45 @@ class BankTransactionLog(db.Model):
     id             = db.Column(db.Integer, primary_key=True)
     transaction_id = db.Column(db.Integer, db.ForeignKey("bank_transaction.id", ondelete="CASCADE"),
                                nullable=False, index=True)
-    docket_id      = db.Column(db.Integer, nullable=True)          # kept even if the docket is deleted
-    docket_no      = db.Column(db.String(30), nullable=True)
+    doc_type       = db.Column(db.String(20), nullable=True)       # DOCKET / RECEIPT / PAYMENT (NULL = old docket rows)
+    docket_id      = db.Column(db.Integer, nullable=True)          # linked document id, kept even if it is deleted
+    docket_no      = db.Column(db.String(50), nullable=True)       # linked document number
     action         = db.Column(db.String(30), nullable=False)      # LINK / UNLINK / RECONCILE / UNRECONCILE
     note           = db.Column(db.String(255), nullable=True)
     action_by      = db.Column(db.Integer, db.ForeignKey("users.id"))
     action_at      = db.Column(db.DateTime, default=datetime.utcnow)
 
     user = db.relationship("User", foreign_keys=[action_by])
+
+
+class BankTransactionLink(db.Model):
+    """One document mapped to (part of) a bank line. Exactly one of docket / receipt / payment is set."""
+
+    __tablename__ = "bank_transaction_link"
+    __table_args__ = (
+        db.CheckConstraint(
+            "(CASE WHEN docket_id IS NULL THEN 0 ELSE 1 END + CASE WHEN receipt_id IS NULL THEN 0 ELSE 1 END"
+            " + CASE WHEN payment_id IS NULL THEN 0 ELSE 1 END) = 1",
+            name="ck_bank_txn_link_one_doc"),
+        db.CheckConstraint("amount > 0", name="ck_bank_txn_link_amount"),
+    )
+
+    id             = db.Column(db.Integer, primary_key=True)
+    transaction_id = db.Column(db.Integer, db.ForeignKey("bank_transaction.id", ondelete="CASCADE"),
+                               nullable=False, index=True)
+    # one document ↔ one line (UNIQUE); a line ↔ many documents
+    docket_id      = db.Column(db.Integer, db.ForeignKey("petty_cash_docket_voucher.id", ondelete="CASCADE"),
+                               nullable=True, unique=True)
+    receipt_id     = db.Column(db.Integer, db.ForeignKey("sale_receipt_master.id", ondelete="CASCADE"),
+                               nullable=True, unique=True)
+    payment_id     = db.Column(db.Integer, db.ForeignKey("bill_payment_receipt_master.id", ondelete="CASCADE"),
+                               nullable=True, unique=True)
+    amount         = db.Column(db.Numeric(15, 2), nullable=False)
+    linked_by      = db.Column(db.Integer, db.ForeignKey("users.id"))
+    linked_at      = db.Column(db.DateTime, default=datetime.utcnow)
+
+    transaction = db.relationship("BankTransaction", backref=db.backref(
+        "links", passive_deletes=True, order_by="BankTransactionLink.id"))
+    docket  = db.relationship("PettyCashDocketVoucher", foreign_keys=[docket_id])
+    receipt = db.relationship("SaleReceiptMaster", foreign_keys=[receipt_id])
+    payment = db.relationship("BillPaymentReceiptMaster", foreign_keys=[payment_id])

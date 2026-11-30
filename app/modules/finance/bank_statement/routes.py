@@ -1,4 +1,5 @@
 from flask import Blueprint, request, g
+from app.response import res
 from app.middleware.auth_middleware import login_required
 from app.modules.finance.bank_statement.service import (
     get_accounts,
@@ -10,6 +11,7 @@ from app.modules.finance.bank_statement.service import (
     transaction_history,
     update_transaction_site,
     available_for_docket,
+    available_lines,
 )
 
 bank_statement_bp = Blueprint("bank_statement", __name__)
@@ -79,3 +81,12 @@ def api_bank_statement_txn_site(txn_id):
 @login_required
 def api_bank_statement_available_for_docket():
     return available_for_docket(request.args.to_dict(), _uid())
+
+
+# receipt (CR lines) / payment (DR lines) picker — same filters, docId = record being edited
+@bank_statement_bp.route("/available/<kind>", methods=["GET"])
+@login_required
+def api_bank_statement_available(kind):
+    if kind not in ("receipt", "payment"):
+        return res("Unknown document type", [], 400)
+    return available_lines(kind, request.args.to_dict(), _uid())

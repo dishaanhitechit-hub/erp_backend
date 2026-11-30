@@ -124,7 +124,8 @@ UNAPPROVE_MODULES = {
     "payment_voucher": {"model": "app.models.paymentVoucher:PaymentVoucherMaster", "dep": "PAYMENT_VOUCHER",
                         "history": "payment", "posting": "payment_voucher", "wa": "payment_voucher"},
     "bill_payment":    {"model": "app.models.billPaymentReceipt:BillPaymentReceiptMaster", "dep": "BILL_PAYMENT",
-                        "history": "payment", "posting": "bill_payment", "wa": "bill_payment_receipt"},
+                        "history": "payment", "posting": "bill_payment", "wa": "bill_payment_receipt",
+                        "bank_line": True},
     "contra_entry":    {"model": "app.models.contraEntry:ContraEntryMaster", "dep": "CONTRA_ENTRY",
                         "history": "contra", "posting": "contra_entry"},
     "journal_entry":   {"model": "app.models.journalEntry:JournalEntryMaster", "dep": "JOURNAL_ENTRY",
@@ -374,14 +375,8 @@ def check_record(key, record_id, lock=False):
 # ==========================================
 
 def _unreconcile_bank_line(record, user_id):
-    from app.models.bankStatement import BankTransaction
-    from app.modules.finance.bank_statement.service import _audit
-    t = BankTransaction.query.filter_by(linked_docket_id=record.id).with_for_update().first()
-    if t and t.reconciliation_status == "Reconciled":
-        t.reconciliation_status = "Unreconciled"   # still linked = reserved
-        t.reconciled_by = None
-        t.reconciled_at = None
-        _audit(t, "UNRECONCILE", user_id, record, "Docket sent back after approval")
+    from app.modules.finance.bank_statement.service import unreconcile_line
+    unreconcile_line(record, user_id, "Sent back after approval")
 
 
 def _send_whatsapp(entry, record, user_id, remarks):

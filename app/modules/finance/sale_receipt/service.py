@@ -8,6 +8,10 @@ import uuid as _uuid
 from app.models.saleReceipt import SaleReceiptMaster
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
+from app.modules.finance.bank_statement.service import (
+    LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
+    release_line as _release_bank_line, line_payload as _bank_line_payload,
+)
 
 
 def _fmt_date(d):
@@ -95,6 +99,10 @@ def create_sale_receipt(data, user_id):
         if problem:
             return res(problem, [], 400)
         db.session.add(receipt)
+        db.session.flush()
+        # Bank statement CR line: a receipt has no approval, so it is reconciled on save
+        if _sync_bank_line(receipt, data, user_id):
+            _reconcile_bank_line(receipt, user_id, "Receipt saved")
         db.session.commit()
 
         return res("Sale receipt created", {
@@ -103,7 +111,7 @@ def create_sale_receipt(data, user_id):
             "receiptUuid": receipt.receipt_uuid,
         }, 201)
 
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -207,6 +215,7 @@ def get_sale_receipt_details(receipt_id):
             "createdBy":      receipt.creator.username if receipt.creator else None,
             "createdAt":      _fmt_date(receipt.created_at),
             "billings":       billings,
+            "bankTransaction": _bank_line_payload(receipt),
         }
 
         return res("Sale receipt details fetched", data, 200)
@@ -248,10 +257,12 @@ def edit_sale_receipt(receipt_id, data, user_id):
         if problem:
             db.session.rollback()
             return res(problem, [], 400)
+        if _sync_bank_line(receipt, data, user_id, "Changed on receipt edit"):
+            _reconcile_bank_line(receipt, user_id, "Receipt saved")
         db.session.commit()
         return res("Sale receipt updated", {"id": receipt.id, "receiptNo": receipt.receipt_no}, 200)
 
-    except FundHeadError as e:
+    except (FundHeadError, LinkError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -273,6 +284,7 @@ def delete_sale_receipt(receipt_id, user_id):
         if active:
             return res("Cannot delete: receipt has active child billings", [], 400)
 
+        _release_bank_line(receipt, user_id, "Receipt deleted", force=True)
         db.session.delete(receipt)
         try:
             db.session.commit()
