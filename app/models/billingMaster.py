@@ -107,6 +107,8 @@ class BillingItem(db.Model):
     gst_percent = db.Column(db.Numeric(5,  2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
 
+    cc_code = db.Column(db.String(50), nullable=True)
+
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
@@ -135,5 +137,7 @@ class BillingBoqItem(db.Model):
     amount      = db.Column(db.Numeric(14, 2), default=0)
     gst_percent = db.Column(db.Numeric(5,  2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
+
+    cc_code = db.Column(db.String(50), nullable=True)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)

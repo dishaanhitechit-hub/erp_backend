@@ -13,6 +13,7 @@ from app.modules.project_mgmt.custom_billing.og_sale_order.service import (
     get_og_sale_order_history,
     get_og_sale_order_my_approval_status,
     get_og_sale_order_by_uuid,
+    get_revenue_cc_list,
 )
 
 og_sale_order_bp = Blueprint("og_sale_order", __name__)
@@ -206,3 +207,10 @@ def get_by_uuid(so_uuid):
 def api_delete_og_sale_order(order_id):
     from .service import delete_og_sale_order
     return delete_og_sale_order(order_id)
+
+
+# ── Revenue CC List ────────────────────────────────────────────────
+@og_sale_order_bp.route("/revenue-cc-list", methods=["GET"])
+@jwt_required()
+def api_revenue_cc_list():
+    return get_revenue_cc_list()

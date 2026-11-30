@@ -7,7 +7,8 @@ from datetime import datetime
 import uuid as _uuid
 
 from app.models.saleBill import SaleBillMaster, SaleBillItem, SaleBillGst, SaleBillSource
-from app.models.billingMaster import BillingMaster
+from app.models.billingMaster import BillingMaster, BillingItem
+from app.models.cc_code import CCCode
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
 from app.modules.work_flow import (
@@ -230,6 +231,12 @@ def get_orders_with_pending_bills(data):
                 if remaining <= 0:
                     continue
 
+                first_item = BillingItem.query.filter_by(billing_id=b.id).order_by(BillingItem.sl_no).first()
+                item_cc_code = first_item.cc_code if first_item else None
+                item_cc_name = None
+                if item_cc_code:
+                    cc_obj = CCCode.query.filter_by(cc_code=item_cc_code).first()
+                    item_cc_name = cc_obj.cc_name if cc_obj else item_cc_code
                 pending_bills.append({
                     "id":            b.id,
                     "billingNo":     b.billing_no or b.erp_no,
@@ -239,6 +246,8 @@ def get_orders_with_pending_bills(data):
                     "alreadyBilled": float(already_billed),
                     "remaining":     float(remaining),
                     "billingStatus": "PARTIALLY_BILLED" if already_billed > 0 else "UNBILLED",
+                    "ccCode":        item_cc_code,
+                    "ccName":        item_cc_name,
                 })
 
             if not pending_bills:

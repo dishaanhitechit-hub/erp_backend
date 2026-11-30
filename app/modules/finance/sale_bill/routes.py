@@ -26,7 +26,7 @@ def api_orders_with_pending_bills():
     return get_orders_with_pending_bills(request.args.to_dict())
 
 
-# ── 3. CREATE ─────────────────────────────────────────────────────
+# ── 2. CREATE ─────────────────────────────────────────────────────
 @sale_bill_bp.route("/create", methods=["POST"])
 @login_required
 def api_create_sale_bill():

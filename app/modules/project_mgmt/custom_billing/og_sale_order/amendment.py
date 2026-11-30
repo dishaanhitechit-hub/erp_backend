@@ -30,6 +30,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from app.response import res
 from app.models.user import User
+from app.models.cc_code import CCCode
 from app.models.ogSaleOrder import (
     OgSaleOrderMaster, OgSaleOrderItem, OgSaleOrderBoqItem,
     OgSaleOrderAmendment, OgSaleOrderAmendmentItem,
@@ -86,7 +87,7 @@ def _name(u):
 
 # ── serialisation ────────────────────────────────────────────────
 
-def _item_payload(i):
+def _item_payload(i, cc_map=None):
     return {
         "id":              i.id,
         "slNo":            i.sl_no,
@@ -100,6 +101,8 @@ def _item_payload(i):
         "amount":          float(i.amount or 0),
         "gstPercent":      float(i.gst_percent or 0),
         "gstAmount":       float(i.gst_amount or 0),
+        "ccCode":          i.cc_code,
+        "ccName":          (cc_map or {}).get(i.cc_code) if i.cc_code else None,
         "orderSlNo":       i.so_item_sl_no,
     }
 
@@ -138,7 +141,9 @@ def amendment_payload(a, with_items=True):
         "rejectedAt":       _fmt_date(a.rejected_at),
     }
     if with_items:
-        out["items"] = [_item_payload(i) for i in a.items]
+        cc_codes = list({i.cc_code for i in a.items if i.cc_code})
+        cc_map = {cc.cc_code: cc.cc_name for cc in CCCode.query.filter(CCCode.cc_code.in_(cc_codes)).all()} if cc_codes else {}
+        out["items"] = [_item_payload(i, cc_map) for i in a.items]
     return out
 
 
@@ -197,6 +202,7 @@ def _parse_lines(raw):
             "itemDescription": (str(r.get("itemDescription") or "").strip() or None),
             "unit": (str(r.get("unit") or "").strip() or None),
             "qty": qty, "rate": rate, "gst": gst, "amount": amount, "gstAmount": amount * gst / 100,
+            "ccCode": str(r.get("ccCode") or "").strip() or None,
         })
     return lines, errors
 
@@ -210,6 +216,7 @@ def _set_lines(a, lines):
             sl_no=sl, item_type=ln["type"], item_code=ln["itemCode"], item_name=ln["itemName"],
             item_description=ln["itemDescription"], unit=ln["unit"], order_qty=ln["qty"],
             rate=ln["rate"], amount=ln["amount"], gst_percent=ln["gst"], gst_amount=ln["gstAmount"],
+            cc_code=ln.get("ccCode"),
         ))
         basic += ln["amount"]
         gst += ln["gstAmount"]
@@ -410,7 +417,8 @@ def _apply_to_order(a):
             og_sale_order_id=so.id, sl_no=next_sl[i.item_type], item_code=i.item_code,
             item_name=i.item_name, item_description=i.item_description, item_name_desc=i.item_name,
             unit=i.unit, order_qty=i.order_qty, rate=i.rate, amount=i.amount,
-            gst_percent=i.gst_percent, gst_amount=i.gst_amount, amendment_id=a.id,
+            gst_percent=i.gst_percent, gst_amount=i.gst_amount, cc_code=i.cc_code,
+            amendment_id=a.id,
         )
         db.session.add(line)
         db.session.flush()

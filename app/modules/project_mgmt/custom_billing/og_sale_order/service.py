@@ -7,6 +7,7 @@ import uuid as _uuid
 import json
 
 from app.models.ogSaleOrder import OgSaleOrderMaster, OgSaleOrderItem, OgSaleOrderBoqItem
+from app.models.cc_code import CCCode
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.response import res
 from app.models.user import User
@@ -114,6 +115,7 @@ def _build_rows(raw_rows, og_sale_order_id, model_class, allowed_amendment_ids=(
             amount           = amount,
             gst_percent      = gst_percent,
             gst_amount       = gst_amount,
+            cc_code          = (str(row.get("ccCode") or "").strip() or None),
             amendment_id     = _amendment_id(row, allowed_amendment_ids),
         ))
 
@@ -125,6 +127,11 @@ def _build_rows(raw_rows, og_sale_order_id, model_class, allowed_amendment_ids=(
 
 def _serialize_rows(rows):
     """Serialize OgSaleOrderItem or OgSaleOrderBoqItem rows to dicts."""
+    cc_codes = list({r.cc_code for r in rows if r.cc_code})
+    cc_map = {}
+    if cc_codes:
+        for cc in CCCode.query.filter(CCCode.cc_code.in_(cc_codes)).all():
+            cc_map[cc.cc_code] = cc.cc_name
     return [
         {
             "id":              row.id,
@@ -138,6 +145,8 @@ def _serialize_rows(rows):
             "amount":          float(row.amount       or 0),
             "gstPercent":      float(row.gst_percent  or 0),
             "gstAmount":       float(row.gst_amount   or 0),
+            "ccCode":          row.cc_code,
+            "ccName":          cc_map.get(row.cc_code) if row.cc_code else None,
             "amendmentId":     row.amendment_id,
             "amendmentNo":     f"AMD-{row.amendment.amendment_seq}" if row.amendment_id and row.amendment else None,
         }
@@ -850,4 +859,30 @@ def delete_og_sale_order(order_id):
         return res(str(e), [], 500)
     except Exception as e:
         db.session.rollback()
+        return res(str(e), [], 500)
+
+
+_TRADE_RECEIVABLES_SG = 81
+
+
+def get_revenue_cc_list():
+    """Return CC codes from the Trade Receivables BS sub-group (sale revenue CCs)."""
+    try:
+        ccs = (
+            CCCode.query
+            .filter(CCCode.sub_group_id == _TRADE_RECEIVABLES_SG)
+            .filter(CCCode.pl_linked == True)
+            .order_by(CCCode.cc_code)
+            .all()
+        )
+        result = [
+            {
+                "ccCode": cc.cc_code,
+                "ccName": cc.cc_name,
+                "id": cc.id,
+            }
+            for cc in ccs
+        ]
+        return res("Revenue CC list fetched", result, 200)
+    except Exception as e:
         return res(str(e), [], 500)

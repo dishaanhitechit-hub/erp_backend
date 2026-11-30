@@ -134,6 +134,7 @@ def _validate_item(raw):
         "rowNo":           raw.get("rowNo"),
         "soRef":           _ref(raw.get("soRef")),
         "itemType":        _s(raw.get("itemType")),
+        "ccCode":          _s(raw.get("ccCode")),
         "itemCode":        _s(raw.get("itemCode")),
         "itemName":        _s(raw.get("itemName")),
         "itemDescription": _s(raw.get("itemDescription")),
@@ -444,6 +445,7 @@ def import_bulk_sale_order(data, user_id):
                         "slNo": sl, "itemCode": i["itemCode"], "itemName": i["itemName"],
                         "itemDescription": i["itemDescription"] or None, "unit": i["unit"] or None,
                         "orderQty": str(i["_qty"]), "rate": str(i["_rate"]), "gstPercent": str(i["_gst"]),
+                        "ccCode": i.get("ccCode") or None,
                     } for sl, i in enumerate((x for x in o["items"] if x["itemType"] == kind), start=1)]
 
                 items, basic_i, gst_i = _build_rows(rows_of("Non-BOQ"), so.id, OgSaleOrderItem)

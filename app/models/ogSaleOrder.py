@@ -105,6 +105,8 @@ class OgSaleOrderItem(db.Model):
     gst_percent = db.Column(db.Numeric(5,  2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
 
+    cc_code = db.Column(db.String(50), nullable=True)
+
     # set when the line was added by an approved amendment (NULL = original line)
     amendment_id = db.Column(
         db.Integer, db.ForeignKey("og_sale_order_amendment.id", ondelete="SET NULL"),
@@ -140,6 +142,8 @@ class OgSaleOrderBoqItem(db.Model):
     amount      = db.Column(db.Numeric(14, 2), default=0)
     gst_percent = db.Column(db.Numeric(5,  2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
+
+    cc_code = db.Column(db.String(50), nullable=True)
 
     # set when the line was added by an approved amendment (NULL = original line)
     amendment_id = db.Column(
@@ -242,6 +246,7 @@ class OgSaleOrderAmendmentItem(db.Model):
     amount      = db.Column(db.Numeric(14, 2), default=0)
     gst_percent = db.Column(db.Numeric(5, 2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
+    cc_code     = db.Column(db.String(50), nullable=True)
     # the order line it became (set on final approval)
     so_item_id     = db.Column(db.Integer, nullable=True)
     so_item_sl_no  = db.Column(db.Integer, nullable=True)

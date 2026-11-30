@@ -9,6 +9,7 @@ import json
 
 from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.ogSaleOrder import OgSaleOrderMaster
+from app.models.cc_code import CCCode
 from app.modules.project_mgmt.custom_billing.og_sale_order.amendment import tag_rows as _tag_amendment_rows
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.response import res
@@ -262,7 +263,16 @@ def _bills_under_og_so(og_sale_order_no, project_code, mode):
     ]
 
 
+def _cc_name_map(cc_codes):
+    """Batch-lookup cc_code → cc_name from the CCCode table."""
+    codes = list({c for c in cc_codes if c})
+    if not codes:
+        return {}
+    return {cc.cc_code: cc.cc_name for cc in CCCode.query.filter(CCCode.cc_code.in_(codes)).all()}
+
+
 def _serialize_rows(rows):
+    cc_map = _cc_name_map([item.cc_code for item in rows])
     result = []
     for item in rows:
         result.append({
@@ -279,6 +289,8 @@ def _serialize_rows(rows):
             "amount":          float(item.amount       or 0),
             "gstPercent":      float(item.gst_percent  or 0),
             "gstAmount":       float(item.gst_amount   or 0),
+            "ccCode":          item.cc_code,
+            "ccName":          cc_map.get(item.cc_code) if item.cc_code else None,
         })
     return result
 
@@ -293,6 +305,7 @@ def _items_to_lookup(items, desc_attr="item_description"):
             "unit":            item.unit,
             "rate":            float(item.rate        or 0),
             "gstPercent":      float(item.gst_percent or 0),
+            "ccCode":          getattr(item, "cc_code", None),
         }
         for item in items
     }
@@ -313,9 +326,10 @@ def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
         unit      = (row.get("unit") or "").strip() or None
         rate      = row.get("rate")
         gst_pct   = row.get("gstPercent")
+        cc_code   = (str(row.get("ccCode") or "").strip() or None)
 
         # Auto-fill missing fields from source lookup using slNo
-        if source_lookup and (not item_name or not unit):
+        if source_lookup:
             sl_no = row.get("slNo") or idx
             src = source_lookup.get(sl_no)
             if src:
@@ -323,6 +337,7 @@ def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
                 item_code = item_code or src["itemCode"]
                 item_desc = item_desc or src["itemDescription"]
                 unit      = unit      or (src["unit"] or "").strip() or None
+                cc_code   = cc_code   or src.get("ccCode")
                 if rate is None:
                     rate = src["rate"]
                 if gst_pct is None:
@@ -355,6 +370,7 @@ def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
             amount         = amount,
             gst_percent    = gst_pct,
             gst_amount     = gst_amount,
+            cc_code        = cc_code,
         )
         objects.append(obj)
         total_basic += amount
@@ -394,6 +410,7 @@ def _build_detail_payload(bill):
         )
 
     def _serialize_with_claim_qty(rows, pre_cert_map=None):
+        cc_map = _cc_name_map([item.cc_code for item in rows])
         result = []
         for item in rows:
             row = {
@@ -412,6 +429,8 @@ def _build_detail_payload(bill):
                 "gstAmount":           float(item.gst_amount   or 0),
                 "preCertifiedAmount":  float((pre_cert_map or {}).get(item.sl_no, {}).get("amount", 0)),
                 "preCertifiedQty":     float((pre_cert_map or {}).get(item.sl_no, {}).get("qty", 0)),
+                "ccCode":              item.cc_code,
+                "ccName":              cc_map.get(item.cc_code) if item.cc_code else None,
             }
             result.append(row)
         return result
@@ -447,6 +466,7 @@ def _build_detail_payload(bill):
                 bill.og_sale_order_erp_no, bill.project_code, exclude_id=bill.id
             )
         def _serialize_with_cert(rows, p_map):
+            cc_map = _cc_name_map([item.cc_code for item in rows])
             return [
                 {
                     "id":              item.id,
@@ -461,9 +481,10 @@ def _build_detail_payload(bill):
                     "amount":          float(item.amount      or 0),
                     "gstPercent":      float(item.gst_percent or 0),
                     "gstAmount":       float(item.gst_amount  or 0),
-                    # "Previous" column — p_map has {"qty": ..., "amount": ...}
                     "certifiedQty":    float(p_map.get(item.sl_no, {}).get("qty", 0)),
                     "certifiedAmount": float(p_map.get(item.sl_no, {}).get("amount", 0)),
+                    "ccCode":          item.cc_code,
+                    "ccName":          cc_map.get(item.cc_code) if item.cc_code else None,
                 }
                 for item in rows
             ]
@@ -593,6 +614,8 @@ def get_order_lookup(data):
                 claim_bill.og_sale_order_erp_no, project_code
             )
 
+            all_claim_rows = list(claim_bill.items) + list(claim_boq)
+            cc_map = _cc_name_map([bi.cc_code for bi in all_claim_rows])
             claim_items = [
                 {
                     "slNo":                bi.sl_no,
@@ -606,6 +629,8 @@ def get_order_lookup(data):
                     "gstPercent":          float(bi.gst_percent or 0),
                     "preCertifiedAmount":  float(pre_cert_items_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_items_map.get(bi.sl_no, {}).get("qty", 0)),
+                    "ccCode":              bi.cc_code,
+                    "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
                 for bi in claim_bill.items
             ]
@@ -622,6 +647,8 @@ def get_order_lookup(data):
                     "gstPercent":          float(bi.gst_percent or 0),
                     "preCertifiedAmount":  float(pre_cert_boq_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_boq_map.get(bi.sl_no, {}).get("qty", 0)),
+                    "ccCode":              bi.cc_code,
+                    "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
                 for bi in claim_boq
             ]
