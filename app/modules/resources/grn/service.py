@@ -648,6 +648,15 @@ def submit_grn(grn_id, submitted_by=None):
         if not grn.items:
             return res("GRN has no items", [], 400)
 
+        # chain lock: a GRN can only go up once its PO is approved
+        # (bulk-uploaded GRNs are created against a Draft backfilled PO)
+        if grn.order and grn.order.workflow_status != "Approved":
+            return res(
+                f"PO {grn.order.order_no} is {grn.order.workflow_status} — "
+                f"approve the PO before submitting this GRN",
+                [], 400
+            )
+
         if grn.workflow_status == "Reback":
             grn.current_level = 0
 

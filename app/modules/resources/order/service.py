@@ -785,7 +785,7 @@ def get_order_details(
             "bookedAmount":order.booked_amount,
             "quotationNo":order. quotation_no,
             "quotationDate":order.quotation_date.strftime(
-                    "%Y-%m-%d"),
+                    "%Y-%m-%d") if order.quotation_date else None,
             "basicAmount":
             float(
                 order.basic_amount
@@ -1046,6 +1046,27 @@ def submit_order(
 
             return res(
                 "Order has no items",
+                [],
+                400
+            )
+
+        # ==========================================
+        # CHAIN LOCK: LINKED INDENTS MUST BE APPROVED
+        # (bulk GRN upload backfills a Draft indent)
+        # ==========================================
+
+        pending_indents = sorted({
+            oi.indent_item.indent.indent_no
+            for oi in order.items
+            if oi.indent_item and oi.indent_item.indent
+            and oi.indent_item.indent.workflow_status != "Approved"
+        })
+
+        if pending_indents:
+
+            return res(
+                f"Indent {', '.join(pending_indents)} is not approved — "
+                f"approve the indent before submitting this PO",
                 [],
                 400
             )

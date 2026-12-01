@@ -97,6 +97,41 @@ def api_create_grn():
 
 
 # ==========================================
+# BULK UPLOAD  (Excel: GRN + Items sheets; backfills Indent + PO)
+# ==========================================
+
+def _is_super():
+    from flask_jwt_extended import get_jwt
+    return get_jwt().get("role") == "super_admin"
+
+
+@grn_bp.route("/bulk/reference", methods=["GET"])
+@jwt_required()
+def api_bulk_grn_reference():
+    from app.modules.resources.grn.bulk_import import get_bulk_grn_reference
+    return get_bulk_grn_reference(request.args.to_dict(), int(get_jwt_identity()), _is_super())
+
+
+@grn_bp.route("/bulk/validate", methods=["POST"])
+@jwt_required()
+def api_bulk_grn_validate():
+    from app.modules.resources.grn.bulk_import import validate_bulk_grn
+    return validate_bulk_grn(request.get_json(silent=True) or {}, int(get_jwt_identity()), _is_super())
+
+
+@grn_bp.route("/bulk/import", methods=["POST"])
+@jwt_required()
+def api_bulk_grn_import():
+    from app.modules.resources.grn.bulk_import import import_bulk_grn
+    user_id = int(get_jwt_identity())
+    TransactionTracker.mark_open(user_id, "grn_bulk_import")
+    try:
+        return import_bulk_grn(request.get_json(silent=True) or {}, user_id, _is_super())
+    finally:
+        TransactionTracker.mark_closed(user_id)
+
+
+# ==========================================
 # LIST
 # ==========================================
 
