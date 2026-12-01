@@ -230,6 +230,37 @@ def get_order_items_for_gin(order_id):
             )
             issued_map = {r[0]: Decimal(str(r[1])) for r in issued_rows}
 
+        # Batch: WAC rate per order_item from stock_ledger
+        # GRN posts stock_ledger with item_id = order_item_id
+        wac_map = {}
+        if oi_ids:
+            wac_sq = (
+                db.session.query(
+                    StockLedger.item_id,
+                    func.max(StockLedger.id).label("max_id")
+                )
+                .filter(
+                    StockLedger.item_id.in_(oi_ids),
+                    StockLedger.project_code == order.project_code
+                )
+                .group_by(StockLedger.item_id)
+                .subquery()
+            )
+            wac_rows = (
+                db.session.query(
+                    StockLedger.item_id,
+                    StockLedger.running_qty,
+                    StockLedger.running_value,
+                )
+                .join(wac_sq, StockLedger.id == wac_sq.c.max_id)
+                .all()
+            )
+            for wr in wac_rows:
+                rq = Decimal(str(wr.running_qty or 0))
+                rv = Decimal(str(wr.running_value or 0))
+                wac = (rv / rq).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if rq > 0 else Decimal("0")
+                wac_map[wr.item_id] = float(wac)
+
         items = []
         for oi in oi_list:
             received = received_map.get(oi.id, Decimal("0"))
@@ -245,6 +276,7 @@ def get_order_items_for_gin(order_id):
                 "note": oi.custom_note,
                 "stockQty": float(stock),
                 "preIssuedQty": float(issued),
+                "wacRate": wac_map.get(oi.id, 0),
                 "issueQty": 0,
                 "stockLocation": None,
                 "itemUsedLocation": None,
@@ -283,10 +315,13 @@ def get_stock_items_for_gin(data):
     """
     Returns items with stock > 0 from stock_ledger for a project + optional location.
     Used for Project_Consumption and other non-PO issue categories.
+    Filters by costHead: Fixed_Asset shows only fixed-asset CC items,
+    Project_Work excludes them.
     """
     try:
         project_code = data.get("projectCode")
         location_id = data.get("locationId")
+        cost_head = data.get("costHead")
         search = data.get("search", "").strip()
 
         if not project_code:
@@ -319,6 +354,19 @@ def get_stock_items_for_gin(data):
             .join(latest_sq, StockLedger.id == latest_sq.c.max_id)
             .filter(StockLedger.running_qty > 0)
         )
+
+        # Filter by cost head — same pattern as indent service
+        if cost_head:
+            from app.models.cc_code import CCCode
+            from app.modules.master.asset_cc import fixed_asset_cc_condition
+            query = query.join(Item, Item.id == StockLedger.item_id)
+            query = query.outerjoin(CCCode, CCCode.id == Item.cc_code_id)
+            if cost_head == "Fixed_Asset":
+                query = query.filter(CCCode.id.isnot(None), fixed_asset_cc_condition())
+            else:
+                query = query.filter(
+                    (CCCode.id == None) | ~fixed_asset_cc_condition()
+                )
 
         rows = query.all()
 

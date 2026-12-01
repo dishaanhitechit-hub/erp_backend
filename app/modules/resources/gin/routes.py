@@ -66,6 +66,7 @@ def api_stock_items_for_gin():
     data = {
         "projectCode": request.args.get("projectCode"),
         "locationId":  request.args.get("locationId"),
+        "costHead":    request.args.get("costHead"),
         "search":      request.args.get("search", ""),
     }
 
