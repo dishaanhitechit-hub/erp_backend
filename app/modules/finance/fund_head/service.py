@@ -20,7 +20,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models.bankCash import BankCash
-from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadShare, FundHeadTransfer
+from app.models.fundHead import (
+    FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadShare, FundHeadTransfer,
+)
 from app.modules.work_flow import (
     create_history, get_approval_steps, get_first_approver, get_gap_level, get_history,
     get_my_approval_status, get_next_approver, is_creator, is_current_approver,
@@ -28,7 +30,9 @@ from app.modules.work_flow import (
 from app.response import res
 from app.utils.date_utils import created_ts
 
-from .ledger import FundHeadError, fmt_inr, head_balances, loan_outstanding, money, problem_for
+from .ledger import (
+    FundHeadError, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, split_payload,
+)
 
 MODULE = "fund_head"
 SOURCE_LABELS = {"sale_receipt": "Sale Receipt", "bill_payment": "Bill Payment",
@@ -386,9 +390,12 @@ def delete_head(head_id, user_id, project_code=""):
         if FundHeadEntry.query.filter(FundHeadEntry.head_id == h.id,
                                       FundHeadEntry.source_type != "fund_head_adjustment").first():
             used_by.append("money entries")
-        if SaleReceiptMaster.query.filter_by(fund_head_id=h.id).first():
+        split = FundHeadAllocation.query.filter_by(head_id=h.id)
+        if SaleReceiptMaster.query.filter_by(fund_head_id=h.id).first() or split.filter(
+                FundHeadAllocation.receipt_id.isnot(None)).first():
             used_by.append("receipts")
-        if BillPaymentReceiptMaster.query.filter_by(fund_head_id=h.id).first():
+        if BillPaymentReceiptMaster.query.filter_by(fund_head_id=h.id).first() or split.filter(
+                FundHeadAllocation.payment_id.isnot(None)).first():
             used_by.append("payments")
         if FundHeadTransfer.query.filter(db.or_(FundHeadTransfer.from_head_id == h.id,
                                                 FundHeadTransfer.to_head_id == h.id)).first():
@@ -977,19 +984,36 @@ def change_document_head(data, user_id):
             if not (user_id and _user_has_edit(doc.project_code, int(user_id), (page, "fund_head"))):
                 return res(f"You do not have edit permission for this page in project {doc.project_code}", [], 403)
 
-        new_id = int(data["fundHeadId"]) if data.get("fundHeadId") else None
-        old = doc.fund_head
-        if (old.id if old else None) == new_id:
-            return res("That is already the fund head of this document", [], 400)
+        def describe(parts):
+            return " + ".join(f"{p['path']} {fmt_inr(p['amount'])}" for p in parts) if len(parts) > 1 \
+                else (parts[0]["path"] if parts else "—")
 
-        doc.fund_head_id = new_id
-        doc.fund_head = db.session.get(FundHead, new_id) if new_id else None
+        before = split_payload(doc)
+        if "fundHeadSplit" in data:          # one head or several (split)
+            try:
+                apply_split(doc, data)
+            except FundHeadError as e:
+                db.session.rollback()
+                return res(str(e), [], 400)
+            doc.fund_head = db.session.get(FundHead, doc.fund_head_id) if doc.fund_head_id else None
+        else:
+            new_id = int(data["fundHeadId"]) if data.get("fundHeadId") else None
+            doc.fund_splits[:] = []
+            doc.fund_head_id = new_id
+            doc.fund_head = db.session.get(FundHead, new_id) if new_id else None
+        after = split_payload(doc)
+        if [(p["headId"], p["amount"]) for p in before] == [(p["headId"], p["amount"]) for p in after]:
+            db.session.rollback()
+            return res("That is already the fund head of this document", [], 400)
         doc.updated_by = user_id
         problem = problem_for(doc, require_head=False)
         if problem:
             db.session.rollback()
             return res(problem, [], 400)
 
+        # write the change (and its ledger entries) first: a failing history row below must
+        # only lose the history row, not the head change itself
+        db.session.flush()
         if history_module:
             from app.modules.work_flow import create_history
             sp = db.session.begin_nested()
@@ -997,8 +1021,7 @@ def change_document_head(data, user_id):
                 create_history(project_code=doc.project_code, module_code=history_module, record_id=doc.id,
                                level_no=getattr(doc, "current_level", None), action="FUND_HEAD_CHANGED",
                                action_by=user_id,
-                               comments=f"Fund head: {old.path() if old else '—'} → "
-                                        f"{doc.fund_head.path() if doc.fund_head else '—'}"
+                               comments=f"Fund head: {describe(before)} → {describe(after)}"
                                         + (f". {data['reason']}" if data.get("reason") else ""))
                 db.session.flush()
                 sp.commit()
@@ -1007,7 +1030,8 @@ def change_document_head(data, user_id):
 
         db.session.commit()
         return res("Fund head changed", {"sourceType": st, "sourceId": doc.id, "fundHeadId": doc.fund_head_id,
-                                         "fundHead": doc.fund_head.path() if doc.fund_head else None}, 200)
+                                         "fundHead": doc.fund_head.path() if doc.fund_head else None,
+                                         "fundHeadSplit": after}, 200)
     except FundHeadError as e:
         db.session.rollback()
         return res(str(e), [], 400)

@@ -1,5 +1,8 @@
 from app.utils.date_utils import created_ts
-from app.modules.finance.fund_head.ledger import FundHeadError, problem_for as fund_problem_for
+from app.modules.finance.fund_head.ledger import (
+    FundHeadError, problem_for as fund_problem_for, apply_split as apply_fund_split,
+    split_payload as fund_split_payload,
+)
 from decimal import Decimal
 from app.extensions import db
 from datetime import datetime, date
@@ -95,6 +98,7 @@ def create_sale_receipt(data, user_id):
             fund_head_id    = data.get("fundHeadId") or None,
             created_by      = user_id,
         )
+        apply_fund_split(receipt, data)
         problem = fund_problem_for(receipt)
         if problem:
             return res(problem, [], 400)
@@ -213,6 +217,7 @@ def get_sale_receipt_details(receipt_id):
             "totalAmount":    float(receipt.total_amount or 0),
             "fundHeadId":     receipt.fund_head_id,
             "fundHead":       receipt.fund_head.path() if receipt.fund_head else None,
+            "fundHeadSplit":  fund_split_payload(receipt),   # [{headId, path, amount}]
             "createdBy":      receipt.creator.username if receipt.creator else None,
             "createdAt":      _fmt_date(receipt.created_at),
             "billings":       billings,
@@ -254,6 +259,7 @@ def edit_sale_receipt(receipt_id, data, user_id):
         receipt.updated_by = user_id
         receipt.updated_at = datetime.utcnow()
 
+        apply_fund_split(receipt, data)
         problem = fund_problem_for(receipt)
         if problem:
             db.session.rollback()

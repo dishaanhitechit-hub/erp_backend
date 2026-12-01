@@ -36,7 +36,7 @@ from flask import current_app, has_app_context
 from sqlalchemy import case, event, func
 
 from app.extensions import db
-from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadTransfer
+from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadTransfer
 
 ACTIVE_STATES = ("RESERVED", "POSTED")
 OPEN_STATUSES_PREFIX = ("Draft", "Pending", "Reback")
@@ -95,21 +95,35 @@ def source_type_of(obj):
     return None
 
 
+def doc_amount(obj):
+    st = source_type_of(obj)
+    return money(obj.total_amount if st == "sale_receipt" else obj.total_invoice_amount)
+
+
+def doc_parts(obj):
+    """[(head_id, amount)] of a receipt / payment: its split rows, else its one head for the whole amount."""
+    splits = [a for a in (getattr(obj, "fund_splits", None) or []) if a.head_id]
+    if splits:
+        return [(a.head_id, money(a.amount)) for a in splits]
+    if obj.fund_head_id:
+        return [(obj.fund_head_id, doc_amount(obj))]
+    return []
+
+
 def wants_for(obj, deleted=False):
     st = source_type_of(obj)
     if deleted or st is None:
         return []
 
     if st == "sale_receipt":
-        amt = money(obj.total_amount)
-        if not obj.fund_head_id or amt <= 0:
+        if doc_amount(obj) <= 0:
             return []
-        return [Want(obj.fund_head_id, _receipt_bank(obj), "IN", amt, "POSTED",
-                     obj.entry_date or date.today(), obj.project_code, obj.receipt_no)]
+        return [Want(hid, _receipt_bank(obj), "IN", amt, "POSTED",
+                     obj.entry_date or date.today(), obj.project_code, obj.receipt_no)
+                for hid, amt in doc_parts(obj) if amt > 0]
 
     if st == "bill_payment":
-        amt = money(obj.total_invoice_amount)
-        if not obj.fund_head_id or amt <= 0:
+        if doc_amount(obj) <= 0:
             return []
         status = obj.workflow_status or "Draft"
         if status == "Approved":
@@ -118,8 +132,9 @@ def wants_for(obj, deleted=False):
             state = "RESERVED"
         else:
             return []
-        return [Want(obj.fund_head_id, _receipt_bank(obj), "OUT", amt, state,
-                     obj.payment_date or date.today(), obj.project_code, obj.receipt_no)]
+        return [Want(hid, _receipt_bank(obj), "OUT", amt, state,
+                     obj.payment_date or date.today(), obj.project_code, obj.receipt_no)
+                for hid, amt in doc_parts(obj) if amt > 0]
 
     if st == "fund_head_adjustment":
         amt = money(obj.amount)
@@ -264,10 +279,16 @@ def problem_for(obj, require_head=None):
     if require_head is None:
         require_head = fund_head_required()
     try:
-        if st in ("sale_receipt", "bill_payment") and require_head and not obj.fund_head_id:
-            amt = obj.total_amount if st == "sale_receipt" else obj.total_invoice_amount
-            if money(amt) > 0:
-                return "Choose a fund head for this " + ("receipt" if st == "sale_receipt" else "payment")
+        if st in ("sale_receipt", "bill_payment"):
+            noun = "receipt" if st == "sale_receipt" else "payment"
+            if require_head and not doc_parts(obj) and doc_amount(obj) > 0:
+                return "Choose a fund head for this " + noun
+            splits = getattr(obj, "fund_splits", None) or []
+            if splits:
+                total = sum((money(a.amount) for a in splits), Decimal("0"))
+                if total != doc_amount(obj):
+                    return (f"The fund head split adds up to {fmt_inr(total)} but the {noun} is "
+                            f"{fmt_inr(doc_amount(obj))} — make the parts add up to the {noun} amount")
         if st == "fund_head_transfer":
             p = _transfer_problem(obj)
             if p:
@@ -407,10 +428,30 @@ def _tracked(obj):
     return source_type_of(obj) is not None
 
 
+def _split_parent(session, obj):
+    """The receipt / payment a FundHeadAllocation row belongs to (it may be loaded or not)."""
+    if not isinstance(obj, FundHeadAllocation):
+        return None
+    if obj.receipt_id:
+        from app.models.saleReceipt import SaleReceiptMaster
+        return obj.receipt or session.get(SaleReceiptMaster, obj.receipt_id)
+    if obj.payment_id:
+        from app.models.billPaymentReceipt import BillPaymentReceiptMaster
+        return obj.payment or session.get(BillPaymentReceiptMaster, obj.payment_id)
+    return obj.receipt or obj.payment
+
+
 def _after_flush(session, flush_context):
     if session.info.get(_BUSY):
         return
     pending = session.info.setdefault(_PENDING, {})
+    deleted_ids = {(source_type_of(o), o.id) for o in session.deleted if _tracked(o) and o.id is not None}
+    for obj in list(session.new) + list(session.dirty) + list(session.deleted):
+        parent = _split_parent(session, obj)          # a split row changed → its document re-syncs
+        if parent is not None and parent.id is not None:
+            key = (source_type_of(parent), parent.id)
+            if key not in deleted_ids:
+                pending[key] = (parent, False)
     for obj in list(session.new) + list(session.dirty):
         if _tracked(obj) and obj.id is not None:
             pending[(source_type_of(obj), obj.id)] = (obj, False)
@@ -449,3 +490,56 @@ def register_listeners():
     event.listen(Session, "after_flush_postexec", _after_flush_postexec)
     event.listen(Session, "after_soft_rollback", lambda s, prev: _after_rollback(s))
     _registered = True
+
+
+# ══════════════════════════════════════════════════════════════════
+# SPLIT ACROSS HEADS (receipt / payment forms)
+# ══════════════════════════════════════════════════════════════════
+
+def apply_split(doc, data):
+    """
+    "fundHeadSplit": [{"headId", "amount"}, …] from the form (only when the key is sent):
+      [] / one row  → a single head (fund_head_id), no split rows
+      2+ rows       → split rows; fund_head_id = the first row's head (for lists)
+    Amounts are checked (each > 0, no head twice); problem_for() checks the total.
+    Raises FundHeadError.
+    """
+    if "fundHeadSplit" not in (data or {}):
+        return
+    rows = []
+    for r in data.get("fundHeadSplit") or []:
+        hid, amt = (r or {}).get("headId"), (r or {}).get("amount")
+        if not hid and not amt:
+            continue
+        try:
+            hid, amt = int(hid), money(amt)
+        except (TypeError, ValueError, ArithmeticError):
+            raise FundHeadError("Each split row needs a fund head and an amount")
+        if amt <= 0:
+            raise FundHeadError("Each split amount must be more than 0")
+        if any(h == hid for h, _ in rows):
+            h = db.session.get(FundHead, hid)
+            raise FundHeadError(f"'{h.path() if h else hid}' appears twice in the split — merge the amounts")
+        rows.append((hid, amt))
+    splits = doc.fund_splits
+    if len(rows) <= 1:
+        splits[:] = []
+        if rows:
+            doc.fund_head_id = rows[0][0]
+        elif "fundHeadId" not in data:      # an empty split clears the head unless fundHeadId says otherwise
+            doc.fund_head_id = None
+        return
+    splits[:] = [FundHeadAllocation(head_id=h, amount=a, sl_no=i) for i, (h, a) in enumerate(rows, start=1)]
+    doc.fund_head_id = rows[0][0]
+
+
+def split_payload(doc):
+    """What the form shows: [{headId, path, amount}] (one row for a single-head document)."""
+    out = []
+    for a in getattr(doc, "fund_splits", None) or []:
+        h = a.head or db.session.get(FundHead, a.head_id)
+        out.append({"headId": a.head_id, "path": h.path() if h else None, "amount": float(a.amount)})
+    if not out and doc.fund_head_id:
+        h = doc.fund_head or db.session.get(FundHead, doc.fund_head_id)
+        out.append({"headId": doc.fund_head_id, "path": h.path() if h else None, "amount": float(doc_amount(doc))})
+    return out

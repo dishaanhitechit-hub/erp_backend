@@ -16,7 +16,10 @@ from app.models.journalEntry import JournalEntryMaster, JournalEntryLine
 from app.models.journalVoucher import PettyCashJournalVoucher
 from app.models.paymentRequest import PaymentRequestMaster
 from app.response import res
-from app.modules.finance.fund_head.ledger import FundHeadError, problem_for as fund_problem_for
+from app.modules.finance.fund_head.ledger import (
+    FundHeadError, problem_for as fund_problem_for, apply_split as apply_fund_split,
+    split_payload as fund_split_payload,
+)
 from app.modules.finance.bank_statement.service import (
     LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
     release_line as _release_bank_line, line_payload as _bank_line_payload,
@@ -381,6 +384,7 @@ def _build_advance_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "fundHeadSplit":       fund_split_payload(r),
         "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
@@ -548,6 +552,7 @@ def _build_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "fundHeadSplit":       fund_split_payload(r),
         "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
@@ -658,6 +663,7 @@ def _build_voucher_detail_payload(r):
         "cashAcNo":            r.cash_account.bank_account_number if r.cash_account else None,
         "bankAcId":            r.bank_ac_id,
         "fundHeadId":          r.fund_head_id,
+        "fundHeadSplit":       fund_split_payload(r),
         "bankTransaction":     _bank_line_payload(r),
         "fundHead":            r.fund_head.path() if r.fund_head else None,
         "bankAcName":          r.bank_account.bank_holder_name    if r.bank_account else None,
@@ -1367,6 +1373,7 @@ def _create_voucher_payment(data, user_id, project_code):
             created_by      = user_id,
             fund_head_id    = data.get("fundHeadId") or None,
         )
+        apply_fund_split(r, data)
         problem = fund_problem_for(r)
         if problem:
             return res(problem, [], 400)
@@ -1449,6 +1456,7 @@ def _create_advance_payment(data, user_id, project_code):
             created_by      = user_id,
             fund_head_id    = data.get("fundHeadId") or None,
         )
+        apply_fund_split(r, data)
         problem = fund_problem_for(r)
         if problem:
             return res(problem, [], 400)
@@ -1578,6 +1586,7 @@ def create_bill_payment_receipt(data, user_id):
             created_by      = user_id,
             fund_head_id    = data.get("fundHeadId") or None,
         )
+        apply_fund_split(r, data)
         problem = fund_problem_for(r)
         if problem:
             return res(problem, [], 400)
@@ -1848,6 +1857,7 @@ def edit_bill_payment_receipt(receipt_id, data, user_id):
         r.updated_by = user_id
         r.updated_at = datetime.utcnow()
 
+        apply_fund_split(r, data)
         problem = fund_problem_for(r)
         if problem:
             db.session.rollback()
@@ -1907,6 +1917,7 @@ def _edit_advance_payment(r, data, user_id):
             r.fund_head_id = data.get("fundHeadId") or None
         r.updated_by = user_id
         r.updated_at = datetime.utcnow()
+        apply_fund_split(r, data)
         problem = fund_problem_for(r)
         if problem:
             db.session.rollback()
