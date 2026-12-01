@@ -81,11 +81,6 @@ class StockLedger(db.Model):
             postgresql_include=["transaction_date", "is_reversal", "item_code"],
         ),
         db.Index("ix_stock_date", "transaction_date"),
-        db.Index(
-            "ix_stock_summary",
-            "project_code", "item_id", "location_id", "transaction_date", "id",
-            postgresql_where=db.text("is_reversal = FALSE"),
-        ),
     )
 
     def __repr__(self):
