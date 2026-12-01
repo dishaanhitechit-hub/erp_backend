@@ -2,6 +2,7 @@ from app.utils.pagination import set_pagination
 from decimal import Decimal
 from collections import defaultdict
 from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 from app.extensions import db
 
 from app.models.grnMaster import GrnMaster, GrnItem
@@ -418,7 +419,7 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
     item_codes = list({r.item_code for r in rows if r.item_code})
     item_map = {}
     if item_codes:
-        for i in db.session.query(Item).filter(Item.item_code.in_(item_codes)).all():
+        for i in db.session.query(Item).options(joinedload(Item.unit)).filter(Item.item_code.in_(item_codes)).all():
             item_map[i.item_code] = i
 
     cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})
@@ -694,7 +695,7 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
     item_codes = list({r.item_code for r in rows if r.item_code})
     item_map = {}
     if item_codes:
-        for i in db.session.query(Item).filter(Item.item_code.in_(item_codes)).all():
+        for i in db.session.query(Item).options(joinedload(Item.unit)).filter(Item.item_code.in_(item_codes)).all():
             item_map[i.item_code] = i
 
     cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})

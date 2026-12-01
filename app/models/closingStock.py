@@ -49,8 +49,7 @@ class ClosingStockMaster(db.Model):
             "financial_year_id", "project_code",
             name="uq_closing_stock_fy_project"
         ),
-        db.Index("ix_closing_stock_master_project", "project_code"),
-        db.Index("ix_closing_stock_master_fy", "financial_year_id"),
+        db.Index("ix_closing_stock_master_project", "project_code", "closing_date"),
     )
 
     def __repr__(self):
