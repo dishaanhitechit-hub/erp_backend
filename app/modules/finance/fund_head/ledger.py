@@ -315,7 +315,8 @@ def _transfer_problem(t):
     for h in (f, to):
         if (h.status or "Active") != "Active":
             return f"Fund head '{h.path()}' is inactive"
-    if not f.is_shared and not to.is_shared and f.bank_cash_id != to.bank_cash_id:
+    fb, tb = f.bank_ids(), to.bank_ids()            # None = shared with every account
+    if fb is not None and tb is not None and not (fb & tb):
         return ("These heads belong to different bank / cash accounts — "
                 "move money between accounts with a Contra Entry first")
     if t.transfer_type == "REPAYMENT" and (t.workflow_status or "Draft") != "Approved":

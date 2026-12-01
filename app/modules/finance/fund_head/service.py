@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models.bankCash import BankCash
-from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadTransfer
+from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadEntry, FundHeadShare, FundHeadTransfer
 from app.modules.work_flow import (
     create_history, get_approval_steps, get_first_approver, get_gap_level, get_history,
     get_my_approval_status, get_next_approver, is_creator, is_current_approver,
@@ -72,17 +72,26 @@ def _bank_label(bc):
 # ══════════════════════════════════════════════════════════════════
 
 def _heads_for(bank_cash_id=None, include_shared=True, include_inactive=False):
+    """Heads usable from this account: its own, shared-with-all, and roots shared with it
+    (FundHeadShare) — with their sub-heads. include_shared=False → only the account's own."""
     q = FundHead.query
-    conds = []
-    if bank_cash_id:
-        conds.append(FundHead.bank_cash_id == int(bank_cash_id))
-    if include_shared:
-        conds.append(FundHead.is_shared.is_(True))
-    if bank_cash_id or not include_shared:
-        q = q.filter(db.or_(*conds)) if conds else q.filter(db.false())
     if not include_inactive:
         q = q.filter(FundHead.status == "Active")
-    return q.order_by(FundHead.head_name).all()
+    heads = q.order_by(FundHead.sort_order, FundHead.head_name).all()
+    if not bank_cash_id:
+        return heads if include_shared else [h for h in heads if not h.root().is_shared]
+    bid = int(bank_cash_id)
+    if include_shared:
+        return [h for h in heads if h.usable_from(bid)]
+    return [h for h in heads if h.root().bank_cash_id == bid]
+
+
+def _head_ids_usable_from(bank_cash_id):
+    return [h.id for h in _heads_for(bank_cash_id, include_shared=True, include_inactive=True)]
+
+
+def _order_key(h):
+    return (h.sort_order or 0, h.head_name.lower(), h.id)
 
 
 def build_tree(heads, amount=None):
@@ -94,7 +103,7 @@ def build_tree(heads, amount=None):
     need = money(amount) if amount not in (None, "") else None
 
     def node(h):
-        kids = [node(c) for c in sorted(by_parent.get(h.id, []), key=lambda x: x.head_name.lower())]
+        kids = [node(c) for c in sorted(by_parent.get(h.id, []), key=_order_key)]
         own = bal[h.id]
         total = {k: own[k] for k in own}
         for k in kids:
@@ -109,6 +118,11 @@ def build_tree(heads, amount=None):
             "bankCashId": h.bank_cash_id,
             "bankCash": _bank_label(h.bank_cash),
             "isShared": bool(h.is_shared),
+            # root only: extra accounts it is shared with (sub-heads follow their root)
+            "sharedWith": [{"id": x.bank_cash_id, "label": _bank_label(x.bank_cash),
+                            "type": x.bank_cash.type if x.bank_cash else None}
+                           for x in sorted(h.shares, key=lambda x: x.bank_cash_id)] if h.parent_id is None else [],
+            "sortOrder": h.sort_order or 0,
             "status": h.status,
             "remarks": h.remarks,
             "own": _bal_json(own),
@@ -120,7 +134,7 @@ def build_tree(heads, amount=None):
             n["canUse"] = h.status == "Active" and own["available"] >= need
         return n
 
-    return [node(h) for h in sorted(by_parent.get(None, []), key=lambda x: x.head_name.lower())]
+    return [node(h) for h in sorted(by_parent.get(None, []), key=_order_key)]
 
 
 def get_head_tree(args):
@@ -169,6 +183,9 @@ def _sibling_name_taken(name, parent_id, bank_cash_id, is_shared, exclude_id=Non
 
 def create_head(data, user_id):
     try:
+        # heads are managed on Finance › Fund Heads only (not from the receipt / payment pop-up)
+        if not _can_edit_fund_heads((data.get("projectCode") or "").strip(), user_id):
+            return res("Only users with edit permission on Fund Heads can create heads", [], 403)
         name = (data.get("headName") or "").strip()
         if not name:
             return res("headName required", [], 400)
@@ -203,10 +220,18 @@ def create_head(data, user_id):
         if opening > 0 and not _can_edit_fund_heads(project_code, user_id):
             return res("Only users with edit permission on Fund Heads can put an opening balance", [], 403)
 
+        last = (db.session.query(func.max(FundHead.sort_order))
+                .filter(FundHead.parent_id == (int(parent_id) if parent_id else None)) if parent_id else
+                db.session.query(func.max(FundHead.sort_order)).filter(FundHead.parent_id.is_(None))).scalar()
         h = FundHead(head_name=name, parent_id=int(parent_id) if parent_id else None,
-                     bank_cash_id=bank_cash_id, is_shared=is_shared,
+                     bank_cash_id=bank_cash_id, is_shared=is_shared, sort_order=(last or 0) + 1,
                      remarks=data.get("remarks"), status="Active", created_by=user_id, updated_by=user_id)
         db.session.add(h)
+        if not parent_id and not is_shared and data.get("sharedWith"):
+            err = _set_shares(h, data.get("sharedWith"), user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
         if opening > 0:
             db.session.flush()
             db.session.add(FundHeadAdjustment(
@@ -239,6 +264,26 @@ def edit_head(head_id, data, user_id):
             h.head_name = name
         if "remarks" in data:
             h.remarks = data.get("remarks")
+        if "sharedWith" in data or "isShared" in data:
+            if h.parent_id is not None:
+                return res("Only a top-level head can be shared — sub-heads follow their parent", [], 400)
+            if not _can_edit_fund_heads(data.get("projectCode") or "", user_id):
+                return res("Only users with edit permission on Fund Heads can change sharing", [], 403)
+            if "isShared" in data:
+                share_all = bool(data.get("isShared"))
+                if not share_all and not h.bank_cash_id:
+                    # a head shared with all has no home account: the first chosen account becomes it
+                    picked = [int(x) for x in (data.get("sharedWith") or []) if str(x).isdigit()]
+                    if not picked:
+                        return res("Choose at least one bank / cash account", [], 400)
+                    h.bank_cash_id = picked[0]
+                h.is_shared = share_all
+                for c in _descendants(h):
+                    c.is_shared, c.bank_cash_id = h.is_shared, h.bank_cash_id
+            err = _set_shares(h, [] if h.is_shared else data.get("sharedWith") or [], user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
         if "status" in data:
             status = data.get("status")
             if status not in ("Active", "Inactive"):
@@ -253,14 +298,81 @@ def edit_head(head_id, data, user_id):
             h.status = status
         h.updated_by = user_id
         db.session.commit()
-        return res("Fund head updated", {"id": h.id, "path": h.path(), "status": h.status}, 200)
+        return res("Fund head updated", {"id": h.id, "path": h.path(), "status": h.status,
+                                         "isShared": bool(h.is_shared),
+                                         "sharedWith": [x.bank_cash_id for x in h.shares]}, 200)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
 
 
-def delete_head(head_id, user_id):
+def _descendants(h):
+    out, stack = [], list(h.children)
+    while stack:
+        c = stack.pop()
+        out.append(c)
+        stack.extend(c.children)
+    return out
+
+
+def _set_shares(h, ids, user_id):
+    """Replace the extra accounts a root head is shared with (its own account is implied)."""
+    want = []
+    for x in ids or []:
+        try:
+            want.append(int(x))
+        except (TypeError, ValueError):
+            return "Invalid bank / cash account"
+    want = sorted({x for x in want if x != h.bank_cash_id})
+    if want:
+        found = {b.id for b in BankCash.query.filter(BankCash.id.in_(want)).all()}
+        missing = [x for x in want if x not in found]
+        if missing:
+            return "Bank / cash account not found"
+    current = {s.bank_cash_id: s for s in h.shares}
+    for bid, s in current.items():
+        if bid not in want:
+            h.shares.remove(s)
+    for bid in want:
+        if bid not in current:
+            h.shares.append(FundHeadShare(bank_cash_id=bid, created_by=user_id))
+    return None
+
+
+def reorder_heads(data, user_id):
+    """Drag & drop: { projectCode, ids: [sibling ids in the new order] } → sort_order 1..n.
+    Saved in the database, so every user sees the same order until someone moves them again."""
     try:
+        if not _can_edit_fund_heads(data.get("projectCode") or "", user_id):
+            return res("Only users with edit permission on Fund Heads can reorder heads", [], 403)
+        ids = []
+        for x in data.get("ids") or []:
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                return res("ids must be head ids", [], 400)
+        if not ids or len(set(ids)) != len(ids):
+            return res("ids required (each once)", [], 400)
+        heads = {h.id: h for h in FundHead.query.filter(FundHead.id.in_(ids)).all()}
+        if len(heads) != len(ids):
+            return res("Some heads were not found — refresh the page", [], 404)
+        parents = {heads[i].parent_id for i in ids}
+        if len(parents) != 1:
+            return res("Heads can only be reordered among their own siblings", [], 400)
+        for pos, i in enumerate(ids, start=1):
+            heads[i].sort_order = pos
+            heads[i].updated_by = user_id
+        db.session.commit()
+        return res("Order saved", {"ids": ids}, 200)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
+
+
+def delete_head(head_id, user_id, project_code=""):
+    try:
+        if not _can_edit_fund_heads(project_code or "", user_id):
+            return res("Only users with edit permission on Fund Heads can delete heads", [], 403)
         from app.models.billPaymentReceipt import BillPaymentReceiptMaster
         from app.models.saleReceipt import SaleReceiptMaster
         h = FundHead.query.get(head_id)
@@ -268,16 +380,29 @@ def delete_head(head_id, user_id):
             return res("Fund head not found", [], 404)
         if h.children:
             return res("Delete or move its sub-heads first", [], 400)
-        used = (FundHeadEntry.query.filter_by(head_id=h.id).first()
-                or BillPaymentReceiptMaster.query.filter_by(fund_head_id=h.id).first()
-                or SaleReceiptMaster.query.filter_by(fund_head_id=h.id).first()
-                or FundHeadTransfer.query.filter(db.or_(FundHeadTransfer.from_head_id == h.id,
-                                                        FundHeadTransfer.to_head_id == h.id)).first())
-        if used:
-            return res("Head has been used — deactivate it instead of deleting", [], 400)
-        db.session.delete(h)
+        # "Used" = a receipt, payment or transfer touched it. Opening balances and manual
+        # adjustments are the head's own setup: they are removed together with the head.
+        used_by = []
+        if FundHeadEntry.query.filter(FundHeadEntry.head_id == h.id,
+                                      FundHeadEntry.source_type != "fund_head_adjustment").first():
+            used_by.append("money entries")
+        if SaleReceiptMaster.query.filter_by(fund_head_id=h.id).first():
+            used_by.append("receipts")
+        if BillPaymentReceiptMaster.query.filter_by(fund_head_id=h.id).first():
+            used_by.append("payments")
+        if FundHeadTransfer.query.filter(db.or_(FundHeadTransfer.from_head_id == h.id,
+                                                FundHeadTransfer.to_head_id == h.id)).first():
+            used_by.append("transfers / loans")
+        if used_by:
+            return res(f"Head is used in {', '.join(used_by)} — deactivate it instead of deleting", [], 400)
+        # bulk deletes: no ORM events, so the ledger hook does not try to re-post anything
+        FundHeadShare.query.filter_by(head_id=h.id).delete(synchronize_session=False)
+        FundHeadEntry.query.filter_by(head_id=h.id).delete(synchronize_session=False)
+        n_adj = FundHeadAdjustment.query.filter_by(head_id=h.id).delete(synchronize_session=False)
+        FundHead.query.filter_by(id=h.id).delete(synchronize_session=False)
         db.session.commit()
-        return res("Fund head deleted", {}, 200)
+        msg = "Fund head deleted" + (f" (with its {n_adj} opening / manual adjustment{'s' if n_adj != 1 else ''})" if n_adj else "")
+        return res(msg, {}, 200)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -736,8 +861,7 @@ def list_adjustments(args):
             q = q.filter(FundHeadAdjustment.head_id == int(args["headId"]))
         if args.get("bankCashId"):
             bid = int(args["bankCashId"])
-            q = q.join(FundHead, FundHead.id == FundHeadAdjustment.head_id).filter(
-                db.or_(FundHead.bank_cash_id == bid, FundHead.is_shared.is_(True)))
+            q = q.filter(FundHeadAdjustment.head_id.in_(_head_ids_usable_from(bid) or [0]))
         if args.get("status"):
             q = q.filter(FundHeadAdjustment.status == args["status"])
         rows = q.order_by(FundHeadAdjustment.id.desc()).all()

@@ -35,10 +35,17 @@ def api_edit_head(head_id):
     return S.edit_head(head_id, _body(), _uid())
 
 
+@fund_head_bp.route("/reorder", methods=["POST"])
+@login_required
+def api_reorder_heads():
+    """{ projectCode, ids: [sibling ids in the new order] } — drag & drop position, kept for everyone."""
+    return S.reorder_heads(_body(), _uid())
+
+
 @fund_head_bp.route("/delete/<int:head_id>", methods=["DELETE"])
 @login_required
 def api_delete_head(head_id):
-    return S.delete_head(head_id, _uid())
+    return S.delete_head(head_id, _uid(), request.args.get("projectCode") or _body().get("projectCode") or "")
 
 
 @fund_head_bp.route("/<int:head_id>/statement", methods=["GET"])

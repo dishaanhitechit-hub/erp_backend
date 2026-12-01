@@ -3,8 +3,10 @@ Fund Heads — how the money in each Bank / Cash account is earmarked.
 
   FundHead          a tree (head → sub-head → grandchild …). A root head sits
                     under one Bank/Cash account, or is SHARED (usable from
-                    every bank / cash account). Children inherit the root's
-                    bank and shared flag.
+                    every bank / cash account). A root can also be shared with
+                    chosen accounts only (FundHeadShare). Children follow their
+                    root. sort_order = position among siblings (drag & drop on
+                    the Fund Heads page, same for every user).
   FundHeadEntry     append-only money movements of a head:
                       IN  — a Sale Receipt (or an approved transfer) adds money
                       OUT — a Bill Payment (or a transfer) takes money out
@@ -36,6 +38,7 @@ class FundHead(db.Model):
     is_shared    = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text("false"))
     remarks      = db.Column(db.Text, nullable=True)
     status       = db.Column(db.String(20), nullable=False, default="Active", server_default="Active")
+    sort_order   = db.Column(db.Integer, nullable=False, default=0, server_default="0")
 
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -58,8 +61,42 @@ class FundHead(db.Model):
             node = node.parent
         return " › ".join(reversed(names))
 
+    def root(self):
+        node, seen = self, set()
+        while node.parent is not None and node.id not in seen:
+            seen.add(node.id)
+            node = node.parent
+        return node
+
+    def bank_ids(self):
+        """Accounts this head can be used from: None = every account."""
+        r = self.root()
+        if r.is_shared:
+            return None
+        ids = {s.bank_cash_id for s in r.shares}
+        if r.bank_cash_id:
+            ids.add(r.bank_cash_id)
+        return ids
+
     def usable_from(self, bank_cash_id):
-        return bool(self.is_shared) or (bank_cash_id is not None and self.bank_cash_id == int(bank_cash_id))
+        ids = self.bank_ids()
+        return ids is None or (bank_cash_id is not None and int(bank_cash_id) in ids)
+
+
+class FundHeadShare(db.Model):
+    """A root head shared with one more bank / cash account (besides its own)."""
+    __tablename__ = "fund_head_shares"
+    __table_args__ = (db.UniqueConstraint("head_id", "bank_cash_id", name="uq_fund_head_share"),)
+
+    id           = db.Column(db.Integer, primary_key=True)
+    head_id      = db.Column(db.Integer, db.ForeignKey("fund_heads.id", ondelete="CASCADE"), nullable=False, index=True)
+    bank_cash_id = db.Column(db.Integer, db.ForeignKey("bank_cash.id", ondelete="CASCADE"), nullable=False)
+    created_by   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at   = db.Column(db.DateTime, default=datetime.utcnow)
+
+    head      = db.relationship("FundHead", backref=db.backref("shares", passive_deletes=True,
+                                                               cascade="all, delete-orphan"))
+    bank_cash = db.relationship("BankCash", foreign_keys=[bank_cash_id])
 
 
 class FundHeadEntry(db.Model):
