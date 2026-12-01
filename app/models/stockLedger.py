@@ -75,7 +75,11 @@ class StockLedger(db.Model):
             ),
         ),
         db.Index("ix_stock_item", "item_id", "transaction_date"),
-        db.Index("ix_stock_project", "project_code"),
+        db.Index(
+            "ix_stock_proj_item_loc",
+            "project_code", "item_id", "location_id", "id",
+            postgresql_include=["transaction_date", "is_reversal", "item_code"],
+        ),
         db.Index("ix_stock_date", "transaction_date"),
         db.Index(
             "ix_stock_summary",
