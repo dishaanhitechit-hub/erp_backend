@@ -73,14 +73,6 @@ _REGISTRY = {
         "mod": "app.modules.billing.brr_billing.service",
         "approve": "approve_brb", "reback": "reback_brb", "reject": "reject_brb",
     },
-    "brg": {
-        "mod": "app.modules.billing.brr_billing_grn.service",
-        "approve": "approve_brg", "reback": "reback_brg", "reject": "reject_brg",
-    },
-    "brs": {
-        "mod": "app.modules.billing.brr_billing_srn.service",
-        "approve": "approve_brs", "reback": "reback_brs", "reject": "reject_brs",
-    },
     "purchase_bill": {
         "mod": "app.modules.finance.purchase_bill.service",
         "approve": "approve_purchase_bill", "reback": "reback_purchase_bill",
