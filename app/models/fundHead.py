@@ -217,3 +217,33 @@ class FundHeadAdjustment(db.Model):
         db.CheckConstraint("direction IN ('IN', 'OUT')", name="ck_fund_adj_direction"),
         db.CheckConstraint("status IN ('Active', 'Reversed')", name="ck_fund_adj_status"),
     )
+
+
+class FundHeadAllocation(db.Model):
+    """
+    One part of a receipt / payment split across several fund heads (and sub-heads).
+    A document with rows here posts one ledger entry per row; the rows must add up to
+    the document's amount. A document with no rows uses its single fund_head_id.
+    """
+    __tablename__ = "fund_head_allocations"
+    __table_args__ = (
+        db.CheckConstraint(
+            "(CASE WHEN receipt_id IS NULL THEN 0 ELSE 1 END + CASE WHEN payment_id IS NULL THEN 0 ELSE 1 END) = 1",
+            name="ck_fund_head_alloc_one_doc"),
+        db.CheckConstraint("amount > 0", name="ck_fund_head_alloc_amount"),
+    )
+
+    id         = db.Column(db.Integer, primary_key=True)
+    receipt_id = db.Column(db.Integer, db.ForeignKey("sale_receipt_master.id", ondelete="CASCADE"),
+                           nullable=True, index=True)
+    payment_id = db.Column(db.Integer, db.ForeignKey("bill_payment_receipt_master.id", ondelete="CASCADE"),
+                           nullable=True, index=True)
+    head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False, index=True)
+    amount     = db.Column(db.Numeric(14, 2), nullable=False)
+    sl_no      = db.Column(db.Integer, nullable=False, default=1)
+
+    head    = db.relationship("FundHead", foreign_keys=[head_id])
+    receipt = db.relationship("SaleReceiptMaster", backref=db.backref(
+        "fund_splits", cascade="all, delete-orphan", passive_deletes=True, order_by="FundHeadAllocation.sl_no"))
+    payment = db.relationship("BillPaymentReceiptMaster", backref=db.backref(
+        "fund_splits", cascade="all, delete-orphan", passive_deletes=True, order_by="FundHeadAllocation.sl_no"))
