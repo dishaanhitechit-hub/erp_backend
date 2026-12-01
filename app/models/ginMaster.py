@@ -209,6 +209,12 @@ class GinItem(db.Model):
         nullable=True
     )
 
+    item_id = db.Column(
+        db.Integer,
+        db.ForeignKey("items.id"),
+        nullable=True
+    )
+
     ginl = db.Column(
         db.String(50),
         nullable=True
@@ -217,6 +223,16 @@ class GinItem(db.Model):
     issue_qty = db.Column(
         db.Numeric(17, 4),
         default=0
+    )
+
+    rate = db.Column(
+        db.Numeric(14, 2),
+        nullable=True
+    )
+
+    amount = db.Column(
+        db.Numeric(14, 2),
+        nullable=True
     )
 
     stock_location = db.Column(
@@ -236,3 +252,4 @@ class GinItem(db.Model):
 
     # ── relationships ──────────────────────────────────────────────
     order_item = db.relationship("OrderItem")
+    item = db.relationship("Item", foreign_keys=[item_id])

@@ -4,12 +4,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from datetime import datetime
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import uuid as _uuid
+import logging
 
 from app.models.orderMaster import OrderMaster, OrderItem
 from app.models.grnMaster import GrnMaster, GrnItem
 from app.models.ginMaster import GinMaster, GinItem
+from app.models.item import Item
+from app.models.stockLedger import StockLedger
 from app.models.companies import Company
 from app.response import res
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
@@ -28,6 +31,18 @@ import json
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+
+logger = logging.getLogger(__name__)
+
+# Issue categories that need a PO reference
+PO_REQUIRED_CATEGORIES = {"Return_to_Vendor", "Chargeable_to_Vendor", "Site_Transfer_Order"}
+
+# Mapping: GIN issueCategory → which PO category_code values to show
+ISSUE_TO_PO_CATEGORY = {
+    "Return_to_Vendor":      ["Purchases_Order"],
+    "Chargeable_to_Vendor":  ["Purchases_Order"],
+    "Site_Transfer_Order":   ["Site_Transfer_Order"],
+}
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -122,38 +137,17 @@ def get_orders_by_vendor(data):
         )
 
         issue_category = data.get("issueCategory")
-        item_category = data.get("itemCategory")
         cost_head = data.get("costHead")
 
-        filtered_query = query
-        if issue_category:
-            filtered_query = filtered_query.filter(
-                OrderMaster.category_code == issue_category
-            )
+        # Map GIN issue category to PO category_code values
+        po_categories = ISSUE_TO_PO_CATEGORY.get(issue_category)
+        if po_categories:
+            query = query.filter(OrderMaster.category_code.in_(po_categories))
+
         if cost_head:
-            filtered_query = filtered_query.filter(
-                OrderMaster.cost_head == cost_head
-            )
-        if item_category:
-            filtered_query = filtered_query.filter(
-                OrderMaster.sub_code == item_category
-            )
+            query = query.filter(OrderMaster.cost_head == cost_head)
 
-        rows = filtered_query.order_by(OrderMaster.id.desc()).all()
-
-        # if issueCategory was provided but matched nothing, fall back to
-        # itemCategory + costHead only
-        if not rows and issue_category:
-            fallback_query = query
-            if cost_head:
-                fallback_query = fallback_query.filter(
-                    OrderMaster.cost_head == cost_head
-                )
-            if item_category:
-                fallback_query = fallback_query.filter(
-                    OrderMaster.sub_code == item_category
-                )
-            rows = fallback_query.order_by(OrderMaster.id.desc()).all()
+        rows = query.order_by(OrderMaster.id.desc()).all()
 
         result = []
         for row in rows:
@@ -185,8 +179,7 @@ def get_orders_by_vendor(data):
 def get_order_items_for_gin(order_id):
     """
     Fetches order items for a given order_id.
-    Computes stockQty (GRN received - GIN issued) and balance per item.
-    Does NOT include indent info per business requirement.
+    Computes stockQty using batched queries (no N+1).
     """
     try:
 
@@ -198,26 +191,60 @@ def get_order_items_for_gin(order_id):
         if order.workflow_status != "Approved":
             return res("Order is not approved", [], 400)
 
+        oi_list = order.items
+        oi_ids = [oi.id for oi in oi_list]
+
+        # Batch: total received per order_item_id
+        received_map = {}
+        if oi_ids:
+            received_rows = (
+                db.session.query(
+                    GrnItem.order_item_id,
+                    func.coalesce(func.sum(GrnItem.current_received_qty), 0)
+                )
+                .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
+                .filter(
+                    GrnItem.order_item_id.in_(oi_ids),
+                    GrnMaster.workflow_status == "Approved"
+                )
+                .group_by(GrnItem.order_item_id)
+                .all()
+            )
+            received_map = {r[0]: Decimal(str(r[1])) for r in received_rows}
+
+        # Batch: total issued per order_item_id
+        issued_map = {}
+        if oi_ids:
+            issued_rows = (
+                db.session.query(
+                    GinItem.order_item_id,
+                    func.coalesce(func.sum(GinItem.issue_qty), 0)
+                )
+                .join(GinMaster, GinMaster.id == GinItem.gin_id)
+                .filter(
+                    GinItem.order_item_id.in_(oi_ids),
+                    GinMaster.workflow_status.notin_(("Rejected", "Cancelled"))
+                )
+                .group_by(GinItem.order_item_id)
+                .all()
+            )
+            issued_map = {r[0]: Decimal(str(r[1])) for r in issued_rows}
+
         items = []
-
-        for oi in order.items:
-
-            stock = _stock_qty(oi.id)
-            pre_issued = _pre_issued_qty(oi.id)
+        for oi in oi_list:
+            received = received_map.get(oi.id, Decimal("0"))
+            issued = issued_map.get(oi.id, Decimal("0"))
+            stock = received - issued
 
             items.append({
                 "orderItemId": oi.id,
+                "itemId": oi.item.id if oi.item else None,
                 "itemCode": oi.item_code,
-                "itemName": (
-                    oi.item.item_name if oi.item else None
-                ),
-                "itemUnit": (
-                    oi.item.unit.unit_name
-                    if oi.item and oi.item.unit else None
-                ),
+                "itemName": oi.item.item_name if oi.item else None,
+                "itemUnit": oi.item.unit.unit_name if oi.item and oi.item.unit else None,
                 "note": oi.custom_note,
                 "stockQty": float(stock),
-                "preIssuedQty": float(pre_issued),
+                "preIssuedQty": float(issued),
                 "issueQty": 0,
                 "stockLocation": None,
                 "itemUsedLocation": None,
@@ -228,15 +255,9 @@ def get_order_items_for_gin(order_id):
             "orderNo": order.order_no,
             "orderDate": _fmt_date(order.order_date),
             "vendorId": order.vendor_id,
-            "partyName": (
-                order.vendor.ledger_name if order.vendor else None
-            ),
-            "partyAddress": (
-                order.vendor.registered_address if order.vendor else None
-            ),
-            "partyGstn": (
-                order.vendor.gstin if order.vendor else None
-            ),
+            "partyName": order.vendor.ledger_name if order.vendor else None,
+            "partyAddress": order.vendor.registered_address if order.vendor else None,
+            "partyGstn": order.vendor.gstin if order.vendor else None,
             "projectCode": order.project_code,
             "site": order.project_code,
             "categoryCode": order.category_code,
@@ -255,18 +276,113 @@ def get_order_items_for_gin(order_id):
 
 
 # ══════════════════════════════════════════════════════════════════
+# 2b. GET STOCK ITEMS FOR GIN  (stock-ledger-based, no PO required)
+# ══════════════════════════════════════════════════════════════════
+
+def get_stock_items_for_gin(data):
+    """
+    Returns items with stock > 0 from stock_ledger for a project + optional location.
+    Used for Project_Consumption and other non-PO issue categories.
+    """
+    try:
+        project_code = data.get("projectCode")
+        location_id = data.get("locationId")
+        search = data.get("search", "").strip()
+
+        if not project_code:
+            return res("projectCode required", [], 400)
+
+        # Get latest stock position per (item_id, location_id) using a subquery
+        latest_sq = (
+            db.session.query(
+                StockLedger.item_id,
+                StockLedger.location_id,
+                func.max(StockLedger.id).label("max_id")
+            )
+            .filter(StockLedger.project_code == project_code)
+        )
+        if location_id:
+            latest_sq = latest_sq.filter(StockLedger.location_id == location_id)
+
+        latest_sq = latest_sq.group_by(
+            StockLedger.item_id, StockLedger.location_id
+        ).subquery()
+
+        query = (
+            db.session.query(
+                StockLedger.item_id,
+                StockLedger.item_code,
+                StockLedger.location_id,
+                StockLedger.running_qty,
+                StockLedger.running_value,
+            )
+            .join(latest_sq, StockLedger.id == latest_sq.c.max_id)
+            .filter(StockLedger.running_qty > 0)
+        )
+
+        rows = query.all()
+
+        # Batch-load item master for names and units
+        item_ids = list({r.item_id for r in rows})
+        item_map = {}
+        if item_ids:
+            for it in Item.query.filter(Item.id.in_(item_ids)).all():
+                item_map[it.id] = it
+
+        items = []
+        for r in rows:
+            master = item_map.get(r.item_id)
+            rq = Decimal(str(r.running_qty or 0))
+            rv = Decimal(str(r.running_value or 0))
+            wac = (rv / rq).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if rq > 0 else Decimal("0")
+
+            item_name = master.item_name if master else None
+            item_code = r.item_code or (master.item_code if master else None)
+            unit_name = master.unit.unit_name if master and master.unit else None
+
+            # Apply search filter
+            if search:
+                lower = search.lower()
+                if not (
+                    (item_name and lower in item_name.lower()) or
+                    (item_code and lower in item_code.lower())
+                ):
+                    continue
+
+            items.append({
+                "itemId": r.item_id,
+                "itemCode": item_code,
+                "itemName": item_name,
+                "itemUnit": unit_name,
+                "hsnSac": master.hsn_sac if master else None,
+                "stockQty": float(rq),
+                "stockValue": float(rv),
+                "wacRate": float(wac),
+                "locationId": r.location_id,
+                "issueQty": 0,
+                "itemUsedLocation": None,
+            })
+
+        items.sort(key=lambda x: (x["itemCode"] or ""))
+
+        return res("Stock items fetched", items, 200)
+
+    except ValueError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
 # 3. CREATE GIN
 # ══════════════════════════════════════════════════════════════════
 
 def create_gin(data, user_id, files=None):
     try:
+        project_code = data.get("projectCode")
 
-        allowed = is_creator(
-            data.get("projectCode"),
-            "goods_issue_note",
-            user_id
-        )
-
+        allowed = is_creator(project_code, "goods_issue_note", user_id)
         if not allowed:
             return res("You are not GIN creator", [], 403)
 
@@ -276,6 +392,9 @@ def create_gin(data, user_id, files=None):
 
         if not items:
             return res("No items provided", [], 400)
+
+        issue_category = data.get("issueCategory")
+        is_po_based = issue_category in PO_REQUIRED_CATEGORIES
 
         gin_no   = generate_gin_no()
         new_uuid = str(_uuid.uuid4())
@@ -291,17 +410,20 @@ def create_gin(data, user_id, files=None):
                     fileName="attached_doc"
                 )
 
+        order_id_val = data.get("orderId") or None
+        vendor_id_val = data.get("vendorId") or None
+
         gin = GinMaster(
             gin_no=gin_no,
             gin_uuid=new_uuid,
             gin_date=data.get("ginDate"),
-            project_code=data.get("projectCode"),
-            issue_category=data.get("issueCategory"),
+            project_code=project_code,
+            issue_category=issue_category,
             item_category=data.get("itemCategory"),
             cost_head=data.get("costHead"),
             cost_factor=data.get("costFactor"),
-            order_id=data.get("orderId"),
-            vendor_id=data.get("vendorId"),
+            order_id=int(order_id_val) if order_id_val else None,
+            vendor_id=int(vendor_id_val) if vendor_id_val else None,
             site=data.get("site"),
             despatch_from=data.get("despatchFrom"),
             shipping_to=data.get("shippingTo"),
@@ -318,44 +440,57 @@ def create_gin(data, user_id, files=None):
         db.session.add(gin)
         db.session.flush()
 
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
+
         for line_no, row in enumerate(items, start=1):
-
-            order_item_id = row.get("orderItemId")
             issue_qty = Decimal(str(row.get("issueQty") or 0))
-
             if issue_qty <= 0:
                 db.session.rollback()
-                return res(
-                    f"Invalid issueQty for orderItemId {order_item_id}",
-                    [], 400
-                )
+                return res(f"Invalid issueQty on line {line_no}", [], 400)
 
-            order_item = OrderItem.query.get(order_item_id)
-            if not order_item:
-                db.session.rollback()
-                return res(
-                    f"Order item {order_item_id} not found",
-                    [], 404
-                )
+            order_item_id = row.get("orderItemId") or None
+            item_id = row.get("itemId") or None
+            stock_location = row.get("stockLocation") or None
+            item_code = None
 
-            stock = _stock_qty(order_item_id)
+            if is_po_based and order_item_id:
+                order_item = OrderItem.query.get(order_item_id)
+                if not order_item:
+                    db.session.rollback()
+                    return res(f"Order item {order_item_id} not found", [], 404)
+                item_id = order_item.item.id if order_item.item else None
+                item_code = order_item.item_code
+                stock = _stock_qty(order_item_id)
+                if issue_qty > stock:
+                    db.session.rollback()
+                    return res(f"Only {stock} qty in stock for item {item_code}", [], 400)
+            elif item_id:
+                rq, rv, wac = get_stock_balance(item_id, project_code, stock_location)
+                if issue_qty > rq:
+                    item_obj = Item.query.get(item_id)
+                    item_code = item_obj.item_code if item_obj else str(item_id)
+                    db.session.rollback()
+                    return res(f"Only {rq} qty in stock for item {item_code} at {stock_location or 'all locations'}", [], 400)
 
-            if issue_qty > stock:
-                db.session.rollback()
-                return res(
-                    f"Only {stock} qty in stock for item {order_item.item_code}",
-                    [], 400
-                )
+            # Get WAC rate for this item at the issue location
+            rq, rv, wac = get_stock_balance(
+                item_id or (order_item_id if is_po_based else None),
+                project_code,
+                stock_location,
+            )
+            amount = (issue_qty * wac).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             gin_item = GinItem(
                 gin_id=gin.id,
-                order_item_id=order_item_id,
+                order_item_id=int(order_item_id) if order_item_id else None,
+                item_id=int(item_id) if item_id else None,
                 ginl=generate_ginl_no(line_no),
                 issue_qty=issue_qty,
-                stock_location=row.get("stockLocation"),
+                rate=wac,
+                amount=amount,
+                stock_location=stock_location,
                 item_used_location=row.get("itemUsedLocation"),
             )
-
             db.session.add(gin_item)
 
         db.session.commit()
@@ -443,29 +578,56 @@ def get_gin_details(gin_id):
         if not gin:
             return res("GIN not found", [], 404)
 
-        items = []
-        for gi in gin.items:
+        is_po_based = gin.issue_category in PO_REQUIRED_CATEGORIES
 
-            oi = gi.order_item
-            stock = _stock_qty(gi.order_item_id)
-            pre_issued = _pre_issued_qty(gi.order_item_id)
+        # Batch-load order items and item master to avoid N+1
+        oi_ids = [gi.order_item_id for gi in gin.items if gi.order_item_id]
+        oi_map = {}
+        if oi_ids:
+            for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
+                oi_map[oi.id] = oi
+
+        item_ids = [gi.item_id for gi in gin.items if gi.item_id]
+        item_map = {}
+        if item_ids:
+            for it in Item.query.filter(Item.id.in_(item_ids)).all():
+                item_map[it.id] = it
+
+        items = []
+        total_amount = Decimal("0")
+        for gi in gin.items:
+            oi = oi_map.get(gi.order_item_id)
+            master = item_map.get(gi.item_id)
+
+            item_code = None
+            item_name = None
+            unit_name = None
+
+            if oi and oi.item:
+                item_code = oi.item_code
+                item_name = oi.item.item_name
+                unit_name = oi.item.unit.unit_name if oi.item.unit else None
+            elif master:
+                item_code = master.item_code
+                item_name = master.item_name
+                unit_name = master.unit.unit_name if master.unit else None
+
+            rate = float(gi.rate or 0)
+            amount = float(gi.amount or 0)
+            total_amount += Decimal(str(gi.amount or 0))
 
             items.append({
                 "id": gi.id,
                 "orderItemId": gi.order_item_id,
+                "itemId": gi.item_id,
                 "ginl": gi.ginl,
-                "itemCode": oi.item_code if oi else None,
-                "itemName": (
-                    oi.item.item_name if oi and oi.item else None
-                ),
-                "itemUnit": (
-                    oi.item.unit.unit_name
-                    if oi and oi.item and oi.item.unit else None
-                ),
+                "itemCode": item_code,
+                "itemName": item_name,
+                "itemUnit": unit_name,
                 "note": oi.custom_note if oi else None,
-                "stockQty": float(stock),
-                "preIssuedQty": float(pre_issued),
                 "issueQty": float(gi.issue_qty or 0),
+                "rate": rate,
+                "amount": amount,
                 "stockLocation": gi.stock_location,
                 "itemUsedLocation": gi.item_used_location,
             })
@@ -485,9 +647,7 @@ def get_gin_details(gin_id):
             "orderDate": _fmt_date(gin.order.order_date) if gin.order else None,
             "vendorId": gin.vendor_id,
             "partyName": gin.vendor.ledger_name if gin.vendor else None,
-            "partyAddress": (
-                gin.vendor.registered_address if gin.vendor else None
-            ),
+            "partyAddress": gin.vendor.registered_address if gin.vendor else None,
             "partyGstn": gin.vendor.gstin if gin.vendor else None,
             "site": gin.site,
             "despatchFrom": gin.despatch_from,
@@ -499,6 +659,8 @@ def get_gin_details(gin_id):
             "workflowStatus": gin.workflow_status,
             "currentLevel": gin.current_level,
             "locked": gin.locked,
+            "isPoRequired": is_po_based,
+            "totalAmount": float(total_amount),
             "items": items,
         }
 
@@ -561,14 +723,18 @@ def submit_gin(gin_id, submitted_by=None):
 
         if gin.workflow_status == "Approved":
             db.session.flush()
+            from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
+            from app.modules.finance.accounting.posting_engine import post_document
             try:
-                from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
-                from app.modules.finance.accounting.posting_engine import post_document
                 post_gin_stock(gin.id, user_id=submitted_by)
+            except Exception as e:
+                logger.error(f"Stock posting failed for GIN {gin.id}: {e}")
+                db.session.rollback()
+                return res(f"GIN approved but stock posting failed: {e}", [], 500)
+            try:
                 post_document("gin", gin.id, user_id=submitted_by)
             except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Posting failed for GIN {gin.id}: {e}")
+                logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
 
         db.session.commit()
 
@@ -675,13 +841,18 @@ def approve_gin(gin_id, approved_by=None, comments=None):
 
             db.session.flush()
 
+            from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
+            from app.modules.finance.accounting.posting_engine import post_document
             try:
-                from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
-                from app.modules.finance.accounting.posting_engine import post_document
                 post_gin_stock(gin.id, user_id=approved_by)
+            except Exception as e:
+                logger.error(f"Stock posting failed for GIN {gin.id}: {e}")
+                db.session.rollback()
+                return res(f"Approval saved but stock posting failed: {e}", [], 500)
+            try:
                 post_document("gin", gin.id, user_id=approved_by)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
 
         gin.updated_by = approved_by
         gin.updated_at = datetime.utcnow()
@@ -979,42 +1150,53 @@ def edit_gin(gin_id, data, user_id, files=None):
         GinItem.query.filter_by(gin_id=gin.id).delete()
         db.session.flush()
 
+        is_po_based = gin.issue_category in PO_REQUIRED_CATEGORIES
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
+
         for line_no, row in enumerate(items, start=1):
-
-            order_item_id = row.get("orderItemId")
             issue_qty = Decimal(str(row.get("issueQty") or 0))
-
             if issue_qty <= 0:
                 db.session.rollback()
-                return res(
-                    f"Invalid issueQty for orderItemId {order_item_id}",
-                    [], 400
-                )
+                return res(f"Invalid issueQty on line {line_no}", [], 400)
 
-            order_item = OrderItem.query.get(order_item_id)
-            if not order_item:
-                db.session.rollback()
-                return res(
-                    f"Order item {order_item_id} not found",
-                    [], 404
-                )
+            order_item_id = row.get("orderItemId") or None
+            item_id = row.get("itemId") or None
+            stock_location = row.get("stockLocation") or None
 
-            # stock excludes current GIN (already wiped above)
-            stock = _stock_qty(order_item_id)
+            if is_po_based and order_item_id:
+                order_item = OrderItem.query.get(order_item_id)
+                if not order_item:
+                    db.session.rollback()
+                    return res(f"Order item {order_item_id} not found", [], 404)
+                item_id = order_item.item.id if order_item.item else None
+                stock = _stock_qty(order_item_id)
+                if issue_qty > stock:
+                    db.session.rollback()
+                    return res(f"Only {stock} qty in stock for item {order_item.item_code}", [], 400)
+            elif item_id:
+                rq, rv, wac = get_stock_balance(item_id, gin.project_code, stock_location)
+                if issue_qty > rq:
+                    item_obj = Item.query.get(item_id)
+                    item_code = item_obj.item_code if item_obj else str(item_id)
+                    db.session.rollback()
+                    return res(f"Only {rq} qty in stock for item {item_code}", [], 400)
 
-            if issue_qty > stock:
-                db.session.rollback()
-                return res(
-                    f"Only {stock} qty in stock for item {order_item.item_code}",
-                    [], 400
-                )
+            rq, rv, wac = get_stock_balance(
+                item_id or order_item_id,
+                gin.project_code,
+                stock_location,
+            )
+            amount = (issue_qty * wac).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             db.session.add(GinItem(
                 gin_id=gin.id,
-                order_item_id=order_item_id,
+                order_item_id=int(order_item_id) if order_item_id else None,
+                item_id=int(item_id) if item_id else None,
                 ginl=generate_ginl_no(line_no),
                 issue_qty=issue_qty,
-                stock_location=row.get("stockLocation"),
+                rate=wac,
+                amount=amount,
+                stock_location=stock_location,
                 item_used_location=row.get("itemUsedLocation"),
             ))
 
@@ -1157,34 +1339,60 @@ def get_gin_by_uuid(gin_uuid):
         def _uname(rel): return rel.username if rel else None
 
         # ── items ─────────────────────────────────────────────────
+        # Batch-load order items and item master
+        oi_ids = [gi.order_item_id for gi in gin.items if gi.order_item_id]
+        oi_map = {}
+        if oi_ids:
+            for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
+                oi_map[oi.id] = oi
+        item_ids_set = {gi.item_id for gi in gin.items if gi.item_id}
+        item_master_map = {}
+        if item_ids_set:
+            for it in Item.query.filter(Item.id.in_(list(item_ids_set))).all():
+                item_master_map[it.id] = it
+
         items = []
         total_issue_qty = Decimal('0')
+        total_amount = Decimal('0')
         for gi in gin.items:
-            oi = gi.order_item
-            item_name = hsn_sac = unit = None
-            order_qty  = 0.0
-            if oi:
-                if oi.item:
-                    item_name = oi.item.item_name
-                    hsn_sac   = oi.item.hsn_sac   if hasattr(oi.item, "hsn_sac") else None
-                    unit      = oi.item.unit.unit_name if oi.item.unit else None
-                order_qty = Decimal(str(oi.qty or 0))
+            oi = oi_map.get(gi.order_item_id)
+            master = item_master_map.get(gi.item_id)
 
-            issue_qty  = Decimal(str(gi.issue_qty or 0))
-            stock_qty  = float(_stock_qty(gi.order_item_id)) if gi.order_item_id else 0.0
+            item_name = hsn_sac = unit = item_code = None
+            order_qty = 0.0
+
+            if oi and oi.item:
+                item_name = oi.item.item_name
+                item_code = oi.item_code
+                hsn_sac = oi.item.hsn_sac if hasattr(oi.item, "hsn_sac") else None
+                unit = oi.item.unit.unit_name if oi.item.unit else None
+                order_qty = Decimal(str(oi.qty or 0))
+            elif master:
+                item_name = master.item_name
+                item_code = master.item_code
+                hsn_sac = master.hsn_sac if hasattr(master, "hsn_sac") else None
+                unit = master.unit.unit_name if master.unit else None
+
+            issue_qty = Decimal(str(gi.issue_qty or 0))
+            rate = Decimal(str(gi.rate or 0))
+            amount = Decimal(str(gi.amount or 0))
             total_issue_qty += issue_qty
+            total_amount += amount
 
             items.append({
-                "ginItemId":       gi.id,
-                "ginl":            gi.ginl,
-                "orderItemId":     gi.order_item_id,
-                "itemName":        item_name,
-                "hsnSac":          hsn_sac,
-                "unit":            unit,
-                "orderQty":        float(order_qty),
-                "issueQty":        float(issue_qty),
-                "stockQty":        stock_qty,
-                "stockLocation":   gi.stock_location,
+                "ginItemId":        gi.id,
+                "ginl":             gi.ginl,
+                "orderItemId":      gi.order_item_id,
+                "itemId":           gi.item_id,
+                "itemCode":         item_code,
+                "itemName":         item_name,
+                "hsnSac":           hsn_sac,
+                "unit":             unit,
+                "orderQty":         float(order_qty),
+                "issueQty":         float(issue_qty),
+                "rate":             float(rate),
+                "amount":           float(amount),
+                "stockLocation":    gi.stock_location,
                 "itemUsedLocation": gi.item_used_location,
             })
 
@@ -1245,6 +1453,7 @@ def get_gin_by_uuid(gin_uuid):
             "summary": {
                 "totalItems":    len(items),
                 "totalIssueQty": float(total_issue_qty),
+                "totalAmount":   float(total_amount),
             },
             "history":           history,
         }

@@ -8,6 +8,7 @@ from app.utils.txn_tracker import TransactionTracker
 from app.modules.resources.gin.service import (
     get_orders_by_vendor,
     get_order_items_for_gin,
+    get_stock_items_for_gin,
     create_gin,
     get_gin_list,
     get_gin_details,
@@ -52,6 +53,23 @@ def api_vendor_orders():
 def api_order_items_for_gin(order_id):
 
     return get_order_items_for_gin(order_id)
+
+
+# ==========================================
+# GET STOCK ITEMS FOR GIN (stock-ledger based, no PO)
+# ==========================================
+
+@gin_bp.route("/stock-items", methods=["GET"])
+@jwt_required()
+def api_stock_items_for_gin():
+
+    data = {
+        "projectCode": request.args.get("projectCode"),
+        "locationId":  request.args.get("locationId"),
+        "search":      request.args.get("search", ""),
+    }
+
+    return get_stock_items_for_gin(data)
 
 
 # ==========================================

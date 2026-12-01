@@ -177,8 +177,10 @@ def post_gin_accounting(source_id):
     """
     Build accounting posting data for an approved GIN.
     Dr CC-code (cost_head from GIN), Cr same CC (stock reduction) per item at WAC rate.
+    Supports both PO-based items (order_item_id) and stock-based items (item_id).
     """
     from app.models.ginMaster import GinMaster
+    from app.models.item import Item
     from .stock_ledger_service import get_gin_item_rate
 
     gin = GinMaster.query.get(source_id)
@@ -186,14 +188,28 @@ def post_gin_accounting(source_id):
         from .posting_engine import PostingError
         raise PostingError(f"GIN {source_id} not found")
 
-    # Batch-load OrderItems and Item→CC mapping
+    # Batch-load OrderItems for PO-based lines
     oi_ids = [item.order_item_id for item in gin.items if item.order_item_id]
     oi_map = {}
     if oi_ids:
         for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
             oi_map[oi.id] = oi
 
-    all_item_codes = {oi.item_code for oi in oi_map.values() if oi.item_code}
+    # Batch-load Items for stock-based lines
+    direct_item_ids = [item.item_id for item in gin.items if item.item_id and not item.order_item_id]
+    item_map = {}
+    if direct_item_ids:
+        for it in Item.query.filter(Item.id.in_(direct_item_ids)).all():
+            item_map[it.id] = it
+
+    # Build CC map from all item_codes (both PO-based and stock-based)
+    all_item_codes = set()
+    for oi in oi_map.values():
+        if oi.item_code:
+            all_item_codes.add(oi.item_code)
+    for it in item_map.values():
+        if it.item_code:
+            all_item_codes.add(it.item_code)
     cc_map = _build_item_cc_map(all_item_codes)
 
     lines = []
@@ -204,14 +220,20 @@ def post_gin_accounting(source_id):
         if qty <= 0:
             continue
 
-        item_id = item.order_item_id
-        item_code = None
-        oi = oi_map.get(item_id)
-        if oi:
-            item_code = oi.item_code
+        # Resolve item_id and item_code
+        if item.item_id:
+            resolved_item_id = item.item_id
+            it_obj = item_map.get(item.item_id)
+            item_code = it_obj.item_code if it_obj else None
+        elif item.order_item_id:
+            resolved_item_id = item.order_item_id
+            oi = oi_map.get(item.order_item_id)
+            item_code = oi.item_code if oi else None
+        else:
+            continue
 
         rate = get_gin_item_rate(
-            item_id=item_id,
+            item_id=resolved_item_id,
             project_code=gin.project_code,
             location_id=item.stock_location,
         )
@@ -322,12 +344,20 @@ def post_gin_stock(gin_id, user_id=None):
     if not gin:
         return []
 
-    # Batch-load OrderItems
+    # Batch-load OrderItems for PO-based GIN lines
     oi_ids = [item.order_item_id for item in gin.items if item.order_item_id]
     oi_map = {}
     if oi_ids:
         for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
             oi_map[oi.id] = oi
+
+    # Batch-load Items for stock-based GIN lines
+    from app.models.item import Item
+    direct_item_ids = [item.item_id for item in gin.items if item.item_id and not item.order_item_id]
+    item_map = {}
+    if direct_item_ids:
+        for it in Item.query.filter(Item.id.in_(direct_item_ids)).all():
+            item_map[it.id] = it
 
     entries = []
     for item in gin.items:
@@ -335,14 +365,21 @@ def post_gin_stock(gin_id, user_id=None):
         if qty <= 0:
             continue
 
-        item_id = item.order_item_id
-        item_code = None
-        oi = oi_map.get(item_id)
-        if oi:
-            item_code = oi.item_code
+        # Resolve item_id and item_code: prefer direct item_id (stock-based),
+        # fall back to order_item_id (PO-based)
+        if item.item_id:
+            resolved_item_id = item.item_id
+            it_obj = item_map.get(item.item_id)
+            item_code = it_obj.item_code if it_obj else None
+        elif item.order_item_id:
+            resolved_item_id = item.order_item_id
+            oi = oi_map.get(item.order_item_id)
+            item_code = oi.item_code if oi else None
+        else:
+            continue
 
         rate = get_gin_item_rate(
-            item_id=item_id,
+            item_id=resolved_item_id,
             project_code=gin.project_code,
             location_id=item.stock_location,
         )
@@ -352,7 +389,7 @@ def post_gin_stock(gin_id, user_id=None):
             source_id=gin.id,
             source_line_id=item.id,
             transaction_date=gin.gin_date,
-            item_id=item_id or item.id,
+            item_id=resolved_item_id,
             item_code=item_code,
             project_code=gin.project_code,
             location_id=item.stock_location,
