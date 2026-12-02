@@ -187,6 +187,30 @@ def _add_mis_snapshot_job(scheduler, app, tz):
     )
 
 
+def _journal_recurring_once(app, tz):
+    """Daily: create this month's Draft copy of every recurring Journal Voucher that is due."""
+    from app.modules.finance.journal_entry import recurring
+
+    def job():
+        n = recurring.generate_due_recurring(datetime.now(ZoneInfo(tz)).date())
+        logger.info("Recurring journal vouchers created: %s", n)
+
+    def run(app_):
+        _single_run(app_, "journal_recurring", job, lease_seconds=30 * 60)
+
+    day = datetime.now(ZoneInfo(tz)).strftime("%Y-%m-%d")
+    _run_once_per_period(app, "journal_recurring", day, run, keep_seconds=3 * 86400)
+
+
+def _add_journal_recurring_job(scheduler, app, tz):
+    hour = int(os.getenv("JOURNAL_RECURRING_HOUR") or 6)
+    scheduler.add_job(
+        func=_journal_recurring_once, args=[app, tz],
+        trigger=CronTrigger(hour=hour, minute=15, timezone=tz), id="journal_recurring",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _purge_runtime_store():
     from app.utils import runtime_store
     deleted = runtime_store.purge_expired()
@@ -227,6 +251,7 @@ def init_scheduler(app, force=False):
         _add_dpr_jobs(scheduler, app, tz)
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
+        _add_journal_recurring_job(scheduler, app, tz)
         scheduler.add_job(
             func=_single_run, args=[app, "runtime_store_purge", _purge_runtime_store, 15 * 60],
             trigger="interval", hours=1, id="runtime_store_purge", replace_existing=True,

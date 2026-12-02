@@ -142,3 +142,26 @@ def api_bulk_import_journal():
     data    = request.get_json() or {}
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
     return import_bulk_journal(data, user_id)
+
+
+# ── 17. RECURRING (monthly auto Draft copies) ─────────────────────
+from app.modules.finance.journal_entry.recurring import (  # noqa: E402
+    get_recurring_runs,
+    update_recurring_settings,
+)
+
+
+@journal_entry_bp.route("/recurring/<int:entry_id>", methods=["GET"])
+@login_required
+def api_journal_recurring_runs(entry_id):
+    """Template + every Draft copy created from it (works for a copy's id too)."""
+    return get_recurring_runs(entry_id)
+
+
+@journal_entry_bp.route("/recurring/<int:entry_id>", methods=["PUT"])
+@login_required
+def api_journal_recurring_settings(entry_id):
+    """{ isRecurring, recurringDay, recurringEndDate } — on/off any time, even after approval."""
+    data    = request.get_json() or {}
+    user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
+    return update_recurring_settings(entry_id, data, user_id)

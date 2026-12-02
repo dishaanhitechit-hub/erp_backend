@@ -28,6 +28,15 @@ class JournalEntryMaster(db.Model):
     total_debit   = db.Column(db.Numeric(14, 2), default=0)
     total_credit  = db.Column(db.Numeric(14, 2), default=0)
 
+    # Recurring (monthly). A voucher with is_recurring=True is the template:
+    # every month on recurring_day the scheduler copies it as a new Draft.
+    # Copies point back with recurring_source_id + recurring_period ("YYYY-MM").
+    is_recurring        = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    recurring_day       = db.Column(db.Integer, nullable=True)   # 1..31 (clamped to month end)
+    recurring_end_date  = db.Column(db.Date,    nullable=True)   # optional: stop after this date
+    recurring_source_id = db.Column(db.Integer, db.ForeignKey("journal_entry_master.id", ondelete="SET NULL"), nullable=True, index=True)
+    recurring_period    = db.Column(db.String(7), nullable=True)
+
     # Workflow
     workflow_status = db.Column(db.String(30), default="Draft")
     status          = db.Column(db.String(30), default="Active")
@@ -56,6 +65,12 @@ class JournalEntryMaster(db.Model):
     submitter = db.relationship("User", foreign_keys=[submitted_by])
     approver  = db.relationship("User", foreign_keys=[approved_by])
     rejector  = db.relationship("User", foreign_keys=[rejected_by])
+
+    recurring_source = db.relationship("JournalEntryMaster", remote_side=[id], foreign_keys=[recurring_source_id])
+
+    __table_args__ = (
+        db.UniqueConstraint("recurring_source_id", "recurring_period", name="uq_je_recurring_source_period"),
+    )
 
 
 class JournalEntryLine(db.Model):
