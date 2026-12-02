@@ -12,28 +12,23 @@ Per week:
                                 No / unreadable terms → due on the invoice date.
   * Purchase bills (outflow)  — full bill amount, in the week of its
                                 processing (billed) date.
-  * Available money           — opening = bank + cash balance in the ledger on
-                                the day before W1; each week's closing
-                                (opening + inflow − outflow) is the next
-                                week's opening.
+  * Net                       — inflow − outflow.
 
 Bills counted: status Active and workflow Approved or waiting for approval
 (Pending_Lx) — `statuses=approved` for Approved only, `statuses=all` to add
 Drafts. Rejected / Reback / Cancelled are never counted.
 
-Scope: projectCode given → that project only (bills of the project, bank/cash
-postings booked to the project). No projectCode → whole company (admin only).
+Scope: projectCode given → that project's bills only. No projectCode → whole
+company (admin only).
 """
 import calendar
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, case, literal_column
+from sqlalchemy import func
 
 from app.extensions import db
-from app.models.accounting import AccountingLedger, AccountingLedgerLine
-from app.models.bankCash import BankCash
 from app.models.cashFlow import CashFlowWeek
 from app.models.project import Project
 from app.models.purchaseBill import PurchaseBillMaster
@@ -155,40 +150,6 @@ def _access(project_code, user):
 
 # ── data ─────────────────────────────────────────────────────────
 
-def bank_balance(as_of, project_code=None):
-    """Bank + cash balance (Dr − Cr) on `as_of`, per account and total."""
-    q = (db.session.query(
-            AccountingLedgerLine.bank_cash_id,
-            func.coalesce(func.sum(case(
-                (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
-                else_=-AccountingLedgerLine.amount)), literal_column("0")).label("bal"))
-         .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
-         .filter(AccountingLedgerLine.account_type == "BankCash",
-                 AccountingLedger.posting_date <= as_of,
-                 AccountingLedger.is_reversal.is_(False),
-                 AccountingLedger.is_reversed.is_(False)))
-    if project_code:
-        q = q.filter(AccountingLedger.project_code == project_code)
-    rows = q.group_by(AccountingLedgerLine.bank_cash_id).all()
-
-    names = {b.id: b for b in BankCash.query.filter(
-        BankCash.id.in_([r.bank_cash_id for r in rows if r.bank_cash_id])).all()} if rows else {}
-    accounts, total = [], Decimal("0")
-    for bid, bal in rows:
-        bal = _d(bal)
-        total += bal
-        b = names.get(bid)
-        accounts.append({
-            "bankCashId": bid,
-            "code": b.bank_code if b else None,
-            "name": (b.bank_name or b.bank_holder_name or b.bank_code) if b else "Unknown",
-            "type": b.type if b else None,
-            "balance": _f(bal),
-        })
-    accounts.sort(key=lambda a: (a["type"] or "", a["name"] or ""))
-    return total, accounts
-
-
 def _sale_bills(lo, hi, project_code, statuses):
     q = SaleBillMaster.query.filter(
         SaleBillMaster.invoice_date >= lo - _TERMS_LOOKBACK,
@@ -275,8 +236,6 @@ def get_cash_flow(params, user):
         sales = _sale_bills(span_lo, span_hi, project_code, statuses)
         purchases = _purchase_bills(span_lo, span_hi, project_code, statuses)
 
-        opening, accounts = bank_balance(lo - timedelta(days=1), project_code)
-        running = opening
         out_weeks, used_s, used_p = [], set(), set()
         for w in weeks:
             s_in = [s for s in sales if w["start"] <= s["_date"] <= w["end"]]
@@ -285,22 +244,18 @@ def get_cash_flow(params, user):
             used_p.update(p["id"] for p in p_in)
             inflow = sum((_d(s["amount"]) for s in s_in), Decimal("0"))
             outflow = sum((_d(p["amount"]) for p in p_in), Decimal("0"))
-            closing = running + inflow - outflow
             out_weeks.append({
                 "weekNo": w["weekNo"],
                 "label": f"W{w['weekNo']}",
                 "start": _fmt(w["start"]),
                 "end": _fmt(w["end"]),
                 "days": (w["end"] - w["start"]).days + 1,
-                "openingBalance": _f(running),
                 "inflow": _f(inflow),
                 "outflow": _f(outflow),
                 "net": _f(inflow - outflow),
-                "closingBalance": _f(closing),
                 "saleBills": _strip(sorted(s_in, key=lambda r: (r["_date"], r["billNo"] or ""))),
                 "purchaseBills": _strip(sorted(p_in, key=lambda r: (r["_date"], r["billNo"] or ""))),
             })
-            running = closing
 
         # bills of this month that fall in a gap between the chosen weeks
         gap_s = [s for s in sales if s["id"] not in used_s and month_lo <= s["_date"] <= month_hi]
@@ -316,15 +271,11 @@ def get_cash_flow(params, user):
             "statuses": statuses,
             "weeksSource": source,
             "canEditWeeks": can_edit,
-            "openingDate": _fmt(lo - timedelta(days=1)),
-            "openingBalance": _f(opening),
-            "openingAccounts": accounts,
             "weeks": out_weeks,
             "totals": {
                 "inflow": _f(total_in),
                 "outflow": _f(total_out),
                 "net": _f(total_in - total_out),
-                "closingBalance": _f(running),
                 "saleBillCount": sum(len(w["saleBills"]) for w in out_weeks),
                 "purchaseBillCount": sum(len(w["purchaseBills"]) for w in out_weeks),
             },
