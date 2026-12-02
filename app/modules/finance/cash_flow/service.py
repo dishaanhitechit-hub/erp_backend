@@ -14,6 +14,14 @@ Per week:
                                 processing (billed) date.
   * Net                       — inflow − outflow.
 
+Next to every booked amount the actual money so far (as of today, whatever the
+date it came in):
+  * Received — Approved sale receipts (Receipt › Billing) whose invoice no is
+               the sale bill no, same project.
+  * Paid     — Approved bill payments against the purchase bill (matched on its
+               bill rows / GST, so one payment over many bills splits right)
+               + active advance adjustments on the bill.
+
 Bills counted: status Active and workflow Approved or waiting for approval
 (Pending_Lx) — `statuses=approved` for Approved only, `statuses=all` to add
 Drafts. Rejected / Reback / Cancelled are never counted.
@@ -29,10 +37,12 @@ from decimal import Decimal
 from sqlalchemy import func
 
 from app.extensions import db
+from app.models.billPaymentReceipt import BillPaymentReceiptGst, BillPaymentReceiptItem, BillPaymentReceiptMaster
 from app.models.cashFlow import CashFlowWeek
 from app.models.project import Project
-from app.models.purchaseBill import PurchaseBillMaster
+from app.models.purchaseBill import PurchaseBillItem, PurchaseBillMaster
 from app.models.saleBill import SaleBillMaster
+from app.models.saleReceiptBilling import SaleReceiptBillingMaster
 from app.response import res
 
 COMPANY = "ALL"
@@ -203,6 +213,81 @@ def _purchase_bills(lo, hi, project_code, statuses):
     } for b in q.all()]
 
 
+def _received_map(bills):
+    """{(project_code, sale_bill_no): amount received by Approved sale receipts}."""
+    nos = {b["billNo"] for b in bills if b["billNo"]}
+    if not nos:
+        return {}
+    rows = (db.session.query(SaleReceiptBillingMaster.project_code, SaleReceiptBillingMaster.invoice_no,
+                             func.coalesce(func.sum(SaleReceiptBillingMaster.total_invoice_amount), 0))
+            .filter(SaleReceiptBillingMaster.invoice_no.in_(nos),
+                    SaleReceiptBillingMaster.workflow_status == "Approved",
+                    func.coalesce(SaleReceiptBillingMaster.status, "Active") == "Active")
+            .group_by(SaleReceiptBillingMaster.project_code, SaleReceiptBillingMaster.invoice_no).all())
+    return {(p, n): _d(v) for p, n, v in rows}
+
+
+def _paid_map(bill_ids):
+    """{purchase bill id: paid} = Approved bill payments on its rows + GST, + advance adjusted."""
+    ids = [i for i in bill_ids if i]
+    if not ids:
+        return {}
+    paid = {i: Decimal("0") for i in ids}
+    ok = (BillPaymentReceiptMaster.workflow_status == "Approved",
+          BillPaymentReceiptMaster.payment_type != "advance",
+          func.coalesce(BillPaymentReceiptMaster.status, "Active") == "Active")
+
+    # bill rows — works for one payment over many bills too
+    for bid, amt in (db.session.query(PurchaseBillItem.purchase_bill_id,
+                                      func.coalesce(func.sum(BillPaymentReceiptItem.current_amount), 0))
+                     .join(BillPaymentReceiptItem, BillPaymentReceiptItem.pb_item_id == PurchaseBillItem.id)
+                     .join(BillPaymentReceiptMaster, BillPaymentReceiptMaster.id == BillPaymentReceiptItem.receipt_id)
+                     .filter(PurchaseBillItem.purchase_bill_id.in_(ids), *ok)
+                     .group_by(PurchaseBillItem.purchase_bill_id).all()):
+        paid[bid] += _d(amt)
+
+    # GST — plain type on a single-bill payment, "<bill id>:IGST" on a multi-bill one
+    prefixed = db.or_(*[BillPaymentReceiptGst.gst_type.like(f"{i}:%") for i in ids])
+    for gst_type, rid_bill, amt in (db.session.query(BillPaymentReceiptGst.gst_type,
+                                                     BillPaymentReceiptMaster.purchase_bill_id,
+                                                     BillPaymentReceiptGst.current_amount)
+                                    .join(BillPaymentReceiptMaster, BillPaymentReceiptMaster.id == BillPaymentReceiptGst.receipt_id)
+                                    .filter(db.or_(db.and_(BillPaymentReceiptMaster.purchase_bill_id.in_(ids),
+                                                           ~BillPaymentReceiptGst.gst_type.contains(":")),
+                                                   prefixed), *ok).all()):
+        if ":" in (gst_type or ""):
+            head = gst_type.split(":", 1)[0]
+            bid = int(head) if head.isdigit() else None
+        else:
+            bid = rid_bill
+        if bid in paid:
+            paid[bid] += _d(amt)
+
+    from app.modules.finance.advance_adjustment.service import adjusted_by_bill
+    for bid, amt in adjusted_by_bill(ids).items():
+        if bid in paid:
+            paid[bid] += _d(amt)
+    return paid
+
+
+def _settle(sales, purchases):
+    """Add received / paid / balance to each bill row."""
+    rec = _received_map(sales)
+    for b in sales:
+        got = rec.get((b["projectCode"], b["billNo"]), Decimal("0"))
+        b["received"] = _f(got)
+        b["balance"] = _f(_d(b["amount"]) - got)
+    paid = _paid_map([b["id"] for b in purchases])
+    for b in purchases:
+        out = paid.get(b["id"], Decimal("0"))
+        b["paid"] = _f(out)
+        b["balance"] = _f(_d(b["amount"]) - out)
+
+
+def _sum(rows, key):
+    return sum((_d(r[key]) for r in rows), Decimal("0"))
+
+
 def _strip(rows):
     return [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
 
@@ -235,6 +320,7 @@ def get_cash_flow(params, user):
 
         sales = _sale_bills(span_lo, span_hi, project_code, statuses)
         purchases = _purchase_bills(span_lo, span_hi, project_code, statuses)
+        _settle(sales, purchases)
 
         out_weeks, used_s, used_p = [], set(), set()
         for w in weeks:
@@ -242,8 +328,8 @@ def get_cash_flow(params, user):
             p_in = [p for p in purchases if w["start"] <= p["_date"] <= w["end"]]
             used_s.update(s["id"] for s in s_in)
             used_p.update(p["id"] for p in p_in)
-            inflow = sum((_d(s["amount"]) for s in s_in), Decimal("0"))
-            outflow = sum((_d(p["amount"]) for p in p_in), Decimal("0"))
+            inflow, outflow = _sum(s_in, "amount"), _sum(p_in, "amount")
+            received, paid = _sum(s_in, "received"), _sum(p_in, "paid")
             out_weeks.append({
                 "weekNo": w["weekNo"],
                 "label": f"W{w['weekNo']}",
@@ -253,6 +339,9 @@ def get_cash_flow(params, user):
                 "inflow": _f(inflow),
                 "outflow": _f(outflow),
                 "net": _f(inflow - outflow),
+                "received": _f(received),
+                "paid": _f(paid),
+                "actualNet": _f(received - paid),
                 "saleBills": _strip(sorted(s_in, key=lambda r: (r["_date"], r["billNo"] or ""))),
                 "purchaseBills": _strip(sorted(p_in, key=lambda r: (r["_date"], r["billNo"] or ""))),
             })
@@ -263,6 +352,8 @@ def get_cash_flow(params, user):
 
         total_in = sum((_d(w["inflow"]) for w in out_weeks), Decimal("0"))
         total_out = sum((_d(w["outflow"]) for w in out_weeks), Decimal("0"))
+        total_rec = sum((_d(w["received"]) for w in out_weeks), Decimal("0"))
+        total_paid = sum((_d(w["paid"]) for w in out_weeks), Decimal("0"))
         project = Project.query.filter_by(project_code=project_code).first() if project_code else None
         return res("Cash flow fetched", {
             "month": _month_key(y, m),
@@ -276,6 +367,9 @@ def get_cash_flow(params, user):
                 "inflow": _f(total_in),
                 "outflow": _f(total_out),
                 "net": _f(total_in - total_out),
+                "received": _f(total_rec),
+                "paid": _f(total_paid),
+                "actualNet": _f(total_rec - total_paid),
                 "saleBillCount": sum(len(w["saleBills"]) for w in out_weeks),
                 "purchaseBillCount": sum(len(w["purchaseBills"]) for w in out_weeks),
             },
