@@ -69,6 +69,7 @@ RULES = {
     "/project-mgmt/contract/budget":      (("budget_master",), "budget:BudgetMaster", "project_code"),
     # ---- Finance ----
     "/finance/sale-bill":            (("sale",), "saleBill:SaleBillMaster", "project_code"),
+    "/finance/cash-flow":            (("cash_flow",), "cashFlow:CashFlowWeek", "scope"),
     "/finance/purchase-bill":        (("purchases",), "purchaseBill:PurchaseBillMaster", "project_code"),
     "/finance/sale-receipt":         (("receipt",), "saleReceipt:SaleReceiptMaster", "project_code"),
     "/finance/sale-receipt-billing": (("receipt",), "saleReceiptBilling:SaleReceiptBillingMaster", "project_code"),
@@ -93,7 +94,7 @@ RULES = {
 ADMIN_ROLES = {"admin", "super_admin","user"}
 
 # Records here may have no project (company-level); those need an admin.
-NULLABLE_PROJECT = {"/finance/accounting/opening-balance"}
+NULLABLE_PROJECT = {"/finance/accounting/opening-balance", "/finance/cash-flow"}
 
 _SORTED_PREFIXES = sorted(RULES, key=len, reverse=True)
 _model_cache = {}
