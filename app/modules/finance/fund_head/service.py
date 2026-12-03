@@ -384,24 +384,44 @@ def delete_head(head_id, user_id, project_code=""):
             return res("Fund head not found", [], 404)
         if h.children:
             return res("Delete or move its sub-heads first", [], 400)
-        # "Used" = a receipt, payment or transfer touched it. Opening balances and manual
-        # adjustments are the head's own setup: they are removed together with the head.
+        # "Used" = a receipt, payment or transfer still points at it, or money from them is
+        # still in it. Entries of documents that moved away / were deleted (reversed or released,
+        # netting to 0) are history and go with the head; so do opening balances and manual
+        # adjustments (the head's own setup).
         used_by = []
-        if FundHeadEntry.query.filter(FundHeadEntry.head_id == h.id,
-                                      FundHeadEntry.source_type != "fund_head_adjustment").first():
-            used_by.append("money entries")
+        E = FundHeadEntry
+        posted_in, posted_out, reserved = db.session.query(
+            func.coalesce(func.sum(db.case(((E.state == "POSTED") & (E.direction == "IN"), E.amount), else_=0)), 0),
+            func.coalesce(func.sum(db.case(((E.state == "POSTED") & (E.direction == "OUT"), E.amount), else_=0)), 0),
+            func.coalesce(func.sum(db.case(((E.state == "RESERVED") & (E.direction == "OUT"), E.amount), else_=0)), 0),
+        ).filter(E.head_id == h.id, E.source_type != "fund_head_adjustment").one()
+        held, res_amt = money(posted_in) - money(posted_out), money(reserved)
+        if held != 0 or res_amt != 0:
+            return res(f"Head still holds {fmt_inr(held)} from receipts / payments / transfers"
+                       + (f" and {fmt_inr(res_amt)} reserved" if res_amt else "")
+                       + " — move that money to another head first, or deactivate it", [], 400)
+        def nos(rows, attr):
+            vals = [getattr(r, attr) for r in rows if getattr(r, attr, None)]
+            return ", ".join(vals[:3]) + (f" +{len(vals) - 3} more" if len(vals) > 3 else "")
         split = FundHeadAllocation.query.filter_by(head_id=h.id)
-        if SaleReceiptMaster.query.filter_by(fund_head_id=h.id).first() or split.filter(
-                FundHeadAllocation.receipt_id.isnot(None)).first():
-            used_by.append("receipts")
-        if BillPaymentReceiptMaster.query.filter_by(fund_head_id=h.id).first() or split.filter(
-                FundHeadAllocation.payment_id.isnot(None)).first():
-            used_by.append("payments")
-        if FundHeadTransfer.query.filter(db.or_(FundHeadTransfer.from_head_id == h.id,
-                                                FundHeadTransfer.to_head_id == h.id)).first():
-            used_by.append("transfers / loans")
+        rec = SaleReceiptMaster.query.filter(db.or_(
+            SaleReceiptMaster.fund_head_id == h.id,
+            SaleReceiptMaster.id.in_(split.filter(FundHeadAllocation.receipt_id.isnot(None))
+                                     .with_entities(FundHeadAllocation.receipt_id)))).limit(10).all()
+        if rec:
+            used_by.append(f"receipts {nos(rec, 'receipt_no')}")
+        pay = BillPaymentReceiptMaster.query.filter(db.or_(
+            BillPaymentReceiptMaster.fund_head_id == h.id,
+            BillPaymentReceiptMaster.id.in_(split.filter(FundHeadAllocation.payment_id.isnot(None))
+                                            .with_entities(FundHeadAllocation.payment_id)))).limit(10).all()
+        if pay:
+            used_by.append(f"payments {nos(pay, 'receipt_no')}")
+        tr = FundHeadTransfer.query.filter(db.or_(FundHeadTransfer.from_head_id == h.id,
+                                                  FundHeadTransfer.to_head_id == h.id)).limit(10).all()
+        if tr:
+            used_by.append(f"transfers / loans {nos(tr, 'transfer_no')}")
         if used_by:
-            return res(f"Head is used in {', '.join(used_by)} — deactivate it instead of deleting", [], 400)
+            return res(f"Head is used in {'; '.join(used_by)} — change their head or deactivate this one instead", [], 400)
         # bulk deletes: no ORM events, so the ledger hook does not try to re-post anything
         FundHeadShare.query.filter_by(head_id=h.id).delete(synchronize_session=False)
         FundHeadEntry.query.filter_by(head_id=h.id).delete(synchronize_session=False)
