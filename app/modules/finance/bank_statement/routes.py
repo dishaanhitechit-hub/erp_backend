@@ -12,6 +12,7 @@ from app.modules.finance.bank_statement.service import (
     update_transaction_site,
     available_for_docket,
     available_lines,
+    get_transaction,
 )
 
 bank_statement_bp = Blueprint("bank_statement", __name__)
@@ -61,6 +62,12 @@ def api_bank_statement_revert(batch_id):
 @login_required
 def api_bank_statement_transactions():
     return list_transactions(request.args.to_dict(), _uid())
+
+
+@bank_statement_bp.route("/transactions/<int:txn_id>", methods=["GET"])
+@login_required
+def api_bank_statement_txn_get(txn_id):
+    return get_transaction(txn_id, _uid())
 
 
 @bank_statement_bp.route("/transactions/<int:txn_id>/history", methods=["GET"])

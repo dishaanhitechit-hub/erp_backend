@@ -245,6 +245,7 @@ def _txn_payload(t, with_link=False):
         "status":          _status_for(t),
         "mapped":          _num(_mapped_amount(t)),
         "remaining":       _num(_line_amount(t) - _mapped_amount(t)),
+        "mappedType":      _mapped_kind(t),                     # docket / receipt / payment, or None
         "createdTs":       created_ts(t.created_at),
     }
     if with_link:
@@ -609,6 +610,22 @@ def list_transactions(args, user_id):
         return res(str(e), [], 500)
 
 
+def get_transaction(txn_id, user_id):
+    """One statement line with its mappings — the Map button opens a new receipt / payment with it."""
+    try:
+        t = BankTransaction.query.get(txn_id)
+        if not t:
+            return res("Transaction not found", [], 404)
+        if not _can_account(user_id, t.bank_account_id, "VIEW"):
+            return res("Access denied", [], 403)
+        p = _txn_payload(t, with_link=True)
+        p["available"] = p["remaining"]
+        p["mapTo"] = "payment" if t.transaction_type == "DR" else "receipt"
+        return res("Transaction fetched", p, 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
 def transaction_history(txn_id, user_id):
     try:
         t = BankTransaction.query.get(txn_id)
@@ -704,6 +721,17 @@ def _line_amount(t):
 
 def _mapped_amount(t, exclude_link_id=None):
     return sum((Decimal(str(l.amount or 0)) for l in t.links if l.id != exclude_link_id), Decimal("0")).quantize(_TWO)
+
+
+def _mapped_kind(t, exclude_link_id=None):
+    """docket / receipt / payment — the one document type a line is mapped to (None = nothing yet)."""
+    for l in t.links:
+        if l.id == exclude_link_id:
+            continue
+        for k, spec in _kinds().items():
+            if getattr(l, spec["col"]):
+                return k
+    return None
 
 
 def _status_for(t):
@@ -829,6 +857,9 @@ def available_lines(kind, args, user_id):
         rows = q.order_by(BankTransaction.transaction_date.desc(), BankTransaction.id.desc()).limit(500).all()
         out = []
         for t in rows:
+            mk = _mapped_kind(t)
+            if mk and mk != kind:
+                continue            # mapped to another document type — one line, one type
             p = _txn_payload(t, with_link=True)
             mine = next((l for l in t.links if getattr(l, spec["col"]) == doc_id), None) if doc_id else None
             p["mine"] = mine is not None
@@ -870,6 +901,10 @@ def reserve_line(txn_id, doc, user_id):
     if amount <= 0:
         raise LinkError(f"{spec['total_label']} must be more than 0 to map a bank transaction")
     link = next((l for l in t.links if getattr(l, spec["col"]) == doc.id), None)
+    other_kind = _mapped_kind(t, exclude_link_id=link.id if link else None)
+    if other_kind and other_kind != kind:
+        raise LinkError(f"This bank line is already mapped to {other_kind}s — one line can be split across several "
+                        f"{other_kind}s, but not mixed with {spec['label']}s")
     room = _line_amount(t) - _mapped_amount(t, exclude_link_id=link.id if link else None)
     if amount > room:
         raise LinkError(f"{spec['total_label']} {amount:,.2f} is more than the {room:,.2f} still unmapped on this bank "
