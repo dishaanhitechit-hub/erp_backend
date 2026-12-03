@@ -733,31 +733,88 @@ def _norm_party(v):
     return _NORM_RE.sub("", (v or "").upper())
 
 
+_PARTY_RE = re.compile(r"^([A-Z]+?)[^A-Z0-9]*([0-9]{3,})$")   # "ICICI 912", "AXIS-4910", "HDFC_00123"
+_NAME_STOP = {"BANK", "LTD", "LIMITED", "OF", "THE", "AC", "ACCOUNT", "CURRENT", "SAVINGS", "CA", "SB", "OD", "CC"}
+
+
+_ACRONYM_SKIP = {"OF", "THE", "LTD", "LIMITED", "AND", "CO"}
+
+
+def _name_tokens(*texts):
+    """Words that name the bank of an account: 'ICICI Bank Ltd' / 'ICICI257' → {'ICICI'};
+    plus the initials of a long name: 'State Bank of India' → 'SBI', 'Punjab National Bank' → 'PNB'."""
+    out = set()
+    for x in texts:
+        words = [w for w in re.split(r"[^A-Z]+", (x or "").upper()) if w]
+        for w in words:
+            if len(w) >= 3 and w not in _NAME_STOP:
+                out.add(w)
+        initials = "".join(w[0] for w in words if w not in _ACRONYM_SKIP)
+        if len(initials) >= 2:
+            out.add(initials)
+    return out
+
+
 def _own_accounts():
-    """{normalised code / account no: BankCash} of every active bank & cash account (cached per request)."""
+    """Every active bank & cash account with what a statement may call it (cached per request)."""
     from flask import g, has_app_context
     cache = getattr(g, "_bs_own_accounts", None) if has_app_context() else None
     if cache is None:
-        cache = {}
+        cache = []
         for a in BankCash.query.filter(func.coalesce(BankCash.status, "Active") == "Active").all():
-            for key in (a.bank_code, a.bank_account_number):
-                k = _norm_party(key)
-                if len(k) >= 3:
-                    cache.setdefault(k, a)
+            cache.append({
+                "acc": a,
+                "cash": (a.type or "").upper() == "CASH",
+                "keys": {k for k in (_norm_party(a.bank_code), _norm_party(a.bank_account_number)) if len(k) >= 3},
+                "digits": re.sub(r"[^0-9]", "", a.bank_account_number or "") or re.sub(r"[^0-9]", "", a.bank_code or ""),
+                "names": _name_tokens(a.bank_name, a.bank_code),
+            })
         if has_app_context():
             g._bs_own_accounts = cache
     return cache
 
 
-def _counter_account(t):
-    """The company's own bank / cash account on the other side of the line, if the party is one
-    (e.g. 'ICICI 912' → ICICI912). Such lines are transfers → contra, not receipt / payment."""
-    party = t.by_dr if t.transaction_type == "CR" else t.to_cr
+def _match_own(party):
+    """The company's own bank / cash account a statement party names, or None.
+    Read from the master, nothing hard-coded:
+      * exact bank code / account number            'ICICI257', '738205000257'
+      * bank name + last digits of the account no.  'ICICI 912', 'AXIS 4910'
+      * cash: 'CASH', 'CASH SSML', 'PETTY CASH …'   → a CASH account (the one named, else the only one)"""
     k = _norm_party(party)
-    if not k:
+    if len(k) < 3:
         return None
-    acc = _own_accounts().get(k)
-    return acc if acc is not None and acc.id != t.bank_account_id else None
+    accs = _own_accounts()
+    hit = [x for x in accs if k in x["keys"]]
+    if len(hit) == 1:
+        return hit[0]["acc"]
+    m = _PARTY_RE.match(k)
+    if m:
+        name, digits = m.groups()
+        hit = [x for x in accs if x["digits"] and x["digits"].endswith(digits)
+               and any(n == name or (len(name) >= 3 and (n.startswith(name) or name.startswith(n)))
+                       for n in x["names"])]
+        if not hit:      # name differs in the master (e.g. a short code) — digits alone, if unique
+            hit = [x for x in accs if not x["cash"] and len(digits) >= 4 and x["digits"].endswith(digits)]
+        if len(hit) == 1:
+            return hit[0]["acc"]
+    if "CASH" in k:
+        cash = [x for x in accs if x["cash"]]
+        named = [x for x in cash if any(key in k for key in x["keys"])]
+        pick = named if named else cash
+        if len(pick) == 1:
+            return pick[0]["acc"]
+    return None
+
+
+def _counter_account(t):
+    """The other own account of a transfer line. Both BY-DR and TO-CR are read (statements are not
+    consistent about which side holds the bank); a party that is this statement's own account is
+    skipped. Such lines are bank↔bank / bank↔cash transfers → contra, not receipt / payment."""
+    for party in (t.by_dr, t.to_cr):
+        acc = _match_own(party)
+        if acc is not None and acc.id != t.bank_account_id:
+            return acc
+    return None
 
 
 def _map_to(t):
