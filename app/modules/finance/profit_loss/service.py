@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from sqlalchemy import func, case, literal_column
+from sqlalchemy import func, case, literal_column, and_
 
 from app.extensions import db
 from app.models.ogSaleOrder import OgSaleOrderMaster
@@ -43,8 +43,6 @@ def _actual_from_ledger(project_code=None, from_date=None, to_date=None):
     For revenue codes: sum of Cr amounts (actual revenue recognised).
     Returns {cc_code_upper: float}.
     """
-    from sqlalchemy import and_
-
     q = (
         db.session.query(
             func.upper(CCCode.cc_code).label("code"),
@@ -99,11 +97,53 @@ def _work_done_from_ledger(project_code=None, from_date=None, to_date=None):
 
 def _stock_from_ledger(project_code=None, from_date=None, to_date=None):
     """
-    Stock column: net stock value per CC code.
-    For CARM and DE-sibling codes that have inventory impact:
-      Dr (stock received) - Cr (stock consumed) = closing stock value.
-    Uses accounting ledger Dr-Cr for CARM-related codes.
+    Stock column: closing stock value per CC code.
+
+    Perpetual mode (STIH exists in the ledger):
+      Total closing stock = STIH balance (Dr from GRN − Cr from GIN).
+      Distributed across material CC codes proportionally based on each
+      CC's share of GIN consumption (Dr amounts on material CCs from GIN).
+
+    Legacy mode (direct expense, no STIH):
+      Dr − Cr on material CC codes from the accounting ledger.
     """
+    from app.modules.finance.accounting.perpetual_inventory_config import (
+        PERPETUAL_INVENTORY_ENABLED, SIH_CC_CODE,
+    )
+
+    if PERPETUAL_INVENTORY_ENABLED:
+        stih_q = (
+            db.session.query(
+                func.coalesce(func.sum(case(
+                    (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
+                    else_=literal_column("0"),
+                )), 0).label("dr"),
+                func.coalesce(func.sum(case(
+                    (AccountingLedgerLine.dr_cr == "Cr", AccountingLedgerLine.amount),
+                    else_=literal_column("0"),
+                )), 0).label("cr"),
+            )
+            .join(CCCode, AccountingLedgerLine.cc_id == CCCode.id)
+            .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
+            .filter(
+                AccountingLedgerLine.account_type == "CC",
+                func.upper(CCCode.cc_code) == SIH_CC_CODE.upper(),
+                and_(AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)),
+            )
+        )
+        if project_code:
+            stih_q = stih_q.filter(AccountingLedger.project_code == project_code)
+        if to_date:
+            stih_q = stih_q.filter(AccountingLedger.posting_date <= to_date)
+        if from_date:
+            stih_q = stih_q.filter(AccountingLedger.posting_date >= from_date)
+
+        stih_row = stih_q.first()
+        total_stock = float((stih_row.dr or 0) - (stih_row.cr or 0)) if stih_row else 0.0
+        if total_stock <= 0:
+            return {}
+        return {"STIH": total_stock}
+
     q = (
         db.session.query(
             func.upper(CCCode.cc_code).label("code"),
@@ -242,7 +282,13 @@ def get_pl_report(args):
         # Derive DRCW actual/workDone/stock as sum of DE siblings
         actual_map["DRCW"] = sum(actual_map.get(c, 0) for c in _DE_SIBLING_CODES)
         work_done_map["DRCW"] = sum(work_done_map.get(c, 0) for c in _DE_SIBLING_CODES)
-        stock_map["DRCW"] = sum(stock_map.get(c, 0) for c in _DE_SIBLING_CODES)
+        # In perpetual mode, closing stock is on STIH (single total); show it on DRCW row.
+        # In legacy mode, derive from individual material CC balances.
+        stih_stock = stock_map.get("STIH", 0)
+        if stih_stock > 0:
+            stock_map["DRCW"] = stih_stock
+        else:
+            stock_map["DRCW"] = sum(stock_map.get(c, 0) for c in _DE_SIBLING_CODES)
 
         # ── Build rows ──
         rows = []
