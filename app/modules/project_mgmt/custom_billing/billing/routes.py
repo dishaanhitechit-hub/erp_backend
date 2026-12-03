@@ -41,6 +41,32 @@ def api_cert_bills_for_claim():
     })
 
 
+# ── 1c. BULK UPLOAD (Excel → Draft bills) ──────────────────────
+def _uid():
+    return g.current_user.get("id") if hasattr(g, "current_user") else None
+
+
+@billing_bp.route("/bulk/reference", methods=["GET"])
+@login_required
+def api_bulk_reference():
+    from .bulk_import import get_bulk_billing_reference
+    return get_bulk_billing_reference(request.args.to_dict(), _uid())
+
+
+@billing_bp.route("/bulk/validate", methods=["POST"])
+@login_required
+def api_bulk_validate():
+    from .bulk_import import validate_bulk_billing
+    return validate_bulk_billing(request.get_json(silent=True) or {}, _uid())
+
+
+@billing_bp.route("/bulk/import", methods=["POST"])
+@login_required
+def api_bulk_import():
+    from .bulk_import import import_bulk_billing
+    return import_bulk_billing(request.get_json(silent=True) or {}, _uid())
+
+
 # ── 2. CREATE ────────────────────────────────────────────────────
 @billing_bp.route("/create", methods=["POST"])
 @login_required

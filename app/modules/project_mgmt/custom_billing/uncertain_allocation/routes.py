@@ -24,6 +24,32 @@ ua_bp = Blueprint("uncertain_allocation", __name__)
 MODULE = "uncertain_allocation"
 
 
+# ── 0. BULK UPLOAD (Excel → Draft statements) ──────────────────
+def _uid():
+    return g.current_user.get("id") if hasattr(g, "current_user") else None
+
+
+@ua_bp.route("/bulk/reference", methods=["GET"])
+@login_required
+def api_bulk_reference():
+    from .bulk_import import get_bulk_ua_reference
+    return get_bulk_ua_reference(request.args.to_dict(), _uid())
+
+
+@ua_bp.route("/bulk/validate", methods=["POST"])
+@login_required
+def api_bulk_validate():
+    from .bulk_import import validate_bulk_ua
+    return validate_bulk_ua(request.get_json(silent=True) or {}, _uid())
+
+
+@ua_bp.route("/bulk/import", methods=["POST"])
+@login_required
+def api_bulk_import():
+    from .bulk_import import import_bulk_ua
+    return import_bulk_ua(request.get_json(silent=True) or {}, _uid())
+
+
 # ── 1. SALE ORDER LOOKUP ─────────────────────────────────────────
 @ua_bp.route("/sale-order-lookup", methods=["GET"])
 @login_required
