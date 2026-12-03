@@ -127,7 +127,7 @@ UNAPPROVE_MODULES = {
                         "history": "payment", "posting": "bill_payment", "wa": "bill_payment_receipt",
                         "bank_line": True},
     "contra_entry":    {"model": "app.models.contraEntry:ContraEntryMaster", "dep": "CONTRA_ENTRY",
-                        "history": "contra", "posting": "contra_entry"},
+                        "history": "contra", "posting": "contra_entry", "bank_line": True},
     "journal_entry":   {"model": "app.models.journalEntry:JournalEntryMaster", "dep": "JOURNAL_ENTRY",
                         "extra": [("app.models.billPaymentReceipt:BillPaymentReceiptMaster", "journal_entry_id",
                                    "receipt_no", "Bill Payment")],

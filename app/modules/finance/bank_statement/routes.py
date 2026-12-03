@@ -94,6 +94,6 @@ def api_bank_statement_available_for_docket():
 @bank_statement_bp.route("/available/<kind>", methods=["GET"])
 @login_required
 def api_bank_statement_available(kind):
-    if kind not in ("receipt", "payment"):
+    if kind not in ("receipt", "payment", "contra"):
         return res("Unknown document type", [], 400)
     return available_lines(kind, request.args.to_dict(), _uid())

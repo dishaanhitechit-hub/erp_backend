@@ -23,6 +23,16 @@ from app.modules.work_flow import (
 _MODULE = "contra"
 
 
+def _link_error():
+    from app.modules.finance.bank_statement.service import LinkError
+    return LinkError
+
+
+def _bank_lines():
+    from app.modules.finance.bank_statement import service as bs
+    return bs
+
+
 # ══════════════════════════════════════════════════════════════════
 # HELPERS
 # ══════════════════════════════════════════════════════════════════
@@ -87,8 +97,22 @@ def _build_detail_payload(entry):
         "finalApprovedAt": _fmt_date(entry.final_approved_at),
         "rejectedBy":     entry.rejector.username  if entry.rejector  else None,
         "rejectedAt":     _fmt_date(entry.rejected_at),
-        "lines":          [_build_line_payload(l) for l in entry.lines],
+        "lines":          _lines_with_bank(entry),
     }
+
+
+def _lines_with_bank(entry):
+    """Each line + the bank statement line it is mapped to (one per account)."""
+    try:
+        mapped = _bank_lines().contra_line_payloads(entry)
+    except Exception:
+        mapped = {}
+    out = []
+    for l in entry.lines:
+        p = _build_line_payload(l)
+        p["bankTransaction"] = mapped.get(l.account_id)
+        out.append(p)
+    return out
 
 
 def _summary_key(dr_type, cr_type):
@@ -157,6 +181,8 @@ def create_contra_entry(data, user_id):
                 closing_balance = closing,
             ))
 
+        bs = _bank_lines()
+        bs.sync_contra_lines(entry, lines_data, user_id, "Mapped on create")
         db.session.commit()
 
         return res("Contra entry created", {
@@ -165,6 +191,9 @@ def create_contra_entry(data, user_id):
             "contraUuid": entry.contra_uuid,
         }, 201)
 
+    except _link_error() as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -306,10 +335,14 @@ def edit_contra_entry(entry_id, data, user_id):
         entry.updated_by = user_id
         entry.updated_at = datetime.utcnow()
 
+        _bank_lines().sync_contra_lines(entry, lines_data, user_id)
         db.session.commit()
 
         return res("Contra entry updated", {"id": entry.id, "voucherNo": entry.voucher_no}, 200)
 
+    except _link_error() as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
@@ -515,6 +548,7 @@ def reject_contra_entry(entry_id, rejected_by, comments=None):
             return res("You are not the current approver", [], 403)
 
         entry.workflow_status = "Rejected"
+        _bank_lines().release_line(entry, rejected_by, "Rejected")
         entry.locked          = True
         entry.rejected_at     = datetime.utcnow()
         entry.rejected_by     = rejected_by
@@ -623,6 +657,12 @@ def delete_contra_entry(contra_id):
         can_delete, msg = check_posted_before_delete("ContraEntryMaster", contra_id)
         if not can_delete:
             return res(msg, [], 400)
+        from flask_jwt_extended import get_jwt_identity
+        try:
+            uid = int(get_jwt_identity())
+        except Exception:
+            uid = None
+        _bank_lines().release_line(contra, uid, "Contra deleted")
         ContraEntryLine.query.filter_by(contra_id=contra.id).delete()
         db.session.delete(contra)
         db.session.commit()

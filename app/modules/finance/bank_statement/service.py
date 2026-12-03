@@ -245,11 +245,14 @@ def _txn_payload(t, with_link=False):
         "status":          _status_for(t),
         "mapped":          _num(_mapped_amount(t)),
         "remaining":       _num(_line_amount(t) - _mapped_amount(t)),
-        "mappedType":      _mapped_kind(t),                     # docket / receipt / payment, or None
+        "mappedType":      _mapped_kind(t),                     # docket / receipt / payment / contra, or None
         "createdTs":       created_ts(t.created_at),
     }
     if with_link:
+        ca = _counter_account(t)
         out.update({
+            "mapTo":        _map_to(t),                          # what the Map button creates
+            "counterAccount": {"id": ca.id, "code": ca.bank_code, "type": ca.type} if ca is not None else None,
             "links":        [x for x in (_link_payload(l) for l in t.links) if x],   # every document it is mapped to
             "reconciledAt": _fmt(t.reconciled_at),
         })
@@ -620,7 +623,6 @@ def get_transaction(txn_id, user_id):
             return res("Access denied", [], 403)
         p = _txn_payload(t, with_link=True)
         p["available"] = p["remaining"]
-        p["mapTo"] = "payment" if t.transaction_type == "DR" else "receipt"
         return res("Transaction fetched", p, 200)
     except Exception as e:
         return res(str(e), [], 500)
@@ -692,6 +694,7 @@ def _kinds():
     from app.models.pettyCashDocketVoucher import PettyCashDocketVoucher
     from app.models.saleReceipt import SaleReceiptMaster
     from app.models.billPaymentReceipt import BillPaymentReceiptMaster
+    from app.models.contraEntry import ContraEntryMaster
     return {
         "docket": dict(model=PettyCashDocketVoucher, col="docket_id", rel="docket", type="DR",
                        doc_type="DOCKET", label="docket", page="petty_cash",
@@ -705,7 +708,65 @@ def _kinds():
                         doc_type="PAYMENT", label="payment", page="payment",
                         bank=lambda d: d.bank_ac_id, amount=lambda d: d.total_invoice_amount, no=lambda d: d.receipt_no,
                         total_label="Payment amount", status=lambda d: d.workflow_status),
+        # contra: either side — a DR line takes the contra's Cr on this account, a CR line its Dr
+        "contra": dict(model=ContraEntryMaster, col="contra_id", rel="contra", type=None,
+                       doc_type="CONTRA", label="contra", page="contra",
+                       bank=None, amount=lambda d: d.total_amount, no=lambda d: d.voucher_no,
+                       total_label="Contra amount", status=lambda d: d.workflow_status),
     }
+
+
+def _contra_amount_on(entry, t):
+    """What a contra moves through this line's account, on the line's side
+    (statement DR = money out = contra Cr line; statement CR = money in = contra Dr line)."""
+    from app.models.contraEntry import ContraEntryLine
+    side = "Cr" if t.transaction_type == "DR" else "Dr"
+    rows = ContraEntryLine.query.filter_by(contra_id=entry.id, account_id=t.bank_account_id, dr_cr=side).all()
+    col = "credit_amount" if side == "Cr" else "debit_amount"
+    return sum((Decimal(str(getattr(r, col) or 0)) for r in rows), Decimal("0")).quantize(_TWO)
+
+
+_NORM_RE = re.compile(r"[^A-Z0-9]")
+
+
+def _norm_party(v):
+    return _NORM_RE.sub("", (v or "").upper())
+
+
+def _own_accounts():
+    """{normalised code / account no: BankCash} of every active bank & cash account (cached per request)."""
+    from flask import g, has_app_context
+    cache = getattr(g, "_bs_own_accounts", None) if has_app_context() else None
+    if cache is None:
+        cache = {}
+        for a in BankCash.query.filter(func.coalesce(BankCash.status, "Active") == "Active").all():
+            for key in (a.bank_code, a.bank_account_number):
+                k = _norm_party(key)
+                if len(k) >= 3:
+                    cache.setdefault(k, a)
+        if has_app_context():
+            g._bs_own_accounts = cache
+    return cache
+
+
+def _counter_account(t):
+    """The company's own bank / cash account on the other side of the line, if the party is one
+    (e.g. 'ICICI 912' → ICICI912). Such lines are transfers → contra, not receipt / payment."""
+    party = t.by_dr if t.transaction_type == "CR" else t.to_cr
+    k = _norm_party(party)
+    if not k:
+        return None
+    acc = _own_accounts().get(k)
+    return acc if acc is not None and acc.id != t.bank_account_id else None
+
+
+def _map_to(t):
+    mk = _mapped_kind(t)
+    if mk:
+        return mk
+    if _counter_account(t) is not None:
+        return "contra"
+    return "payment" if t.transaction_type == "DR" else "receipt"
 
 
 def _kind_of(doc):
@@ -789,20 +850,26 @@ def _link_payload(l):
     return None
 
 
-def _doc_link(doc, lock=False):
+def _doc_links(doc, lock=False):
     kind, spec = _kind_of(doc)
     if not getattr(doc, "id", None):
-        return None
-    q = BankTransactionLink.query.filter(getattr(BankTransactionLink, spec["col"]) == doc.id)
-    return q.with_for_update().first() if lock else q.first()
+        return []
+    q = (BankTransactionLink.query.filter(getattr(BankTransactionLink, spec["col"]) == doc.id)
+         .order_by(BankTransactionLink.id))
+    return q.with_for_update().all() if lock else q.all()
+
+
+def _doc_link(doc, lock=False):
+    links = _doc_links(doc, lock)
+    return links[0] if links else None
 
 
 def _can_pick(kind, project_code, user_id):
     if _is_super(user_id):
         return True
-    if kind == "docket":
+    if kind in ("docket", "contra"):
         from app.modules.work_flow import is_creator
-        return is_creator(project_code, "petty_cash", user_id)
+        return is_creator(project_code, "petty_cash" if kind == "docket" else "contra", user_id)
     from app.middleware.project_guard import _user_has_edit
     return _user_has_edit(project_code, int(user_id), (_kinds()[kind]["page"],))
 
@@ -829,10 +896,13 @@ def available_lines(kind, args, user_id):
 
         raw_doc = args.get("docId") or args.get("docketId")
         doc_id = int(raw_doc) if str(raw_doc or "").isdigit() else None
+        side = spec["type"] or (args.get("type") or "").upper()
+        if side not in ("DR", "CR"):
+            return res("type DR or CR required", [], 400)
         q = BankTransaction.query.filter(
             BankTransaction.bank_account_id == acc.id,
             BankTransaction.site_code == project.project_code,        # site filter is mandatory
-            BankTransaction.transaction_type == spec["type"],
+            BankTransaction.transaction_type == side,
         )
         has_room = _mapped_sql() < _line_amount_sql()
         if doc_id:
@@ -866,7 +936,7 @@ def available_lines(kind, args, user_id):
             p["available"] = _num(_line_amount(t) - _mapped_amount(t, exclude_link_id=mine.id if mine else None))
             out.append(p)
         return res("Transactions fetched", {"site": project.project_code, "bankCode": acc.bank_code,
-                                            "type": spec["type"], "list": out}, 200)
+                                            "type": side, "list": out}, 200)
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -889,15 +959,22 @@ def reserve_line(txn_id, doc, user_id):
     mode = (getattr(doc, "mode_of_payment", None) or getattr(doc, "payment_mode", None) or "").lower()
     if mode == "cash":
         raise LinkError(f"A Cash {spec['label']} cannot be mapped to a bank transaction")
-    if t.transaction_type != spec["type"]:
+    if spec["type"] and t.transaction_type != spec["type"]:
         direction = "DR (outgoing)" if spec["type"] == "DR" else "CR (incoming)"
         raise LinkError(f"Only {direction} bank transactions can be mapped to a {spec['label']}")
-    if t.bank_account_id != spec["bank"](doc):
+    if spec["bank"] and t.bank_account_id != spec["bank"](doc):
         raise LinkError(f"The bank transaction belongs to a different bank account than the {spec['label']}")
     if (t.site_code or "").upper() != (doc.project_code or "").upper():
         raise LinkError(f"The bank transaction belongs to site {t.site_code or '(none)'}, not {doc.project_code}")
 
-    amount = Decimal(str(spec["amount"](doc) or 0)).quantize(_TWO)
+    if kind == "contra":
+        amount = _contra_amount_on(doc, t)
+        if amount <= 0:
+            side = "Cr (money out of)" if t.transaction_type == "DR" else "Dr (money into)"
+            raise LinkError(f"The contra has no {side} {t.bank_account.bank_code} line for this bank "
+                            f"{t.transaction_type} line")
+    else:
+        amount = Decimal(str(spec["amount"](doc) or 0)).quantize(_TWO)
     if amount <= 0:
         raise LinkError(f"{spec['total_label']} must be more than 0 to map a bank transaction")
     link = next((l for l in t.links if getattr(l, spec["col"]) == doc.id), None)
@@ -910,8 +987,11 @@ def reserve_line(txn_id, doc, user_id):
         raise LinkError(f"{spec['total_label']} {amount:,.2f} is more than the {room:,.2f} still unmapped on this bank "
                         f"{spec['type']} line of {_line_amount(t):,.2f}")
     if link is None:
-        other = _doc_link(doc, lock=True)
-        if other is not None:      # the document sat on another line → move it
+        if kind == "contra":       # one line per account; a contra may sit on both statements
+            for o in _doc_links(doc, lock=True):
+                if o.transaction is not None and o.transaction.bank_account_id == t.bank_account_id:
+                    _release_link(o, doc, user_id, "Moved to another bank line")
+        elif _doc_link(doc, lock=True) is not None:      # the document sat on another line → move it
             release_line(doc, user_id, "Moved to another bank line")
         link = BankTransactionLink(transaction_id=t.id, amount=amount, linked_by=user_id, linked_at=datetime.utcnow())
         setattr(link, spec["col"], doc.id)
@@ -924,15 +1004,19 @@ def reserve_line(txn_id, doc, user_id):
     return t
 
 
-def release_line(doc, user_id, note=None, force=False):
-    """Remove the document's mapping. Caller commits. (force kept for old callers.)"""
-    link = _doc_link(doc, lock=True)
-    if not link:
-        return None
+def _release_link(link, doc, user_id, note=None):
     t = BankTransaction.query.filter_by(id=link.transaction_id).with_for_update().first()
     _audit(t, "UNLINK", user_id, doc, note)
     db.session.delete(link)
     _refresh_status(t, user_id)
+    return t
+
+
+def release_line(doc, user_id, note=None, force=False):
+    """Remove the document's mapping(s). Caller commits. (force kept for old callers.)"""
+    t = None
+    for link in _doc_links(doc, lock=True):
+        t = _release_link(link, doc, user_id, note)
     return t
 
 
@@ -1003,3 +1087,55 @@ def reconcile_for_docket(voucher, user_id):
 
 def docket_link_payload(voucher):
     return line_payload(voucher)
+
+
+# ── contra entries: one statement line per bank account of the contra ──
+
+def sync_contra_lines(entry, lines_data, user_id, note="Changed on edit"):
+    """lines[].bankTxnId from the contra form → links. Lines without the key leave that account's
+    link alone (re-sized to the new amount). Caller commits; raises LinkError."""
+    db.session.flush()
+    wanted, touched = {}, set()
+    for row in lines_data or []:
+        try:
+            acc_id = int(row.get("accountId"))
+        except (TypeError, ValueError):
+            continue
+        if "bankTxnId" not in row:
+            continue
+        touched.add(acc_id)
+        raw = row.get("bankTxnId")
+        if str(raw or "").strip().isdigit():
+            wanted[acc_id] = int(raw)
+    contra_accounts = {l.account_id for l in entry.lines}
+    for link in _doc_links(entry, lock=True):
+        acc = link.transaction.bank_account_id if link.transaction is not None else None
+        if acc not in contra_accounts or (acc in touched and wanted.get(acc) != link.transaction_id):
+            _release_link(link, entry, user_id, note)
+    db.session.flush()
+    db.session.expire(entry, ["lines"])
+    for acc_id, txn_id in wanted.items():
+        t = BankTransaction.query.get(txn_id)
+        if t is None:
+            raise LinkError("Bank transaction not found")
+        if t.bank_account_id != acc_id:
+            raise LinkError(f"That bank line belongs to {t.bank_account.bank_code}, not this contra row's account")
+        reserve_line(txn_id, entry, user_id)
+    for link in _doc_links(entry):                       # amounts may have changed on rows not touched
+        if link.transaction is not None and link.transaction.bank_account_id not in touched:
+            reserve_line(link.transaction_id, entry, user_id)
+
+
+def contra_line_payloads(entry):
+    """{accountId: line payload} of the statement lines this contra is mapped to."""
+    out = {}
+    for link in _doc_links(entry):
+        t = link.transaction
+        if t is None:
+            continue
+        p = _txn_payload(t, with_link=True)
+        p["mine"] = True
+        p["available"] = _num(_line_amount(t) - _mapped_amount(t, exclude_link_id=link.id))
+        p["mappedHere"] = _num(link.amount)
+        out[t.bank_account_id] = p
+    return out

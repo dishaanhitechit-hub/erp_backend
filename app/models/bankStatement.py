@@ -5,7 +5,8 @@ Re-uses existing masters: bank account = ``bank_cash`` (Master > Bank/Cash),
 site = ``projects.project_code`` (there is no separate site master), users.
 
 One bank line can be mapped to many documents (petty cash dockets and bill
-payments take DR lines, sale receipts take CR lines) through
+payments take DR lines, sale receipts take CR lines, contra entries take either
+— bank↔bank / bank↔cash transfers) through
 ``BankTransactionLink``. Each link carries the document's full amount; the
 links of a line may not add up to more than the line. A link is reconciled the
 moment it is saved; ``reconciliation_status`` follows the mapped total:
@@ -110,14 +111,16 @@ class BankTransactionLog(db.Model):
 
 
 class BankTransactionLink(db.Model):
-    """One document mapped to (part of) a bank line. Exactly one of docket / receipt / payment is set."""
+    """One document mapped to (part of) a bank line. Exactly one of docket / receipt / payment / contra is set."""
 
     __tablename__ = "bank_transaction_link"
     __table_args__ = (
         db.CheckConstraint(
             "(CASE WHEN docket_id IS NULL THEN 0 ELSE 1 END + CASE WHEN receipt_id IS NULL THEN 0 ELSE 1 END"
-            " + CASE WHEN payment_id IS NULL THEN 0 ELSE 1 END) = 1",
+            " + CASE WHEN payment_id IS NULL THEN 0 ELSE 1 END + CASE WHEN contra_id IS NULL THEN 0 ELSE 1 END) = 1",
             name="ck_bank_txn_link_one_doc"),
+        # a contra touches two accounts → it may sit on one line of each statement
+        db.UniqueConstraint("transaction_id", "contra_id", name="uq_bank_txn_link_contra"),
         db.CheckConstraint("amount > 0", name="ck_bank_txn_link_amount"),
     )
 
@@ -131,6 +134,8 @@ class BankTransactionLink(db.Model):
                                nullable=True, unique=True)
     payment_id     = db.Column(db.Integer, db.ForeignKey("bill_payment_receipt_master.id", ondelete="CASCADE"),
                                nullable=True, unique=True)
+    contra_id      = db.Column(db.Integer, db.ForeignKey("contra_entry_master.id", ondelete="CASCADE"),
+                               nullable=True, index=True)
     amount         = db.Column(db.Numeric(15, 2), nullable=False)
     linked_by      = db.Column(db.Integer, db.ForeignKey("users.id"))
     linked_at      = db.Column(db.DateTime, default=datetime.utcnow)
@@ -140,3 +145,4 @@ class BankTransactionLink(db.Model):
     docket  = db.relationship("PettyCashDocketVoucher", foreign_keys=[docket_id])
     receipt = db.relationship("SaleReceiptMaster", foreign_keys=[receipt_id])
     payment = db.relationship("BillPaymentReceiptMaster", foreign_keys=[payment_id])
+    contra  = db.relationship("ContraEntryMaster", foreign_keys=[contra_id])
