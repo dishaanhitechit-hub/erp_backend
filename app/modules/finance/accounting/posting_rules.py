@@ -161,9 +161,9 @@ def _post_purchase_bill(source_id):
         from .posting_engine import PostingError
         raise PostingError(f"PurchaseBill {source_id} not found")
 
-    # Resolve order_category — prefer snapshot on PB, fall back to BRR
-    order_category = (bill.order_category or "").strip()
-    if not order_category and bill.brr and bill.brr.order_category:
+    # Resolve order_category from the linked BRR (single source of truth)
+    order_category = ""
+    if bill.brr and bill.brr.order_category:
         order_category = bill.brr.order_category.strip()
 
     # Site transfers and customer supply should NOT create vendor payable

@@ -28,8 +28,6 @@ class PurchaseBillMaster(db.Model):
     brr_no   = db.Column(db.String(50), nullable=True)  # snapshot
     brr_date = db.Column(db.Date,       nullable=True)  # snapshot
 
-    # Snapshot from BRR.order_category for category-aware GL posting
-    order_category = db.Column(db.String(100), nullable=True)
 
     vendor_bill_no   = db.Column(db.String(100), nullable=True)
     vendor_bill_date = db.Column(db.Date,        nullable=True)

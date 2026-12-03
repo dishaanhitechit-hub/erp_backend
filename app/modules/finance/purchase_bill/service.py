@@ -677,7 +677,6 @@ def create_purchase_bill(data, user_id):
             brr_id             = brr.id,
             brr_no             = brr.brr_no,
             brr_date           = brr.brr_date,
-            order_category     = brr.order_category,
             vendor_bill_no     = data.get("vendorBillNo") or brr.party_bill_no,
             vendor_bill_date   = parse_date(data.get("vendorBillDate"), "vendorBillDate") or brr.party_date,
             remarks            = data.get("remarks"),
