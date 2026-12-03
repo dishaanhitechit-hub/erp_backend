@@ -779,7 +779,7 @@ def _match_own(party):
     Read from the master, nothing hard-coded:
       * exact bank code / account number            'ICICI257', '738205000257'
       * bank name + last digits of the account no.  'ICICI 912', 'AXIS 4910'
-      * cash: 'CASH', 'CASH SSML', 'PETTY CASH …'   → a CASH account (the one named, else the only one)"""
+      (cash lines are handled in _transfer_of)"""
     k = _norm_party(party)
     if len(k) < 3:
         return None
@@ -797,31 +797,61 @@ def _match_own(party):
             hit = [x for x in accs if not x["cash"] and len(digits) >= 4 and x["digits"].endswith(digits)]
         if len(hit) == 1:
             return hit[0]["acc"]
-    if "CASH" in k:
-        cash = [x for x in accs if x["cash"]]
-        named = [x for x in cash if any(key in k for key in x["keys"])]
-        pick = named if named else cash
-        if len(pick) == 1:
-            return pick[0]["acc"]
     return None
 
 
-def _counter_account(t):
-    """The other own account of a transfer line. Both BY-DR and TO-CR are read (statements are not
-    consistent about which side holds the bank); a party that is this statement's own account is
-    skipped. Such lines are bank↔bank / bank↔cash transfers → contra, not receipt / payment."""
+# cash side of a line: party 'CASH', 'BY CASH', 'CASH KGOF', 'PETTY CASH', 'SELF' (self cheque),
+# or a narration like 'CASH DEP …' / 'CASH WDL …' / 'ATM WDL …'
+_CASH_PARTY_RE = re.compile(r"(?<![A-Z])(CASH|SELF)(?![A-Z])")
+_CASH_DESC_RE = re.compile(r"(?<![A-Z])(CASH\s*(DEP|DEPOSIT|DEPO|WDL|WITHDRAWAL|WITHDRAW|PAID|RECEIVED)|"
+                           r"(BY|TO)\s+CASH|SELF\s*(CHQ|CHEQUE|WDL)|ATM\s*(WDL|CASH|WITHDRAWAL)|CSH\s*DEP)(?![A-Z])")
+
+
+def _cash_account_for(t, party):
+    """The CASH account of a cash line: the one the party names ('CASH KGOF'), else the only cash
+    account linked to the line's site, else the only cash account. None when it can't be told."""
+    cash = [x for x in _own_accounts() if x["cash"]]
+    k = _norm_party(party)
+    named = [x for x in cash if any(key in k for key in x["keys"])
+             or any(n != "CASH" and n in k for n in x["names"])] if k else []
+    if len(named) == 1:
+        return named[0]["acc"]
+    if t.site_code:
+        site_ids = {r.bank_cash_id for r in (BankCashProject.query.join(Project, Project.id == BankCashProject.project_id)
+                                             .filter(func.upper(Project.project_code) == t.site_code.upper()).all())}
+        on_site = [x for x in cash if x["acc"].id in site_ids]
+        if len(on_site) == 1:
+            return on_site[0]["acc"]
+    return cash[0]["acc"] if len(cash) == 1 else None
+
+
+def _transfer_of(t):
+    """(is_transfer, other own account or None) for a statement line.
+    Both BY-DR and TO-CR are read (statements are not consistent about which side holds the bank);
+    a party that is this statement's own account is skipped. Bank↔bank and bank↔cash lines are
+    transfers → contra, not receipt / payment. A cash line is a transfer even when the cash
+    account can't be told (the user picks it in the contra)."""
     for party in (t.by_dr, t.to_cr):
         acc = _match_own(party)
         if acc is not None and acc.id != t.bank_account_id:
-            return acc
-    return None
+            return True, acc
+    for party in (t.by_dr, t.to_cr):
+        if _CASH_PARTY_RE.search((party or "").upper()):
+            return True, _cash_account_for(t, party)
+    if _CASH_DESC_RE.search((t.description or "").upper()):
+        return True, _cash_account_for(t, None)
+    return False, None
+
+
+def _counter_account(t):
+    return _transfer_of(t)[1]
 
 
 def _map_to(t):
     mk = _mapped_kind(t)
     if mk:
         return mk
-    if _counter_account(t) is not None:
+    if _transfer_of(t)[0]:
         return "contra"
     return "payment" if t.transaction_type == "DR" else "receipt"
 
