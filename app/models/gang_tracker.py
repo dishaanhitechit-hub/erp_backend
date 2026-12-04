@@ -3,9 +3,37 @@ from app.extensions import db
 from datetime import datetime
 
 
-# What a gang member is to us right now. Where their gang is (mobilising / deployed)
-# is worked out from Gang Mobilization, not stored here.
-MEMBER_STATUSES = ("Interested", "Talking", "Inactive")
+# Linked status: is the gang leader interested in working with us. Where their gang is
+# (mobilising / deployed) is worked out from Gang Mobilization, not stored here.
+MEMBER_STATUSES = ("Interested", "Not interested")
+# older values still accepted (bulk upload, old clients) and mapped on save
+_LEGACY_STATUS = {"talking": "Interested", "inactive": "Not interested", "not-interested": "Not interested"}
+
+# Communication status: where the talk with an active gang leader stands
+COMM_STATUSES = ("Talk scheduled", "Yet to be confirmed", "Plan for site visit", "Plan for office discussion")
+
+
+def linked_status(v):
+    """'interested' / 'NOT INTERESTED' / old 'Talking' … → one of MEMBER_STATUSES; '' → None; unknown → ValueError."""
+    s = " ".join(str(v or "").split()).lower()
+    if not s:
+        return None
+    for st in MEMBER_STATUSES:
+        if s == st.lower():
+            return st
+    if s in _LEGACY_STATUS:
+        return _LEGACY_STATUS[s]
+    raise ValueError(f"Linked status must be one of: {', '.join(MEMBER_STATUSES)}")
+
+
+def comm_status(v):
+    s = " ".join(str(v or "").split()).lower()
+    if not s:
+        return None
+    for st in COMM_STATUSES:
+        if s == st.lower():
+            return st
+    raise ValueError(f"Communication status must be one of: {', '.join(COMM_STATUSES)}")
 
 
 def trade_case(v):
@@ -25,7 +53,8 @@ class GangMember(db.Model):
     mobile   = db.Column(db.String(20), nullable=True)   # optional: names auto-registered from conversations may have no number yet
     whatsapp = db.Column(db.String(20), nullable=True)
     location = db.Column(db.String(200), nullable=True)
-    status   = db.Column(db.String(30), default="Interested")  # Interested / Talking / Inactive (MEMBER_STATUSES)
+    status   = db.Column(db.String(30), default="Interested")  # linked status: Interested / Not interested (MEMBER_STATUSES)
+    comm_status = db.Column(db.String(40), nullable=True)      # communication status (COMM_STATUSES)
     site     = db.Column(db.String(200), nullable=True)        # current site / project
     followup_date = db.Column(db.Date, nullable=True)
     notes    = db.Column(db.Text, nullable=True)
@@ -52,6 +81,7 @@ class GangMember(db.Model):
             "whatsapp":     self.whatsapp,
             "location":     self.location,
             "status":       self.status,
+            "commStatus":   self.comm_status,
             "site":         self.site,
             "followup":     self.followup_date.isoformat() if self.followup_date else None,
             "notes":        self.notes,

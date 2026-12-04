@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import GangMember, GangFollowupLog, MEMBER_STATUSES, trade_case
+from app.models.gang_tracker import GangMember, GangFollowupLog, trade_case, linked_status, comm_status
 
 
 def _today():
@@ -91,9 +91,9 @@ def create_member(data, user_id=None):
         except ValueError:
             pass
 
-    if data.get("status") and data["status"] not in MEMBER_STATUSES:
-        return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
     try:
+        status = linked_status(data.get("status"))
+        comm = comm_status(data.get("commStatus"))
         capacity = _capacity(data.get("capacity"))
     except ValueError as e:
         return res(str(e), {}, 400)
@@ -103,7 +103,8 @@ def create_member(data, user_id=None):
         mobile=mobile or None,
         whatsapp=data.get("whatsapp"),
         location=data.get("location"),
-        status=data.get("status") or "Interested",
+        status=status or "Interested",
+        comm_status=comm,
         site=data.get("site"),
         followup_date=followup,
         notes=data.get("notes"),
@@ -163,15 +164,18 @@ def update_member(member_id, data, user_id=None):
     try:
         if "capacity" in data:
             m.capacity = _capacity(data.get("capacity"))
+        if "status" in data:
+            m.status = linked_status(data.get("status")) or m.status
+        if "commStatus" in data:
+            m.comm_status = comm_status(data.get("commStatus"))
     except ValueError as e:
+        db.session.rollback()
         return res(str(e), {}, 400)
     gang_touched = "gangActive" in data or "capacity" in data
     if "gangActive" in data:
         m.gang_active = _truthy(data.get("gangActive"))
 
-    if data.get("status") and data["status"] not in MEMBER_STATUSES:
-        return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
-    for field in ("name", "skill", "mobile", "whatsapp", "location", "status", "site", "notes"):
+    for field in ("name", "skill", "mobile", "whatsapp", "location", "site", "notes"):
         if field in data:
             setattr(m, field, (data[field] or "").strip() if isinstance(data[field], str) else data[field])
     if "skill" in data:
@@ -221,9 +225,11 @@ def add_followup(member_id, data):
         db.session.add(log)
 
     if new_status:
-        if new_status not in MEMBER_STATUSES:
-            return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
-        m.status = new_status
+        try:
+            m.status = linked_status(new_status)
+        except ValueError as e:
+            db.session.rollback()
+            return res(str(e), {}, 400)
 
     if new_date:
         try:
@@ -268,16 +274,18 @@ def bulk_members(data, user_id=None):
         name = " ".join(str(r.get("name") or "").split())
         mobile = _digits(r.get("mobile"))
         whatsapp = _digits(r.get("whatsapp"))
-        status = (str(r.get("status") or "").strip().title() or "Interested")
         errors = []
+        try:
+            status = linked_status(r.get("status")) or "Interested"
+        except ValueError as e:
+            status = None
+            errors.append(str(e))
         if not name:
             errors.append("Name is required")
         if mobile and len(mobile) < 10:
             errors.append("Mobile must have 10 digits")
         if whatsapp and len(whatsapp) < 10:
             errors.append("WhatsApp must have 10 digits")
-        if status not in MEMBER_STATUSES:
-            errors.append(f"Status must be one of: {', '.join(MEMBER_STATUSES)}")
         out = {"rowNo": row_no, "name": name, "mobile": mobile[-10:] if mobile else ""}
         if errors:
             results.append({**out, "result": "error", "message": "; ".join(errors)})
