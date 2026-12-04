@@ -125,7 +125,7 @@ UNAPPROVE_MODULES = {
                         "history": "payment", "posting": "payment_voucher", "wa": "payment_voucher"},
     "bill_payment":    {"model": "app.models.billPaymentReceipt:BillPaymentReceiptMaster", "dep": "BILL_PAYMENT",
                         "history": "payment", "posting": "bill_payment", "wa": "bill_payment_receipt",
-                        "bank_line": True},
+                        "bank_line": True, "checks": ["bank_payout"]},
     "contra_entry":    {"model": "app.models.contraEntry:ContraEntryMaster", "dep": "CONTRA_ENTRY",
                         "history": "contra", "posting": "contra_entry", "bank_line": True},
     "journal_entry":   {"model": "app.models.journalEntry:JournalEntryMaster", "dep": "JOURNAL_ENTRY",
@@ -255,7 +255,14 @@ def _check_amendment_usage(record):
     return amendment_usage(record)
 
 
+def _check_bank_payout(record):
+    # money sent (or maybe sent) through the bank API: no reback / cancel while it is live
+    from app.modules.finance.bank_api.payout_service import blocker_for
+    return blocker_for(record)
+
+
 _CHECKS = {"jv_linked_journal": _check_jv_linked_journal,
+           "bank_payout": _check_bank_payout,
            "so_open_amendment": _check_so_open_amendment,
            "amendment_usage": _check_amendment_usage}
 

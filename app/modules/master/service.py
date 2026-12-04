@@ -1819,6 +1819,15 @@ def _set_project_links(record, project_ids):
         db.session.add(BankCashProject(bank_cash_id=record.id, project_id=pid))
 
 
+def _flag(v, default):
+    """ICICI API switches from JSON / form values."""
+    if v is None or v == "":
+        return default
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
 def create_bank_cash(data):
     existing = BankCash.query.filter_by(
         bank_code=data.get("bankCode")
@@ -1842,6 +1851,8 @@ def create_bank_cash(data):
         branch_manager_email=data.get("branchManagerMailId"),
         group_id=data.get("groupId") or None,
         sub_group_id=data.get("subGroupId") or None,
+        cib_enabled=_flag(data.get("cibEnabled"), False),
+        cib_workflow_reqd=_flag(data.get("cibWorkflowReqd"), True),
     )
 
     if hasattr(g, "current_user"):
@@ -1888,6 +1899,8 @@ def get_all_bank_cash(type_filter=None, project_id=None):
         "branchManagerName": r.branch_manager_name,
         "branchManagerContact": r.branch_manager_contact,
         "branchManagerMailId": r.branch_manager_email,
+        "cibEnabled": bool(r.cib_enabled),
+        "cibWorkflowReqd": bool(r.cib_workflow_reqd),
         "status": r.status,
         "createdAt": r.created_at,
         "createdTs": created_ts(r.created_at),
@@ -1922,6 +1935,8 @@ def get_bank_cash_by_id(record_id):
             "branchManagerName": r.branch_manager_name,
             "branchManagerContact": r.branch_manager_contact,
             "branchManagerMailId": r.branch_manager_email,
+            "cibEnabled": bool(r.cib_enabled),
+            "cibWorkflowReqd": bool(r.cib_workflow_reqd),
             "status": r.status,
             "groupId": r.group_id,
             "groupName": r.group.group_name if r.group else None,
@@ -1950,6 +1965,10 @@ def update_bank_cash(record_id, data):
     r.branch_manager_name    = data.get("branchManagerName", r.branch_manager_name)
     r.branch_manager_contact = data.get("branchManagerContact", r.branch_manager_contact)
     r.branch_manager_email   = data.get("branchManagerMailId", r.branch_manager_email)
+    if "cibEnabled" in data:
+        r.cib_enabled = _flag(data.get("cibEnabled"), False)
+    if "cibWorkflowReqd" in data:
+        r.cib_workflow_reqd = _flag(data.get("cibWorkflowReqd"), True)
     if "groupId" in data:
         r.group_id = data.get("groupId") or None
     if "subGroupId" in data:

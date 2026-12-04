@@ -310,6 +310,7 @@ def release_check(receipt_id, user_id, txn_type=None):
     return {
         "canRelease": not problems, "problems": [m for m, _ in problems],
         "billPaymentId": r.id, "receiptNo": r.receipt_no, "projectCode": r.project_code,
+        "workflowStatus": r.workflow_status, "paymentMode": r.payment_mode,
         "amount": float(f["amount"]), "suggestedTxnType": suggest_txn_type(f.get("payee_ifsc"), f["amount"]),
         "txnType": f.get("txn_type"), "txnTypes": [{"value": k, "label": v} for k, v in TXN_TYPES.items()],
         "debitBankCode": acc.bank_code if acc else None, "debitAccount": _mask(acc.bank_account_number) if acc else None,
@@ -452,7 +453,6 @@ def _send(p, payload, user_id):
         db.session.commit()
         return p
     _log_call(result, "transaction", payout=p, request=payload, user_id=user_id, started=started)
-    p.check_count = (p.check_count or 0)
     if _apply_outcome(p, result, from_inquiry=False) == "RETURNED":
         return _mark_returned(p, result.message or result.status or "reversed")
     db.session.commit()

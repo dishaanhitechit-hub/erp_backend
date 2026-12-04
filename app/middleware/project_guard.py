@@ -78,6 +78,8 @@ RULES = {
     "/finance/credit-note":          (("credit_note",), "creditNote:CreditNoteMaster", "project_code"),
     "/finance/payment-voucher":      (("payment",), "paymentVoucher:PaymentVoucherMaster", "project_code"),
     "/finance/bill-payment":         (("payment",), "billPaymentReceipt:BillPaymentReceiptMaster", "project_code"),
+    "/finance/bank-api/payouts/release": (("bank_payout",), "billPaymentReceipt:BillPaymentReceiptMaster", "project_code"),
+    "/finance/bank-api/payouts":     (("bank_payout",), "bankPayout:BankPayout", "project_code"),
     "/finance/advance-adjustment":   (("payment",), "advanceAdjustment:AdvanceAdjustmentMaster", "project_code"),
     "/finance/journal-entry":        (("journal",), "journalEntry:JournalEntryMaster", "project_code"),
     "/finance/journal-entry/journal-voucher": (("journal", "petty_cash"), "journalVoucher:PettyCashJournalVoucher", "project_code"),

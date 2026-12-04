@@ -426,6 +426,7 @@ def get_accounts(user_id):
                 "bankName": a.bank_name, "accountNo": a.bank_account_number,
                 "sites": sites,
                 "canImport": _can_account(user_id, a.id, "EDIT"),
+                "cibEnabled": bool(a.cib_enabled),      # ICICI Corporate API: statement can be fetched
             })
         return res("Accounts fetched", out, 200)
     except Exception as e:
