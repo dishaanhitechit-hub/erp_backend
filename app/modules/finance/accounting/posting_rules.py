@@ -616,6 +616,11 @@ def _post_sale_receipt_billing(source_id):
 
     lines = []
     total = _d(srb.total_invoice_amount)
+    basic_total = _d(srb.basic_amount)
+    gst_total = _d(srb.gst_amount)
+    discount = _d(srb.discount)
+    round_off = _d(srb.round_off)
+    customer_settle = basic_total + gst_total
 
     # Bank/Cash from parent SaleReceipt
     receipt = SaleReceiptMaster.query.get(srb.receipt_id) if srb.receipt_id else None
@@ -623,6 +628,7 @@ def _post_sale_receipt_billing(source_id):
     if receipt:
         bank_cash_id = receipt.bank_ac_id if receipt.payment_mode == "Bank" else receipt.cash_ac_id
 
+    # Dr Bank: actual cash received
     if total > 0 and bank_cash_id:
         lines.append(_bank_line(
             bank_cash_id, "Dr", total,
@@ -630,16 +636,38 @@ def _post_sale_receipt_billing(source_id):
             narration=f"SRB receipt: {srb.srb_no}",
         ))
 
-    # Cr Customer (debtor) via og_sale_order
+    # Dr DSCA: cash discount allowed on receipt
+    if discount > 0:
+        lines.append(_cc_line(
+            "DSCA", "Dr", discount,
+            project_code=srb.project_code,
+            narration=f"Cash discount on SRB {srb.srb_no}",
+        ))
+
+    # Dr ROFE / Cr ROFI: round-off on receipt
+    if round_off < 0:
+        lines.append(_cc_line(
+            "ROFE", "Dr", abs(round_off),
+            project_code=srb.project_code,
+            narration=f"Round-off expense on SRB {srb.srb_no}",
+        ))
+    elif round_off > 0:
+        lines.append(_cc_line(
+            "ROFI", "Cr", round_off,
+            project_code=srb.project_code,
+            narration=f"Round-off income on SRB {srb.srb_no}",
+        ))
+
+    # Cr Customer (debtor) — gross settlement (basic + GST before discount/round-off)
     debtor_vendor_id = None
     if srb.og_sale_order_id:
         so = OgSaleOrderMaster.query.get(srb.og_sale_order_id)
         if so:
             debtor_vendor_id = so.debtor_id
 
-    if total > 0 and debtor_vendor_id:
+    if customer_settle > 0 and debtor_vendor_id:
         lines.append(_vendor_line(
-            debtor_vendor_id, "Cr", total,
+            debtor_vendor_id, "Cr", customer_settle,
             project_code=srb.project_code,
             narration=f"Customer receipt: SRB {srb.srb_no}",
         ))

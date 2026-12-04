@@ -250,19 +250,27 @@ def get_available_invoices(params):
 
         result = []
         for bill in bills:
-            booked = Decimal(str(bill.basic_amount or 0))
+            booked = Decimal(str(bill.total_invoice_amount or 0))
 
-            # Total received across all non-Rejected SRBs for this invoice
-            received = Decimal(str(
+            # Total received = basic items + GST across all non-Rejected SRBs
+            active_filter = [
+                SaleReceiptBillingMaster.invoice_no    == bill.sale_bill_no,
+                SaleReceiptBillingMaster.project_code  == project_code,
+                SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
+            ]
+            received_basic = Decimal(str(
                 db.session.query(func.sum(SaleReceiptItem.current_amount))
                 .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptItem.receipt_id)
-                .filter(
-                    SaleReceiptBillingMaster.invoice_no    == bill.sale_bill_no,
-                    SaleReceiptBillingMaster.project_code  == project_code,
-                    SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
-                )
+                .filter(*active_filter)
                 .scalar() or 0
             ))
+            received_gst = Decimal(str(
+                db.session.query(func.sum(SaleReceiptGst.current_amount))
+                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptGst.receipt_id)
+                .filter(*active_filter)
+                .scalar() or 0
+            ))
+            received = received_basic + received_gst
             balance = booked - received
 
             # Fully received — skip
@@ -425,6 +433,22 @@ def get_details_by_invoice_no(data):
                     "balanceAmount": 0, "currentAmount": 0, "isSelected": False,
                 })
 
+        # ── Distribute invoice discount proportionally across basic items ──
+        invoice_discount = Decimal(str(sale_bill.discount or 0))
+        if invoice_discount > 0 and result_items:
+            raw_basic_total = sum(Decimal(str(it["bookedAmount"])) for it in result_items)
+            if raw_basic_total > 0:
+                running = Decimal("0")
+                for it in result_items[:-1]:
+                    share = (Decimal(str(it["bookedAmount"])) * invoice_discount / raw_basic_total).quantize(Decimal("0.01"))
+                    it["bookedAmount"] = float(Decimal(str(it["bookedAmount"])) - share)
+                    it["balanceAmount"] = float(Decimal(str(it["bookedAmount"])) - Decimal(str(it["receivedAmount"])))
+                    running += share
+                last = result_items[-1]
+                last_share = invoice_discount - running
+                last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
+                last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["receivedAmount"])))
+
         debtor_name = og_so.debtor.ledger_name if og_so and og_so.debtor else None
 
         return res("Invoice details fetched", {
@@ -439,6 +463,9 @@ def get_details_by_invoice_no(data):
             "ogSaleOrderId":     sale_bill.sale_order_id,
             "saleOrderDate":     _fmt_date(og_so.og_sale_order_date) if og_so else None,
             "debtorName":        debtor_name,
+            "discount":          float(sale_bill.discount or 0),
+            "roundOff":          float(sale_bill.round_off or 0),
+            "totalInvoiceAmount": float(sale_bill.total_invoice_amount or 0),
             "items":             result_items,
             "gstLines":          result_gst,
         }, 200)
