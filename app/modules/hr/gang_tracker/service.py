@@ -93,6 +93,10 @@ def create_member(data, user_id=None):
 
     if data.get("status") and data["status"] not in MEMBER_STATUSES:
         return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
+    try:
+        capacity = _capacity(data.get("capacity"))
+    except ValueError as e:
+        return res(str(e), {}, 400)
     m = GangMember(
         name=name,
         skill=data.get("skill"),
@@ -103,10 +107,15 @@ def create_member(data, user_id=None):
         site=data.get("site"),
         followup_date=followup,
         notes=data.get("notes"),
+        gang_active=_truthy(data.get("gangActive")),
+        capacity=capacity,
         created_by=user_id,
     )
     db.session.add(m)
     db.session.flush()
+    if m.gang_active:
+        from .gang_service import sync_member_gang
+        sync_member_gang(m, user_id)
 
     if data.get("notes"):
         log = GangFollowupLog(member_id=m.id, log_date=_today(), note=data["notes"])
@@ -131,10 +140,34 @@ def create_member(data, user_id=None):
 
 
 # ── update ────────────────────────────────────────────────────────────────────
-def update_member(member_id, data):
+def _truthy(v):
+    return v is True or str(v).strip().lower() in ("1", "true", "yes", "active")
+
+
+def _capacity(v):
+    if v in (None, ""):
+        return None
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        raise ValueError("No. of people must be a number")
+    if n < 0:
+        raise ValueError("No. of people cannot be negative")
+    return n
+
+
+def update_member(member_id, data, user_id=None):
     m = GangMember.query.get(member_id)
     if not m:
         return res("Member not found", {}, 404)
+    try:
+        if "capacity" in data:
+            m.capacity = _capacity(data.get("capacity"))
+    except ValueError as e:
+        return res(str(e), {}, 400)
+    gang_touched = "gangActive" in data or "capacity" in data
+    if "gangActive" in data:
+        m.gang_active = _truthy(data.get("gangActive"))
 
     if data.get("status") and data["status"] not in MEMBER_STATUSES:
         return res(f"Status must be one of: {', '.join(MEMBER_STATUSES)}", {}, 400)
@@ -151,6 +184,9 @@ def update_member(member_id, data):
         else:
             m.followup_date = None
 
+    if gang_touched and (m.gang_active or "gangActive" in data):
+        from .gang_service import sync_member_gang
+        sync_member_gang(m, user_id)
     db.session.commit()
     return res("Member updated", m.to_dict())
 

@@ -37,6 +37,11 @@ class BankCash(db.Model):
     group_id     = db.Column(db.Integer, db.ForeignKey("group_master.id"), nullable=True)
     sub_group_id = db.Column(db.Integer, db.ForeignKey("sub_group_master.id"), nullable=True)
 
+    # ICICI Corporate API (CIB): payouts / statements / balance through the bank's API
+    cib_enabled       = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
+    # True: every API payment also waits for a checker in the ICICI CIB portal (WORKFLOW_REQD=Y)
+    cib_workflow_reqd = db.Column(db.Boolean, nullable=False, default=True, server_default="true")
+
     status     = db.Column(db.String(20), default="Active")
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)

@@ -23,6 +23,9 @@ class GangMember(db.Model):
     site     = db.Column(db.String(200), nullable=True)        # current site / project
     followup_date = db.Column(db.Date, nullable=True)
     notes    = db.Column(db.Text, nullable=True)
+    # Active gang: this member's gang is ready to be used → listed on Active Gangs (gang created on the fly)
+    gang_active = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    capacity    = db.Column(db.Integer, nullable=True)   # no. of people they can provide
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -46,6 +49,8 @@ class GangMember(db.Model):
             "site":         self.site,
             "followup":     self.followup_date.isoformat() if self.followup_date else None,
             "notes":        self.notes,
+            "gangActive":   bool(self.gang_active),
+            "capacity":     self.capacity,
             "log": [l.to_dict() for l in self.logs],
             "last_log":     last_log.to_dict() if last_log else None,
             "created_at":   self.created_at.isoformat() if self.created_at else None,
@@ -248,6 +253,7 @@ class LabourGang(db.Model):
             "strength": self.strength,
             "status": self.status,
             "remarks": self.remarks,
+            "memberActive": bool(self.member and self.member.gang_active),
             "mobilizations": st.get("count", 0),
             "sites": st.get("sites", []),
             "planned": st.get("planned", 0),

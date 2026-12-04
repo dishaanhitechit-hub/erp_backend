@@ -116,15 +116,19 @@ def _lines_with_bank(entry):
 
 
 def _summary_key(dr_type, cr_type):
-    if dr_type == "Bank" and cr_type == "Cash":
-        return "bankToCash"
-    if dr_type == "Cash" and cr_type == "Bank":
-        return "cashToBank"
-    if dr_type == "Bank" and cr_type == "Bank":
-        return "bankToBank"
-    if dr_type == "Cash" and cr_type == "Cash":
-        return "cashToCash"
-    return None
+    """Money moves FROM the Cr account TO the Dr account (Dr Bank / Cr Cash = cash deposited
+    into the bank = Cash to Bank). Master types are 'BANK' / 'CASH' — compared case-blind."""
+    to_, from_ = (dr_type or "").upper(), (cr_type or "").upper()
+    return {("BANK", "CASH"): "bankToCash", ("CASH", "BANK"): "cashToBank",
+            ("BANK", "BANK"): "bankToBank", ("CASH", "CASH"): "cashToCash"}.get((from_, to_))
+
+
+def _acc_label(line):
+    """'ICICI257' for a bank, 'CASH-KGOF' for cash — the holder name is the company on every account."""
+    a = line.account if line is not None else None
+    if a is None:
+        return None
+    return a.bank_code or a.bank_name or a.bank_holder_name
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -229,14 +233,14 @@ def get_contra_entry_list(data):
         rows = query.order_by(ContraEntryMaster.id.desc()).all()
 
         result = []
-        summary = {"bankToCash": 0.0, "cashToBank": 0.0, "bankToBank": 0.0, "cashToCash": 0.0}
+        summary = {k: Decimal("0") for k in ("bankToCash", "cashToBank", "bankToBank", "cashToCash")}
 
         for r in rows:
             dr_line = next((l for l in r.lines if l.dr_cr == "Dr"), None)
             cr_line = next((l for l in r.lines if l.dr_cr == "Cr"), None)
 
-            debit_from = dr_line.account.bank_holder_name if dr_line and dr_line.account else None
-            credit_to  = cr_line.account.bank_holder_name if cr_line and cr_line.account else None
+            debit_from = _acc_label(dr_line)
+            credit_to  = _acc_label(cr_line)
 
             if r.workflow_status == "Approved":
                 dr_type = dr_line.account.type if dr_line and dr_line.account else None

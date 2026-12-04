@@ -239,3 +239,22 @@ def mobilization_by_member():
         if status:
             s["statuses"].append(status)
     return out
+
+
+def sync_member_gang(member, user_id=None):
+    """Member marked Active gang → make sure they have a gang (created if needed), status Active and
+    strength = what they can provide. Marked Inactive → their gang(s) go Inactive. Nothing is deleted."""
+    gangs = LabourGang.query.filter_by(member_id=member.id).order_by(LabourGang.id).all()
+    if member.gang_active:
+        if not gangs:
+            g = resolve_gang({"memberId": member.id}, {}, user_id=user_id)
+            gangs = [g]
+        for g in gangs:
+            g.status = "Active"
+        if member.capacity is not None:
+            gangs[0].strength = member.capacity
+        if member.skill and not gangs[0].trade:
+            gangs[0].trade = member.skill
+    else:
+        for g in gangs:
+            g.status = "Inactive"
