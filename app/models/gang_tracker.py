@@ -8,6 +8,12 @@ from datetime import datetime
 MEMBER_STATUSES = ("Interested", "Talking", "Inactive")
 
 
+def trade_case(v):
+    """Trades are kept as typed but in one case: first letter capital, the rest small ("tile FIXER" → "Tile fixer")."""
+    s = " ".join(str(v or "").split())[:100]
+    return (s[:1].upper() + s[1:].lower()) or None
+
+
 class GangMember(db.Model):
     """A Gang Tracker member. A member who leads a gang is its gang leader (labour_gangs.member_id)."""
     __tablename__ = "gang_members"

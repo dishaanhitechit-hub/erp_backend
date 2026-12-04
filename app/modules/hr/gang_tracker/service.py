@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import GangMember, GangFollowupLog, MEMBER_STATUSES
+from app.models.gang_tracker import GangMember, GangFollowupLog, MEMBER_STATUSES, trade_case
 
 
 def _today():
@@ -29,7 +29,7 @@ def list_members(params):
 
     skill = (params.get("skill") or "").strip()
     if skill:
-        q = q.filter(GangMember.skill == skill)
+        q = q.filter(db.func.lower(GangMember.skill) == skill.lower())
 
     members = q.order_by(GangMember.name).all()
     talks = _open_talks_by_member()
@@ -99,7 +99,7 @@ def create_member(data, user_id=None):
         return res(str(e), {}, 400)
     m = GangMember(
         name=name,
-        skill=data.get("skill"),
+        skill=trade_case(data.get("skill")),
         mobile=mobile or None,
         whatsapp=data.get("whatsapp"),
         location=data.get("location"),
@@ -174,6 +174,8 @@ def update_member(member_id, data, user_id=None):
     for field in ("name", "skill", "mobile", "whatsapp", "location", "status", "site", "notes"):
         if field in data:
             setattr(m, field, (data[field] or "").strip() if isinstance(data[field], str) else data[field])
+    if "skill" in data:
+        m.skill = trade_case(data.get("skill"))
 
     if "followup" in data:
         if data["followup"]:
@@ -236,7 +238,7 @@ def add_followup(member_id, data):
 # ── skills list ───────────────────────────────────────────────────────────────
 def list_skills():
     rows = db.session.query(GangMember.skill).filter(GangMember.skill.isnot(None)).distinct().all()
-    return res("ok", sorted(r[0] for r in rows))
+    return res("ok", sorted({trade_case(r[0]) for r in rows} - {None}))
 
 
 # ── bulk upload (Excel / CSV parsed in the browser) ──────────────────────────
@@ -295,7 +297,7 @@ def bulk_members(data, user_id=None):
         results.append({**out, "result": "ok", "message": ""})
         to_add.append(GangMember(
             name=name[:200], mobile=m10 or None, whatsapp=(whatsapp[-10:] or None),
-            skill=(str(r.get("skill") or "").strip()[:100] or None),
+            skill=trade_case(r.get("skill")),
             location=(str(r.get("location") or "").strip()[:200] or None),
             status=status, notes=(str(r.get("notes") or "").strip() or None), created_by=user_id,
         ))

@@ -29,6 +29,14 @@ def upgrade():
            AND g.status = 'Active'
            AND EXISTS (SELECT 1 FROM gang_mobilizations x WHERE x.gang_id = g.id)
     """)
+    # one case for trades: first letter capital, the rest small (not undone by downgrade)
+    op.execute(r"""
+        UPDATE gang_members
+           SET skill = NULLIF(upper(left(t, 1)) || lower(substr(t, 2)), '')
+          FROM (SELECT id AS mid, regexp_replace(btrim(skill), '\s+', ' ', 'g') AS t
+                  FROM gang_members WHERE skill IS NOT NULL) s
+         WHERE gang_members.id = s.mid
+    """)
 
 
 def downgrade():
