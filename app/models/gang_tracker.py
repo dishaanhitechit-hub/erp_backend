@@ -541,3 +541,41 @@ class GangMobilizationHistory(db.Model):
             "by": self.changed_by_user.username if self.changed_by_user else None,
             "ts": created_ts(self.changed_at),
         }
+
+
+# ── one spelling per trade ────────────────────────────────────────────────────
+# The trade chips the Gang Tracker form always shows; their spelling wins over anything typed.
+FIXED_TRADES = ("Electrician", "Plumber", "Welder", "Mason", "Carpenter", "Painter",
+                "Helper", "Supervisor", "Driver", "Fitter", "Scaffolder")
+
+
+def trade_key(v):
+    """Same-trade key: case, spaces/punctuation, doubled letters and a plural 's' do not count,
+    so "Unskil" / "UNSKILL" / "un-skills" are one trade, but "Painter" and "Pointer" are not."""
+    import re
+    s = re.sub(r"[^0-9a-z]", "", str(v or "").lower())
+    s = re.sub(r"(.)\1+", r"\1", s)
+    if len(s) > 3 and s.endswith("s"):
+        s = s[:-1]
+    return s
+
+
+def known_trades():
+    """Every trade spelling in use: the fixed list, gang leaders, gangs, requirements, mobilizations."""
+    seen = list(FIXED_TRADES)
+    for col in (GangMember.skill, LabourGang.trade, MobRequirement.skill, GangMobilization.skill):
+        seen += [r[0] for r in db.session.query(col).filter(col.isnot(None)).distinct()]
+    return seen
+
+
+def canonical_trade(v, known=None):
+    """The spelling to save for a typed trade: an existing trade with the same key if there is one
+    (fixed list first), else the typed text with the first letter capital (trade_case)."""
+    t = trade_case(v)
+    if not t:
+        return None
+    k = trade_key(t)
+    for s in (known if known is not None else known_trades()):
+        if s and trade_key(s) == k:
+            return trade_case(s) if s not in FIXED_TRADES else s
+    return t

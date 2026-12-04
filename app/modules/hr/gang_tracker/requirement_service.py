@@ -14,6 +14,7 @@ from app.models.gang_tracker import (
     GangMobilization, GangThread, MobRequirement, MobRequirementHistory, MobRequirementSet,
 )
 from .thread_service import _parse_date
+from app.models.gang_tracker import canonical_trade, known_trades, trade_key
 
 
 def _clean(v, n=None):
@@ -103,13 +104,14 @@ def _apply(rs, data, user_id=None):
             raise ValueError("Add at least one skill with its manpower")
         by_id = {l.id: l for l in rs.lines}
         keep, seen = [], set()
+        known = known_trades()
         for i, l in enumerate(raw, 1):
-            skill = _clean(l.get("skill"), 100)
+            skill = canonical_trade(l.get("skill"), known)
             if not skill:
                 raise ValueError(f"Line {i}: skill is required")
-            if skill.lower() in seen:
+            if trade_key(skill) in seen:
                 raise ValueError(f"{skill} is listed twice — put its manpower on one line")
-            seen.add(skill.lower())
+            seen.add(trade_key(skill))
             try:
                 required = _int(l.get("required"), "Manpower")
             except ValueError as e:

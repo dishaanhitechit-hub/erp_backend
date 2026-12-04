@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import GangMember, GangFollowupLog, trade_case, linked_status, comm_status
+from app.models.gang_tracker import GangMember, GangFollowupLog, trade_case, trade_key, canonical_trade, known_trades, linked_status, comm_status
 
 
 def _today():
@@ -99,7 +99,7 @@ def create_member(data, user_id=None):
         return res(str(e), {}, 400)
     m = GangMember(
         name=name,
-        skill=trade_case(data.get("skill")),
+        skill=canonical_trade(data.get("skill")),
         mobile=mobile or None,
         whatsapp=data.get("whatsapp"),
         location=data.get("location"),
@@ -179,7 +179,7 @@ def update_member(member_id, data, user_id=None):
         if field in data:
             setattr(m, field, (data[field] or "").strip() if isinstance(data[field], str) else data[field])
     if "skill" in data:
-        m.skill = trade_case(data.get("skill"))
+        m.skill = canonical_trade(data.get("skill"))
 
     if "followup" in data:
         if data["followup"]:
@@ -244,7 +244,12 @@ def add_followup(member_id, data):
 # ── skills list ───────────────────────────────────────────────────────────────
 def list_skills():
     rows = db.session.query(GangMember.skill).filter(GangMember.skill.isnot(None)).distinct().all()
-    return res("ok", sorted({trade_case(r[0]) for r in rows} - {None}))
+    out = {}
+    for r in rows:   # one entry per trade even if old rows still hold two spellings
+        t = trade_case(r[0])
+        if t:
+            out.setdefault(trade_key(t), t)
+    return res("ok", sorted(out.values()))
 
 
 # ── bulk upload (Excel / CSV parsed in the browser) ──────────────────────────
@@ -267,6 +272,7 @@ def bulk_members(data, user_id=None):
     by_mobile = {_digits(m)[-10:]: n for _, n, m in existing if len(_digits(m)) >= 10}
     by_name = {(n or "").strip().lower(): n for _, n, _m in existing}
     seen_mobile, seen_name = {}, {}
+    known = known_trades()   # looked up once for the whole file
     results, to_add = [], []
 
     for i, r in enumerate(rows, 1):
@@ -305,7 +311,7 @@ def bulk_members(data, user_id=None):
         results.append({**out, "result": "ok", "message": ""})
         to_add.append(GangMember(
             name=name[:200], mobile=m10 or None, whatsapp=(whatsapp[-10:] or None),
-            skill=trade_case(r.get("skill")),
+            skill=canonical_trade(r.get("skill"), known),
             location=(str(r.get("location") or "").strip()[:200] or None),
             status=status, notes=(str(r.get("notes") or "").strip() or None), created_by=user_id,
         ))

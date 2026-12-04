@@ -13,6 +13,7 @@ from app.models.gang_tracker import (
 )
 from .thread_service import _parse_date
 from .gang_service import apply_gang_fields, resolve_gang
+from app.models.gang_tracker import canonical_trade
 
 
 def _int(v, field):
@@ -76,7 +77,7 @@ def _apply(m, data, user_id):
             raise ValueError("Conversation not found")
         m.thread = t
     if "skill" in data:
-        m.skill = _clean(data.get("skill"), 100)
+        m.skill = canonical_trade(data.get("skill"))
     if not m.skill and m.gang:
         m.skill = m.gang.trade
     if "remarks" in data:
