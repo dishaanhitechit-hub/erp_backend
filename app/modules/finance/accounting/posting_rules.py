@@ -134,25 +134,81 @@ def _bank_line(bank_cash_id, dr_cr, amount, project_code=None, source_line_id=No
 # ---------------------------------------------------------------------------
 
 def _post_purchase_bill(source_id):
+    """
+    Purchase Bill posting — category-aware with perpetual inventory support.
+
+    Legacy mode (perpetual OFF or before cutoff):
+      Dr item.cc_code / Cr Vendor (direct expense — existing behavior)
+
+    Perpetual mode (perpetual ON and on/after cutoff):
+      Purchases_Order / With_Out_Purchases_Order / Returnable / Loan_Return:
+        Dr GRNC (GRN Clearing) / Cr Vendor — settles the GRN clearing account
+      Site_Transfer_Order / Customer_Supply_Order:
+        No posting — these have no vendor payable
+
+    GST, discount, and round-off lines are posted in both modes (they go to
+    their own CC codes regardless of perpetual/legacy).
+    """
     from app.models.purchaseBill import PurchaseBillMaster
+    from .perpetual_inventory_config import (
+        is_perpetual_active,
+        GRNC_CC_CODE,
+        PB_NO_VENDOR_PAYABLE_CATEGORIES,
+    )
 
     bill = PurchaseBillMaster.query.get(source_id)
     if not bill:
         from .posting_engine import PostingError
         raise PostingError(f"PurchaseBill {source_id} not found")
 
+    # Resolve order_category from the linked BRR (single source of truth)
+    order_category = ""
+    if bill.brr and bill.brr.order_category:
+        order_category = bill.brr.order_category.strip()
+
+    # Site transfers and customer supply should NOT create vendor payable
+    if order_category in PB_NO_VENDOR_PAYABLE_CATEGORIES:
+        return None, []
+
+    perpetual = is_perpetual_active(bill.processing_date)
+
     lines = []
 
-    for item in bill.items:
-        amt = _d(item.basic_amount)
-        if amt > 0:
-            lines.append(_cc_line(
-                item.cc_code, "Dr", amt,
-                project_code=bill.project_code,
-                source_line_id=item.id,
-                narration=f"PB expense: {item.cc_code}",
-            ))
+    if perpetual:
+        # Perpetual: Dr GRNC (total basic) / Cr Vendor (total invoice)
+        grnc_cc_id, grnc_cc_code = _resolve_cc_id(GRNC_CC_CODE)
+        if grnc_cc_id is None:
+            from .posting_engine import PostingError
+            raise PostingError(
+                f"GRN Clearing CC '{GRNC_CC_CODE}' not found. "
+                "Create it before enabling perpetual inventory."
+            )
 
+        basic_total = Decimal("0")
+        for item in bill.items:
+            amt = _d(item.basic_amount)
+            if amt > 0:
+                basic_total += amt
+
+        if basic_total > 0:
+            lines.append(_cc_line(
+                grnc_cc_code, "Dr", basic_total,
+                project_code=bill.project_code,
+                narration=f"GRN Clearing settled: PB {bill.purchase_bill_no}",
+            ))
+    else:
+        # Legacy: Dr item.cc_code for each item (direct expense)
+        for item in bill.items:
+            amt = _d(item.basic_amount)
+            if amt > 0:
+                lines.append(_cc_line(
+                    item.cc_code, "Dr", amt,
+                    project_code=bill.project_code,
+                    source_line_id=item.id,
+                    narration=f"PB expense: {item.cc_code}",
+                ))
+
+    # GST lines (both modes)
     for gst in bill.gst_lines:
         if gst.is_selected and _d(gst.gst_amount) > 0:
             gst_cc = _resolve_gst_cc("Input", gst.gst_type) or gst.cc_code
@@ -165,6 +221,7 @@ def _post_purchase_bill(source_id):
                 narration=f"GST Input {gst.gst_type}",
             ))
 
+    # Discount (both modes)
     discount = _d(bill.discount)
     if discount > 0:
         lines.append(_cc_line(
@@ -173,6 +230,7 @@ def _post_purchase_bill(source_id):
             narration=f"PB discount: {bill.purchase_bill_no}",
         ))
 
+    # Round-off (both modes)
     round_off = _d(bill.round_off)
     if round_off != 0:
         lines.append(_cc_line(
@@ -182,6 +240,7 @@ def _post_purchase_bill(source_id):
             narration=f"PB round off: {bill.purchase_bill_no}",
         ))
 
+    # Vendor payable (both modes — the amount includes GST/discount/round-off)
     total = _d(bill.total_invoice_amount)
     if total > 0 and bill.vendor_id:
         lines.append(_vendor_line(
@@ -452,7 +511,10 @@ def _post_advance_adjustment(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 6. Sale Bill
+# 6. Sale Bill (Sale Invoice / Tax Invoice)
+#    Dr Customer / Cr UWIP (clear WIP) + Cr GST Output
+#    Revenue was already recognised at Claim Bill stage (Dr UWIP / Cr Revenue CCs).
+#    The Sale Invoice converts UWIP into a debtor receivable and adds GST.
 # ---------------------------------------------------------------------------
 
 def _post_sale_bill(source_id):
@@ -490,16 +552,14 @@ def _post_sale_bill(source_id):
             narration=f"Customer receivable: SB {sb.sale_bill_no}",
         ))
 
-    # Cr Revenue per item
-    for item in sb.items:
-        amt = _d(item.basic_amount)
-        if amt > 0:
-            lines.append(_cc_line(
-                item.cc_code, "Cr", amt,
-                project_code=sb.project_code,
-                source_line_id=item.id,
-                narration=f"SB revenue: {item.cc_code}",
-            ))
+    # Cr UWIP — clear the WIP that was created at Claim Bill stage
+    basic_total = sum((_d(item.basic_amount) for item in sb.items), Decimal("0"))
+    if basic_total > 0:
+        lines.append(_cc_line(
+            "UWIP", "Cr", basic_total,
+            project_code=sb.project_code,
+            narration=f"SB clears WIP: {sb.sale_bill_no}",
+        ))
 
     # Cr GST Output
     for gst in sb.gst_lines:
@@ -887,12 +947,13 @@ def _post_petty_cash_docket(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 13. Sale Claim Bill — recognise unbilled WIP on approval
+# 13. Sale Claim Bill — recognise WIP on approval
+#     Dr UWIP (asset) / Cr Revenue CCs (per item)
+#     The debtor receivable is created later by the Sale Invoice.
 # ---------------------------------------------------------------------------
 
 def _post_sale_claim_bill(source_id):
-    from app.models.billingMaster import BillingMaster
-    from app.models.ogSaleOrder import OgSaleOrderMaster
+    from app.models.billingMaster import BillingMaster, BillingBoqItem
 
     bill = BillingMaster.query.get(source_id)
     if not bill:
@@ -905,33 +966,46 @@ def _post_sale_claim_bill(source_id):
     total = _d(bill.this_bill_claim)
 
     if total > 0:
-        # Resolve debtor before building any lines — an unlinked sale order or missing
-        # debtor means the entry cannot balance; fail fast with a clear message.
-        if not bill.og_sale_order_id:
-            raise PostingError(
-                f"Claim bill {bill.erp_no}: no sale order linked (og_sale_order_id is null)"
-            )
-        so = OgSaleOrderMaster.query.get(bill.og_sale_order_id)
-        if not so:
-            raise PostingError(
-                f"Claim bill {bill.erp_no}: sale order id={bill.og_sale_order_id} not found"
-            )
-        debtor_vendor_id = so.debtor_id
-        if not debtor_vendor_id:
-            raise PostingError(
-                f"Claim bill {bill.erp_no}: sale order {so.erp_no or so.id} has no debtor linked"
-            )
-
         lines.append(_cc_line(
             "UWIP", "Dr", total,
             project_code=bill.project_code,
             narration=f"Claim bill WIP: {bill.erp_no}",
         ))
-        lines.append(_vendor_line(
-            debtor_vendor_id, "Cr", total,
-            project_code=bill.project_code,
-            narration=f"Claim bill provisional: {bill.erp_no}",
-        ))
+
+        # Cr Revenue per item CC (BillingItem + BillingBoqItem)
+        revenue_total = Decimal("0")
+        for item in bill.items:
+            amt = _d(item.amount)
+            if amt > 0 and item.cc_code:
+                lines.append(_cc_line(
+                    item.cc_code, "Cr", amt,
+                    project_code=bill.project_code,
+                    source_line_id=item.id,
+                    narration=f"Claim revenue: {bill.erp_no}",
+                ))
+                revenue_total += amt
+
+        boq_items = BillingBoqItem.query.filter_by(billing_id=bill.id).all()
+        for item in boq_items:
+            amt = _d(item.amount)
+            if amt > 0 and item.cc_code:
+                lines.append(_cc_line(
+                    item.cc_code, "Cr", amt,
+                    project_code=bill.project_code,
+                    source_line_id=item.id,
+                    narration=f"Claim revenue (BOQ): {bill.erp_no}",
+                ))
+                revenue_total += amt
+
+        # If item CCs don't cover the full claim total, post remainder to UWIP
+        # (self-balancing fallback — should not happen with well-formed bills)
+        diff = total - revenue_total
+        if diff > Decimal("0.01"):
+            lines.append(_cc_line(
+                "UWIP", "Cr", diff,
+                project_code=bill.project_code,
+                narration=f"Claim unallocated balance: {bill.erp_no}",
+            ))
 
     header = {
         "posting_date": bill.billing_date,
@@ -943,57 +1017,14 @@ def _post_sale_claim_bill(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 14. Sale Certified Bill — reduce UWIP for certified portion
+# 14. Sale Certified Bill — no GL posting
+#     Certification is an approval step; it does not create accounting entries.
+#     The debtor receivable and UWIP clearing happen when the Sale Invoice is
+#     raised from this certified bill (Dr Customer / Cr UWIP + Cr GST).
 # ---------------------------------------------------------------------------
 
 def _post_sale_certified_bill(source_id):
-    from app.models.billingMaster import BillingMaster
-    from app.models.ogSaleOrder import OgSaleOrderMaster
-
-    bill = BillingMaster.query.get(source_id)
-    if not bill:
-        from .posting_engine import PostingError
-        raise PostingError(f"BillingMaster (cert) {source_id} not found")
-
-    from .posting_engine import PostingError
-
-    lines = []
-    total = _d(bill.this_bill_claim)
-
-    if total > 0:
-        if not bill.og_sale_order_id:
-            raise PostingError(
-                f"Certified bill {bill.erp_no}: no sale order linked (og_sale_order_id is null)"
-            )
-        so = OgSaleOrderMaster.query.get(bill.og_sale_order_id)
-        if not so:
-            raise PostingError(
-                f"Certified bill {bill.erp_no}: sale order id={bill.og_sale_order_id} not found"
-            )
-        debtor_vendor_id = so.debtor_id
-        if not debtor_vendor_id:
-            raise PostingError(
-                f"Certified bill {bill.erp_no}: sale order {so.erp_no or so.id} has no debtor linked"
-            )
-
-        lines.append(_cc_line(
-            "UWIP", "Cr", total,
-            project_code=bill.project_code,
-            narration=f"Certified bill reduces WIP: {bill.erp_no}",
-        ))
-        lines.append(_vendor_line(
-            debtor_vendor_id, "Dr", total,
-            project_code=bill.project_code,
-            narration=f"Certified receivable: {bill.erp_no}",
-        ))
-
-    header = {
-        "posting_date": bill.billing_date,
-        "voucher_no": bill.erp_no,
-        "project_code": bill.project_code,
-        "remarks": bill.note,
-    }
-    return header, lines
+    return None, []
 
 
 # ---------------------------------------------------------------------------

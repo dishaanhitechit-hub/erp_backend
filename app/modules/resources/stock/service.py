@@ -57,7 +57,7 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
     normal_codes = [r.item_code  for r in grn_rows if not r.is_asset and r.item_code]
     asset_codes  = [r.asset_code for r in grn_rows if r.is_asset and r.asset_code]
 
-    # ── issued from GIN ──────────────────────────────────────────
+    # ── issued from GIN (PO-based: via OrderItem) ─────────────────
     gin_filter = []
     if normal_codes:
         gin_filter.append(OrderItem.item_code.in_(normal_codes))
@@ -84,10 +84,48 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
     if item_category:
         gin_q = gin_q.filter(GinMaster.item_category == item_category)
 
-    gin_map = {
-        (r.item_code, r.asset_code): r
-        for r in gin_q.group_by(OrderItem.item_code, OrderItem.asset_code).all()
-    }
+    gin_map = {}
+    for r in gin_q.group_by(OrderItem.item_code, OrderItem.asset_code).all():
+        gin_map[(r.item_code, r.asset_code)] = {
+            "total_issued_qty": Decimal(str(r.total_issued_qty or 0)),
+            "total_issued_amount": Decimal(str(r.total_issued_amount or 0)),
+        }
+
+    # ── issued from GIN (stock-based: via Item, no PO) ───────────
+    # Project_Consumption and similar categories issue from stock
+    # using item_id (Item.id) instead of order_item_id.
+    if normal_codes:
+        gin_stock_q = (
+            db.session.query(
+                Item.item_code.label("item_code"),
+                func.coalesce(func.sum(GinItem.issue_qty), 0).label("total_issued_qty"),
+                func.coalesce(
+                    func.sum(GinItem.issue_qty * GinItem.rate), 0
+                ).label("total_issued_amount"),
+            )
+            .join(GinMaster, GinMaster.id == GinItem.gin_id)
+            .join(Item, Item.id == GinItem.item_id)
+            .filter(
+                GinMaster.project_code == project_code,
+                GinMaster.workflow_status == "Approved",
+                GinItem.order_item_id.is_(None),
+                GinItem.item_id.isnot(None),
+                Item.item_code.in_(normal_codes),
+            )
+        )
+        if item_category:
+            gin_stock_q = gin_stock_q.filter(GinMaster.item_category == item_category)
+
+        for r in gin_stock_q.group_by(Item.item_code).all():
+            key = (r.item_code, None)
+            if key in gin_map:
+                gin_map[key]["total_issued_qty"] += Decimal(str(r.total_issued_qty or 0))
+                gin_map[key]["total_issued_amount"] += Decimal(str(r.total_issued_amount or 0))
+            else:
+                gin_map[key] = {
+                    "total_issued_qty": Decimal(str(r.total_issued_qty or 0)),
+                    "total_issued_amount": Decimal(str(r.total_issued_amount or 0)),
+                }
 
     # ── item master (normal + asset) ─────────────────────────────
     item_map = (
@@ -126,8 +164,8 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
 
         receivedQty = Decimal(str(row.total_received_qty or 0))
         receivedAmt = Decimal(str(row.total_received_amount or 0))
-        issuedQty   = Decimal(str(gin.total_issued_qty or 0)) if gin else Decimal('0')
-        issuedAmt   = Decimal(str(gin.total_issued_amount or 0)) if gin else Decimal('0')
+        issuedQty   = gin["total_issued_qty"] if gin else Decimal('0')
+        issuedAmt   = gin["total_issued_amount"] if gin else Decimal('0')
 
         stockQty    = receivedQty - issuedQty
         stockAmount = receivedAmt - issuedAmt
@@ -380,8 +418,9 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
     from sqlalchemy import func as sqlfunc
 
     # Subquery: latest stock_ledger entry per (item, project, location)
+    # Include reversal entries — their running_qty/running_value reflect the
+    # actual post-cancellation balance after recalculate_running_balances().
     filters = [
-        StockLedger.is_reversal == False,
         StockLedger.project_code == project_code,
     ]
     if as_of_date:

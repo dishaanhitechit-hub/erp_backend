@@ -5,7 +5,10 @@ from app.extensions import db
 from datetime import datetime
 from collections import defaultdict
 from decimal import Decimal
+import logging
 import uuid as _uuid
+
+logger = logging.getLogger(__name__)
 
 from app.models.orderMaster import OrderMaster, OrderItem
 from app.models.grnMaster import GrnMaster, GrnItem
@@ -815,13 +818,18 @@ def approve_grn(grn_id, approved_by=None, comments=None):
 
             db.session.flush()
 
+            from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
+            from app.modules.finance.accounting.posting_engine import post_document
             try:
-                from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
-                from app.modules.finance.accounting.posting_engine import post_document
                 post_grn_stock(grn.id, user_id=approved_by)
+            except Exception as e:
+                logger.error(f"Stock posting failed for GRN {grn.id}: {e}")
+                db.session.rollback()
+                return res(f"Approval failed — stock posting error: {e}", [], 500)
+            try:
                 post_document("grn", grn.id, user_id=approved_by)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Accounting posting failed for GRN {grn.id}: {e}")
 
         grn.updated_by = approved_by
         grn.updated_at = datetime.utcnow()

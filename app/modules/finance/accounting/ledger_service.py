@@ -128,6 +128,7 @@ SOURCE_TYPE_LABELS = {
 SOURCE_DOC_ROUTES = {
     "purchase_bill": "/finance-management/account/purchases/bill",
     "payment_voucher": "/finance-management/account/payment",
+    "bill_payment": "/finance-management/account/payment",
     "sale_bill": "/finance-management/account/sale",
     "sale_receipt_billing": "/finance-management/account/receipt-billing",
     "journal_entry": "/finance-management/account/journal",
@@ -599,7 +600,7 @@ def _build_subgroup_tree(accounts_by_subgroup, all_subgroups_map):
         direct_accounts = sorted(accounts_by_subgroup.get(sg.id, []), key=lambda a: a.get("ccCode", ""))
         child_sgs = children_map.get(sg.id, [])
         child_nodes = [_build_node(c) for c in child_sgs]
-        total = sum(a["net"] for a in direct_accounts) + sum(c["total"] for c in child_nodes)
+        total = sum(a["net"] for a in direct_accounts if not a.get("_informational")) + sum(c["total"] for c in child_nodes)
         node = {
             "type": "subGroup",
             "subGroupId": sg.id,
@@ -741,6 +742,14 @@ def get_profit_loss(params):
                 kw in (grp.group_name or "").lower() for kw in _PL_INCOME_KEYWORDS
             )
 
+        # For income: net = Cr - Dr (positive when credit-heavy = earned)
+        # For expense: net = Cr - Dr (negative when debit-heavy = spent)
+        # We show the natural-side amount: income as positive, expense as positive
+        if is_income_group:
+            side_amount = net           # positive = income earned
+        else:
+            side_amount = -net          # flip sign: positive = expense incurred
+
         row = {
             "type": "account",
             "ccId": cc.id,
@@ -749,7 +758,7 @@ def get_profit_loss(params):
             "plLinked": bool(cc.pl_linked),
             "debit": float(dr_total),
             "credit": float(cr_total),
-            "net": float(abs(net)),
+            "net": float(side_amount),
         }
 
         if is_income_group:
@@ -936,7 +945,7 @@ def get_balance_sheet_report(params):
             grp = bs_groups_map.get(grp_id)
             ungrouped = sorted(sg_accounts.pop(None, []), key=lambda a: a.get("ccCode", ""))
             sg_tree = _build_subgroup_tree(sg_accounts, all_subgroups_map) if sg_accounts else []
-            group_total = sum(a["net"] for a in ungrouped) + sum(n["total"] for n in sg_tree)
+            group_total = sum(a["net"] for a in ungrouped if not a.get("_informational")) + sum(n["total"] for n in sg_tree)
             result.append({
                 "groupId": grp_id,
                 "groupName": grp.group_name if grp else "Ungrouped",
@@ -1175,6 +1184,49 @@ def get_balance_sheet_report(params):
     asset_groups = _build_bs_group_tree(asset_by_group)
     liability_groups = _build_bs_group_tree(liability_by_group)
 
+    # 9. Stock-in-Hand memo — from stock_ledger (not part of double-entry totals)
+    # In direct-expense mode, stock is tracked in the stock ledger but not in
+    # the accounting ledger. This section shows the current stock value from
+    # the stock_ledger so management can see what material is on hand.
+    stock_memo = None
+    from app.modules.finance.accounting.perpetual_inventory_config import PERPETUAL_INVENTORY_ENABLED
+    if not PERPETUAL_INVENTORY_ENABLED:
+        from app.models.stockLedger import StockLedger as SL
+        sl_filters = [SL.project_code == project_code] if project_code else []
+        if as_of_date:
+            sl_filters.append(SL.transaction_date <= as_of_date)
+
+        sl_sub = (
+            db.session.query(
+                SL.item_id,
+                SL.item_code,
+                SL.location_id,
+                func.max(SL.id).label("max_id"),
+            )
+            .filter(*sl_filters)
+            .group_by(SL.item_id, SL.item_code, SL.location_id)
+            .subquery()
+        )
+
+        sl_rows = (
+            db.session.query(
+                func.coalesce(func.sum(SL.running_value), 0).label("total_value"),
+                func.coalesce(func.sum(SL.running_qty), 0).label("total_qty"),
+            )
+            .join(sl_sub, SL.id == sl_sub.c.max_id)
+            .filter(SL.running_qty > 0)
+            .first()
+        )
+
+        total_stock_value = Decimal(str(sl_rows.total_value)) if sl_rows else Decimal("0")
+        if total_stock_value > 0:
+            stock_memo = {
+                "type": "stockMemo",
+                "label": "Stock in Hand (from Stock Ledger)",
+                "value": float(total_stock_value),
+                "_memo": True,
+            }
+
     return {
         "message": "OK",
         "data": {
@@ -1189,6 +1241,7 @@ def get_balance_sheet_report(params):
             "bankLiabilities": bank_liabilities,
             "bankTotal": float(bank_total),
             "plResult": pl_section,
+            "stockMemo": stock_memo,
             "totalAssets": float(total_assets),
             "totalLiabilities": float(total_liabilities),
             "difference": float(total_assets - total_liabilities),

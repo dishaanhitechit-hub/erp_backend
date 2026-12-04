@@ -2,7 +2,12 @@
 Safe historical posting for existing approved documents.
 
 Posts all approved documents to the central accounting ledger in
-dependency order, skipping already-posted and bulk_docket JEs.
+dependency order, skipping already-posted documents.
+
+Petty cash dockets are posted before journal entries so that DCLR
+(Docket Clearing) is credited before bulk_docket JEs debit it.
+Bulk_docket JEs redirect their CC lines to DCLR (expense was already
+booked on the docket) and are posted like any other journal entry.
 """
 
 import logging
@@ -24,11 +29,12 @@ def _table_exists(table_name):
 # Posting order: liabilities/receivables first, then settlements
 # (source_type, model_name, table_name, status_col, date_col, doc_no_col)
 _POSTING_ORDER = [
+    # Dockets first — their DCLR Cr must exist before bulk_docket JEs debit it
+    ("petty_cash_docket", "PettyCashDocketVoucher", "petty_cash_docket_voucher", "workflow_status", "voucher_date", "voucher_no"),
     ("journal_entry", "JournalEntryMaster", "journal_entry_master", "workflow_status", "entry_date", "voucher_no"),
     ("purchase_bill", "PurchaseBillMaster", "purchase_bill_master", "workflow_status", "processing_date", "purchase_bill_no"),
     ("sale_bill", "SaleBillMaster", "sale_bill_master", "workflow_status", "invoice_date", "sale_bill_no"),
     ("payment_voucher", "PaymentVoucherMaster", "payment_voucher_master", "workflow_status", "payment_date", "payment_vouch_no"),
-    ("petty_cash_docket", "PettyCashDocketVoucher", "petty_cash_docket_voucher", "workflow_status", "voucher_date", "voucher_no"),
     ("bill_payment", "BillPaymentReceiptMaster", "bill_payment_receipt_master", "workflow_status", "payment_date", "receipt_no"),
     ("advance_adjustment", "AdvanceAdjustmentMaster", "advance_adjustment_master", "workflow_status", "adjustment_date", "adjustment_no"),
     ("sale_receipt_billing", "SaleReceiptBillingMaster", "sale_receipt_billing", "workflow_status", "srb_date", "srb_no"),
@@ -188,11 +194,13 @@ def run_historical_posting(user_id, options=None):
                             post_grn_stock(doc.id, user_id=user_id)
                         else:
                             post_gin_stock(doc.id, user_id=user_id)
-                    except Exception:
-                        pass
-                    # GRN/GIN have no GL entries — stock ledger is their only posting.
-                    posted_count += 1
-                    continue
+                    except Exception as stock_ex:
+                        error_list.append({
+                            "id": doc.id, "docNo": doc_no, "project": project,
+                            "error": f"Stock posting failed: {stock_ex}",
+                        })
+                    # GRN/GIN may also have GL entries in perpetual mode —
+                    # fall through to post_document() instead of skipping.
 
                 existing = AccountingLedger.query.filter_by(
                     source_type=source_type,
@@ -218,7 +226,15 @@ def run_historical_posting(user_id, options=None):
 
                 if result is None:
                     sp.rollback()
-                    warning_list.append({"id": doc.id, "docNo": doc_no, "project": project, "reason": "Cannot post — no vendor/bank account linked or zero amount"})
+                    if source_type in ("grn", "gin"):
+                        # GRN/GIN may legitimately have no GL entries (legacy mode)
+                        # but their stock was already posted above — count as success.
+                        posted_count += 1
+                    elif source_type == "sale_certified_bill":
+                        # Certified bills have no GL posting (approval step only).
+                        posted_count += 1
+                    else:
+                        warning_list.append({"id": doc.id, "docNo": doc_no, "project": project, "reason": "Cannot post — no vendor/bank account linked or zero amount"})
                 else:
                     sp.commit()
                     posted_count += 1

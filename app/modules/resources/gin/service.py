@@ -461,6 +461,10 @@ def create_gin(data, user_id, files=None):
         order_id_val = data.get("orderId") or None
         vendor_id_val = data.get("vendorId") or None
 
+        VENDOR_REQUIRED_CATEGORIES = {"Return_to_Vendor", "Chargeable_to_Vendor"}
+        if issue_category in VENDOR_REQUIRED_CATEGORIES and not vendor_id_val:
+            return res(f"Vendor is required for {issue_category} GIN", [], 400)
+
         gin = GinMaster(
             gin_no=gin_no,
             gin_uuid=new_uuid,

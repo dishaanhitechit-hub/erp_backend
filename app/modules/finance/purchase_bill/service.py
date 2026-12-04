@@ -407,6 +407,9 @@ def get_available_brrs(data):
         if not vendor_id or not project_code:
             return res("vendorId and projectCode required", [], 400)
 
+        # Categories that should NOT enter the PB flow (no vendor payable)
+        _NO_PB_CATEGORIES = {"Site_Transfer_Order", "Customer_Supply_Order"}
+
         # Start directly from BRB — if a BRR has no Approved BRBs it simply won't appear.
         # Join BRR only to enforce vendor/project/status constraints.
         brb_agg = (
@@ -421,6 +424,7 @@ def get_available_brrs(data):
                 BrrMaster.vendor_id       == int(vendor_id),
                 BrrMaster.project_code    == project_code,
                 BrrMaster.workflow_status == "Approved",
+                ~BrrMaster.order_category.in_(_NO_PB_CATEGORIES),
             )
             .group_by(BrbMaster.brr_id)
             .all()
@@ -633,6 +637,15 @@ def create_purchase_bill(data, user_id):
         brr = BrrMaster.query.filter_by(id=int(brr_id), project_code=project_code).first()
         if not brr:
             return res(f"BRR {brr_id} not found", [], 404)
+
+        # Block non-billable categories from PB creation
+        _NO_PB_CATEGORIES = {"Site_Transfer_Order", "Customer_Supply_Order"}
+        if (brr.order_category or "").strip() in _NO_PB_CATEGORIES:
+            return res(
+                f"Cannot create Purchase Bill for {brr.order_category} — "
+                "no vendor payable for this category",
+                [], 400,
+            )
 
         vendor_id = data.get("vendorId") or brr.vendor_id
 
