@@ -39,7 +39,7 @@ def api_create():
 @jwt_required()
 @page_permission("recruitment", "EDIT")
 def api_update(member_id):
-    return update_member(member_id, request.get_json() or {})
+    return update_member(member_id, request.get_json() or {}, user_id=int(get_jwt_identity()))
 
 
 @gang_tracker_bp.route("/<int:member_id>", methods=["DELETE"])

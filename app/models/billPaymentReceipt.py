@@ -67,6 +67,8 @@ class BillPaymentReceiptMaster(db.Model):
     # Workflow
     workflow_status = db.Column(db.String(30), default="Draft")
     status          = db.Column(db.String(30), default="Active")
+    # status of the latest bank payout (app/models/bankPayout.py), for list screens
+    payout_status   = db.Column(db.String(30), nullable=True)
     current_level   = db.Column(db.Integer,   default=0)
     locked          = db.Column(db.Boolean,   default=False)
 

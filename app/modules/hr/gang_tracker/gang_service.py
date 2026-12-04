@@ -7,7 +7,7 @@ from datetime import datetime
 
 from app.extensions import db
 from app.response import res
-from app.models.gang_tracker import LabourGang, GangMember, GangMobilization, GANG_STATUSES
+from app.models.gang_tracker import LabourGang, GangMember, GangMobilization, GANG_STATUSES, canonical_trade
 
 
 def _clean(v, n=None):
@@ -61,10 +61,12 @@ def apply_gang_fields(g, data, partial=True):
         name = _clean(data.get("leaderName"), 200)
         if name:
             g.leader_name = name
-    for key, attr, n in (("leaderPhone", "leader_phone", 20), ("trade", "trade", 100),
+    for key, attr, n in (("leaderPhone", "leader_phone", 20),
                          ("contractor", "contractor", 200), ("originState", "origin_state", 100)):
         if has(key):
             setattr(g, attr, _clean(data.get(key), n))
+    if has("trade"):
+        g.trade = canonical_trade(data.get("trade"))
     if has("strength"):
         g.strength = _int_or_none(data.get("strength"), "Gang strength")
     if has("status"):
@@ -239,3 +241,22 @@ def mobilization_by_member():
         if status:
             s["statuses"].append(status)
     return out
+
+
+def sync_member_gang(member, user_id=None):
+    """Member marked Active gang → make sure they have a gang (created if needed), status Active and
+    strength = what they can provide. Marked Inactive → their gang(s) go Inactive. Nothing is deleted."""
+    gangs = LabourGang.query.filter_by(member_id=member.id).order_by(LabourGang.id).all()
+    if member.gang_active:
+        if not gangs:
+            g = resolve_gang({"memberId": member.id}, {}, user_id=user_id)
+            gangs = [g]
+        for g in gangs:
+            g.status = "Active"
+        if member.capacity is not None:
+            gangs[0].strength = member.capacity
+        if member.skill and not gangs[0].trade:
+            gangs[0].trade = member.skill
+    else:
+        for g in gangs:
+            g.status = "Inactive"

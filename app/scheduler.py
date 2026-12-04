@@ -211,6 +211,35 @@ def _add_journal_recurring_job(scheduler, app, tz):
     )
 
 
+def _bank_payout_poll():
+    from app.modules.finance.bank_api.payout_service import poll_open_payouts
+    n = poll_open_payouts()
+    if n:
+        logger.info("bank payouts: %s checked with the bank", n)
+
+
+def _bank_statement_auto_fetch():
+    from app.modules.finance.bank_api.statement_service import auto_fetch_all
+    auto_fetch_all()
+
+
+def _add_bank_api_jobs(scheduler, app):
+    """ICICI Corporate API: only when it is set up (ICICI_CIB_ENV)."""
+    if not (os.getenv("ICICI_CIB_ENV") or "").strip():
+        return
+    scheduler.add_job(
+        func=_single_run, args=[app, "bank_payout_poll", _bank_payout_poll, 15 * 60],
+        trigger="interval", minutes=10, id="bank_payout_poll", replace_existing=True,
+        max_instances=1, coalesce=True,
+    )
+    if (os.getenv("ICICI_CIB_STATEMENT_AUTO") or "").strip() == "1":
+        scheduler.add_job(
+            func=_single_run, args=[app, "bank_statement_auto_fetch", _bank_statement_auto_fetch, 30 * 60],
+            trigger="interval", hours=1, id="bank_statement_auto_fetch", replace_existing=True,
+            max_instances=1, coalesce=True,
+        )
+
+
 def _purge_runtime_store():
     from app.utils import runtime_store
     deleted = runtime_store.purge_expired()
@@ -252,6 +281,7 @@ def init_scheduler(app, force=False):
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
         _add_journal_recurring_job(scheduler, app, tz)
+        _add_bank_api_jobs(scheduler, app)
         scheduler.add_job(
             func=_single_run, args=[app, "runtime_store_purge", _purge_runtime_store, 15 * 60],
             trigger="interval", hours=1, id="runtime_store_purge", replace_existing=True,

@@ -426,6 +426,7 @@ def get_accounts(user_id):
                 "bankName": a.bank_name, "accountNo": a.bank_account_number,
                 "sites": sites,
                 "canImport": _can_account(user_id, a.id, "EDIT"),
+                "cibEnabled": bool(a.cib_enabled),      # ICICI Corporate API: statement can be fetched
             })
         return res("Accounts fetched", out, 200)
     except Exception as e:
@@ -1211,6 +1212,17 @@ def sync_contra_lines(entry, lines_data, user_id, note="Changed on edit"):
     for link in _doc_links(entry):                       # amounts may have changed on rows not touched
         if link.transaction is not None and link.transaction.bank_account_id not in touched:
             reserve_line(link.transaction_id, entry, user_id)
+    set_contra_date(entry)
+
+
+def set_contra_date(entry):
+    """A contra mapped to statement line(s) is dated on the bank date (the earliest line, when the
+    transfer sits on both banks' statements) — that is also the date it posts to accounts."""
+    dates = [l.transaction.transaction_date for l in _doc_links(entry)
+             if l.transaction is not None and l.transaction.transaction_date]
+    if dates and entry.entry_date != min(dates):
+        entry.entry_date = min(dates)
+    return entry.entry_date
 
 
 def contra_line_payloads(entry):

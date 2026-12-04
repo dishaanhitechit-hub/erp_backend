@@ -9,7 +9,7 @@ from datetime import date, datetime
 from app.extensions import db
 from app.response import res
 from app.models.gang_tracker import (
-    GangMember, GangThread, GangThreadEntry, THREAD_STATUSES, CLOSED_STATUSES,
+    GangMember, GangThread, GangThreadEntry, THREAD_STATUSES, CLOSED_STATUSES, canonical_trade,
 )
 
 
@@ -41,8 +41,8 @@ def _resolve_person(raw, user_id=None):
     m = GangMember.query.filter(db.func.lower(GangMember.name) == name.lower()).order_by(GangMember.id).first()
     if m:
         return m
-    m = GangMember(name=name, mobile=(raw.get("mobile") or "").strip() or None, skill=raw.get("skill") or None,
-                   status="Talking", created_by=user_id)
+    m = GangMember(name=name, mobile=(raw.get("mobile") or "").strip() or None, skill=canonical_trade(raw.get("skill")),
+                   status="Interested", created_by=user_id)
     db.session.add(m)
     db.session.flush()
     return m

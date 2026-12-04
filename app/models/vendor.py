@@ -151,6 +151,14 @@ class Vendor(db.Model):
         nullable=True
     )
 
+    # UPI ID (VPA) for bank payouts by UPI — not used until ICICI enables UPI payouts
+    upi_id = db.Column(db.String(100), nullable=True)
+
+    # Set automatically whenever the account number / IFSC / UPI ID changes (see the
+    # listener at the end of this file). Bank payouts to this vendor are held for a while
+    # after a change — the usual fraud path is "change the vendor's account, then pay".
+    bank_details_changed_at = db.Column(db.DateTime, nullable=True)
+
 
     # =====================================
     # RELATIONSHIP
@@ -258,3 +266,21 @@ class Vendor(db.Model):
 
     def __repr__(self):
         return f"<Vendor {self.ledger_code} - {self.ledger_name}>"
+
+
+# ── keep Vendor.bank_details_changed_at in step with every write path ────────────
+_BANK_FIELDS = ("bank_account_number", "ifsc_code", "upi_id")
+
+
+@db.event.listens_for(Vendor, "before_update")
+def _stamp_bank_details_change(mapper, connection, target):
+    from sqlalchemy import inspect as _inspect
+    state = _inspect(target)
+    for name in _BANK_FIELDS:
+        hist = state.attrs[name].history
+        if hist.has_changes():
+            old = (hist.deleted[0] if hist.deleted else None) or ""
+            new = getattr(target, name) or ""
+            if str(old).strip().upper() != str(new).strip().upper():
+                target.bank_details_changed_at = datetime.utcnow()
+                return

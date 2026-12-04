@@ -3,9 +3,43 @@ from app.extensions import db
 from datetime import datetime
 
 
-# What a gang member is to us right now. Where their gang is (mobilising / deployed)
-# is worked out from Gang Mobilization, not stored here.
-MEMBER_STATUSES = ("Interested", "Talking", "Inactive")
+# Linked status: is the gang leader interested in working with us. Where their gang is
+# (mobilising / deployed) is worked out from Gang Mobilization, not stored here.
+MEMBER_STATUSES = ("Interested", "Not interested")
+# older values still accepted (bulk upload, old clients) and mapped on save
+_LEGACY_STATUS = {"talking": "Interested", "inactive": "Not interested", "not-interested": "Not interested"}
+
+# Communication status: where the talk with an active gang leader stands
+COMM_STATUSES = ("Talk scheduled", "Yet to be confirmed", "Plan for site visit", "Plan for office discussion")
+
+
+def linked_status(v):
+    """'interested' / 'NOT INTERESTED' / old 'Talking' … → one of MEMBER_STATUSES; '' → None; unknown → ValueError."""
+    s = " ".join(str(v or "").split()).lower()
+    if not s:
+        return None
+    for st in MEMBER_STATUSES:
+        if s == st.lower():
+            return st
+    if s in _LEGACY_STATUS:
+        return _LEGACY_STATUS[s]
+    raise ValueError(f"Linked status must be one of: {', '.join(MEMBER_STATUSES)}")
+
+
+def comm_status(v):
+    s = " ".join(str(v or "").split()).lower()
+    if not s:
+        return None
+    for st in COMM_STATUSES:
+        if s == st.lower():
+            return st
+    raise ValueError(f"Communication status must be one of: {', '.join(COMM_STATUSES)}")
+
+
+def trade_case(v):
+    """Trades are kept as typed but in one case: first letter capital, the rest small ("tile FIXER" → "Tile fixer")."""
+    s = " ".join(str(v or "").split())[:100]
+    return (s[:1].upper() + s[1:].lower()) or None
 
 
 class GangMember(db.Model):
@@ -19,10 +53,14 @@ class GangMember(db.Model):
     mobile   = db.Column(db.String(20), nullable=True)   # optional: names auto-registered from conversations may have no number yet
     whatsapp = db.Column(db.String(20), nullable=True)
     location = db.Column(db.String(200), nullable=True)
-    status   = db.Column(db.String(30), default="Interested")  # Interested / Talking / Inactive (MEMBER_STATUSES)
+    status   = db.Column(db.String(30), default="Interested")  # linked status: Interested / Not interested (MEMBER_STATUSES)
+    comm_status = db.Column(db.String(40), nullable=True)      # communication status (COMM_STATUSES)
     site     = db.Column(db.String(200), nullable=True)        # current site / project
     followup_date = db.Column(db.Date, nullable=True)
     notes    = db.Column(db.Text, nullable=True)
+    # Active gang: this member's gang is ready to be used → listed on Active Gangs (gang created on the fly)
+    gang_active = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    capacity    = db.Column(db.Integer, nullable=True)   # no. of people they can provide
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -43,9 +81,12 @@ class GangMember(db.Model):
             "whatsapp":     self.whatsapp,
             "location":     self.location,
             "status":       self.status,
+            "commStatus":   self.comm_status,
             "site":         self.site,
             "followup":     self.followup_date.isoformat() if self.followup_date else None,
             "notes":        self.notes,
+            "gangActive":   bool(self.gang_active),
+            "capacity":     self.capacity,
             "log": [l.to_dict() for l in self.logs],
             "last_log":     last_log.to_dict() if last_log else None,
             "created_at":   self.created_at.isoformat() if self.created_at else None,
@@ -248,6 +289,7 @@ class LabourGang(db.Model):
             "strength": self.strength,
             "status": self.status,
             "remarks": self.remarks,
+            "memberActive": bool(self.member and self.member.gang_active),
             "mobilizations": st.get("count", 0),
             "sites": st.get("sites", []),
             "planned": st.get("planned", 0),
@@ -499,3 +541,41 @@ class GangMobilizationHistory(db.Model):
             "by": self.changed_by_user.username if self.changed_by_user else None,
             "ts": created_ts(self.changed_at),
         }
+
+
+# ── one spelling per trade ────────────────────────────────────────────────────
+# The trade chips the Gang Tracker form always shows; their spelling wins over anything typed.
+FIXED_TRADES = ("Electrician", "Plumber", "Welder", "Mason", "Carpenter", "Painter",
+                "Helper", "Supervisor", "Driver", "Fitter", "Scaffolder")
+
+
+def trade_key(v):
+    """Same-trade key: case, spaces/punctuation, doubled letters and a plural 's' do not count,
+    so "Unskil" / "UNSKILL" / "un-skills" are one trade, but "Painter" and "Pointer" are not."""
+    import re
+    s = re.sub(r"[^0-9a-z]", "", str(v or "").lower())
+    s = re.sub(r"(.)\1+", r"\1", s)
+    if len(s) > 3 and s.endswith("s"):
+        s = s[:-1]
+    return s
+
+
+def known_trades():
+    """Every trade spelling in use: the fixed list, gang leaders, gangs, requirements, mobilizations."""
+    seen = list(FIXED_TRADES)
+    for col in (GangMember.skill, LabourGang.trade, MobRequirement.skill, GangMobilization.skill):
+        seen += [r[0] for r in db.session.query(col).filter(col.isnot(None)).distinct()]
+    return seen
+
+
+def canonical_trade(v, known=None):
+    """The spelling to save for a typed trade: an existing trade with the same key if there is one
+    (fixed list first), else the typed text with the first letter capital (trade_case)."""
+    t = trade_case(v)
+    if not t:
+        return None
+    k = trade_key(t)
+    for s in (known if known is not None else known_trades()):
+        if s and trade_key(s) == k:
+            return trade_case(s) if s not in FIXED_TRADES else s
+    return t

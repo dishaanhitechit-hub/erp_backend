@@ -274,6 +274,9 @@ def create_app():
     app.register_blueprint(petty_cash_docket_voucher_bp, url_prefix="/finance/petty-cash/docket-voucher")
     from .modules.finance.bank_statement.routes import bank_statement_bp
     app.register_blueprint(bank_statement_bp, url_prefix="/finance/bank-statement")
+    from .modules.finance.bank_api.routes import bank_api_bp
+    app.register_blueprint(bank_api_bp, url_prefix="/finance/bank-api")
+    from .models import bankPayout  # noqa — registers BankPayout, BankApiLog with Alembic
 
     from .modules.issue_tracker.routes import issue_tracker_bp
     app.register_blueprint(issue_tracker_bp, url_prefix="/issue-tracker")
