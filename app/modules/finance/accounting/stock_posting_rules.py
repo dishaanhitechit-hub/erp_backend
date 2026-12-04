@@ -161,6 +161,7 @@ def post_grn_accounting(source_id):
 
         rate = Decimal("0")
         item_code = item.item_code
+        item_name = item.item.item_name if item.item else None
         oi = oi_map.get(item.order_item_id)
         if oi:
             rate = _d(oi.rate)
@@ -171,6 +172,7 @@ def post_grn_accounting(source_id):
         if amt <= 0:
             continue
 
+        item_label = f"{item_code} {item_name}" if item_name else (item_code or "")
         lines.append({
             "account_type": "CC",
             "cc_id": sih_cc_id,
@@ -179,7 +181,7 @@ def post_grn_accounting(source_id):
             "project_code": grn.project_code,
             "cost_centre_code": sih_cc_code,
             "source_line_id": item.id,
-            "narration": f"GRN stock-in: {item_code or ''} qty={qty}",
+            "narration": f"GRN stock-in: {item_label} qty={qty}",
         })
         total += amt
 
@@ -291,12 +293,15 @@ def post_gin_accounting(source_id):
             resolved_item_id = item.item_id
             it_obj = item_map.get(item.item_id)
             item_code = it_obj.item_code if it_obj else None
+            item_name = it_obj.item_name if it_obj else None
         elif item.order_item_id:
             resolved_item_id = item.order_item_id
             oi = oi_map.get(item.order_item_id)
             item_code = oi.item_code if oi else None
+            item_name = None
         else:
             continue
+        item_label = f"{item_code} {item_name}" if item_name else (item_code or "")
 
         rate = get_gin_item_rate(
             item_id=resolved_item_id,
@@ -322,7 +327,7 @@ def post_gin_accounting(source_id):
                     "project_code": gin.project_code,
                     "cost_centre_code": cc_code,
                     "source_line_id": item.id,
-                    "narration": f"Stock returned to vendor: {item_code or ''} qty={qty}",
+                    "narration": f"Stock returned to vendor: {item_label} qty={qty}",
                 })
                 vendor_total += amt
             # else: no GL in legacy mode
@@ -336,7 +341,7 @@ def post_gin_accounting(source_id):
                 "project_code": gin.project_code,
                 "cost_centre_code": sih_cc_code,
                 "source_line_id": item.id,
-                "narration": f"Stock returned to vendor: {item_code or ''} qty={qty}",
+                "narration": f"Stock returned to vendor: {item_label} qty={qty}",
             })
             vendor_total += amt
         elif category in GIN_EXPENSE_CATEGORIES or not category:
@@ -350,7 +355,7 @@ def post_gin_accounting(source_id):
                 "project_code": gin.project_code,
                 "cost_centre_code": cc_code,
                 "source_line_id": item.id,
-                "narration": f"GIN expense: {item_code or ''} qty={qty}",
+                "narration": f"GIN expense: {item_label} qty={qty}",
             })
             lines.append({
                 "account_type": "CC",
@@ -360,7 +365,7 @@ def post_gin_accounting(source_id):
                 "project_code": gin.project_code,
                 "cost_centre_code": sih_cc_code,
                 "source_line_id": item.id,
-                "narration": f"Stock issued: {item_code or ''} qty={qty}",
+                "narration": f"Stock issued: {item_label} qty={qty}",
             })
         else:
             # Returnable_Inventory, Loan_to_Others: BS-to-BS movement
@@ -373,7 +378,7 @@ def post_gin_accounting(source_id):
                 "project_code": gin.project_code,
                 "cost_centre_code": cc_code,
                 "source_line_id": item.id,
-                "narration": f"GIN {category}: {item_code or ''} qty={qty}",
+                "narration": f"GIN {category}: {item_label} qty={qty}",
             })
             lines.append({
                 "account_type": "CC",
@@ -383,7 +388,7 @@ def post_gin_accounting(source_id):
                 "project_code": gin.project_code,
                 "cost_centre_code": sih_cc_code,
                 "source_line_id": item.id,
-                "narration": f"Stock issued ({category}): {item_code or ''} qty={qty}",
+                "narration": f"Stock issued ({category}): {item_label} qty={qty}",
             })
 
     # Vendor return: aggregate Dr Vendor line

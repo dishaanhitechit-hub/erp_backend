@@ -128,6 +128,7 @@ SOURCE_TYPE_LABELS = {
 SOURCE_DOC_ROUTES = {
     "purchase_bill": "/finance-management/account/purchases/bill",
     "payment_voucher": "/finance-management/account/payment",
+    "bill_payment": "/finance-management/account/payment",
     "sale_bill": "/finance-management/account/sale",
     "sale_receipt_billing": "/finance-management/account/receipt-billing",
     "journal_entry": "/finance-management/account/journal",
