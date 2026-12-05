@@ -204,6 +204,10 @@ def create_app():
     app.register_blueprint(budget_bp, url_prefix="/project-mgmt/contract/budget")
     from .models import budget  # noqa — registers BudgetMaster, BudgetItem, BudgetItemCCCode with Alembic
 
+    from .modules.project_mgmt.planning.routes import planning_bp
+    app.register_blueprint(planning_bp, url_prefix="/project-mgmt/planning")
+    from .models import planning  # noqa — registers L1 / Monthly / Micro / Progress / Promise tables
+
     from .modules.finance.sale_bill.routes import sale_bill_bp
     app.register_blueprint(sale_bill_bp, url_prefix="/finance/sale-bill")
 

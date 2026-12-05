@@ -70,6 +70,8 @@ BULK_MODULES = {
     "contract_budget":      {"label": "Contract Budget",            "prefix": "/project-mgmt/contract/budget"},
     "uncertain_allocation": {"label": "Uncertain Allocation",       "prefix": "/project-mgmt/uncertain-allocation"},
     "dpr":                  {"label": "Daily Progress Report",      "prefix": "/project-mgmt/dpr"},
+    "l1_schedule":          {"label": "L1 Schedule",                "prefix": "/project-mgmt/planning/l1"},
+    "monthly_plan":         {"label": "Monthly Plan",               "prefix": "/project-mgmt/planning/monthly"},
     "drawing_register":     {"label": "Drawing Register",           "prefix": "/project-mgmt/register/drawing-register"},
     "concrete_registry":    {"label": "Concrete Register",          "prefix": "/project-mgmt/register/concrete-registry"},
     "hindrance_register":   {"label": "Hindrance Register",         "prefix": "/project-mgmt/register/hindrance-register"},

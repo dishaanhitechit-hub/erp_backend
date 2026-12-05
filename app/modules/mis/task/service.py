@@ -19,7 +19,8 @@ from sqlalchemy import or_, func
 from app.extensions import db
 from app.response import res
 from app.models.misTask import (
-    MisTask, MisActivity, MisTaskReopenRequest, TASK_STATUSES, OPEN_STATUSES, TASK_PRIORITIES, DEFAULT_PRIORITY,
+    MisTask, MisActivity, MisTaskReopenRequest, MisTaskMember, TASK_STATUSES, OPEN_STATUSES, TASK_PRIORITIES,
+    DEFAULT_PRIORITY,
 )
 from app.models.user import User
 from app.models.project import Project
@@ -121,7 +122,19 @@ def _covers(scope, task):
 def _can(task, user_id, action):
     if user_id in (task.owner_user_id, task.created_by):
         return True
+    if action == "VIEW" and task.is_team and _member_row(task, user_id) is not None:
+        return True                                  # team members see the whole task + chain
     return _covers(_scope(user_id, action), task)
+
+
+def _member_row(task, user_id):
+    return MisTaskMember.query.filter_by(task_id=task.id, user_id=user_id, is_removed=False).first()
+
+
+def _member_task_ids(user_id):
+    """Sub-query: team tasks where `user_id` is a (not removed) member."""
+    return db.session.query(MisTaskMember.task_id).filter(
+        MisTaskMember.user_id == user_id, MisTaskMember.is_removed.is_(False))
 
 
 def _can_assign_to(user_id, target_id, project):
@@ -342,10 +355,16 @@ def _notify_assigned(task, assigner_id):
 
 def _scoped_query(user_id, scope_name, project_code=None):
     q = MisTask.query.filter(MisTask.is_deleted.is_(False), MisTask.work_item_type == "Task")
-    if scope_name == "mine":
-        q = q.filter(MisTask.owner_user_id == user_id)
-    elif scope_name == "my_all":                         # my tasks + tasks I gave to others
-        q = q.filter(or_(MisTask.owner_user_id == user_id, MisTask.created_by == user_id))
+    if scope_name == "mine":                             # my own (non-team) tasks — mobile + My Profile
+        q = q.filter(MisTask.owner_user_id == user_id, MisTask.is_team.is_(False))
+    elif scope_name == "my_all":                         # everything I am in: mine, given by me, my teams
+        q = q.filter(or_(MisTask.owner_user_id == user_id, MisTask.created_by == user_id,
+                         MisTask.id.in_(_member_task_ids(user_id))))
+    elif scope_name == "self":                           # only tasks I created (not team tasks)
+        q = q.filter(MisTask.created_by == user_id, MisTask.is_team.is_(False))
+    elif scope_name == "team_task":                      # team tasks I created or am a member of
+        q = q.filter(MisTask.is_team.is_(True), or_(MisTask.created_by == user_id,
+                                                     MisTask.id.in_(_member_task_ids(user_id))))
     elif scope_name == "assigned_by_me":
         q = q.filter(MisTask.created_by == user_id, MisTask.owner_user_id != user_id)
     elif scope_name in ("team", "all"):
@@ -353,14 +372,15 @@ def _scoped_query(user_id, scope_name, project_code=None):
         if scope is not None:
             if not scope["users"] and not scope["projects"]:
                 raise _Err("You do not have permission to view other users' tasks", 403)
-            conds = [MisTask.owner_user_id == user_id, MisTask.created_by == user_id]
+            conds = [MisTask.owner_user_id == user_id, MisTask.created_by == user_id,
+                     MisTask.id.in_(_member_task_ids(user_id))]
             if scope["users"]:
                 conds.append(MisTask.owner_user_id.in_(scope["users"]))
             if scope["projects"]:
                 conds.append(MisTask.project_id.in_(scope["projects"]))
             q = q.filter(or_(*conds))
     else:
-        raise _Err("scope must be mine, my_all, assigned_by_me, team or all")
+        raise _Err("scope must be mine, my_all, self, team_task, assigned_by_me, team or all")
 
     if project_code:
         if project_code.lower() == "company":
@@ -413,7 +433,7 @@ def list_tasks(args, user_id):
             .offset((page - 1) * per_page).limit(per_page).all())
     set_pagination(total, page, per_page)  # standard top-level "pagination"
     return res("ok", {
-        "items": _with_reopen_flags([t.to_dict(today) for t in rows]),
+        "items": _with_team_summary(_with_reopen_flags([t.to_dict(today) for t in rows]), user_id),
         "total": total, "page": page, "perPage": per_page,
     })
 
@@ -429,7 +449,12 @@ def get_task(task_id, user_id):
     out = t.to_dict()
     out["activity"] = [a.to_dict() for a in acts]
     out["canEdit"] = _can(t, user_id, "EDIT") and not t.is_locked
-    out["canStart"] = _can(t, user_id, "EDIT") and t.status == "To Do"
+    out["canStart"] = _can(t, user_id, "EDIT") and t.status == "To Do" and not t.is_team
+    if t.is_team:
+        members = (t.members.filter_by(is_removed=False).order_by(MisTaskMember.id.asc()).all())
+        out["members"] = [m.to_dict() for m in members]
+        out["myPartId"] = next((m.id for m in members if m.user_id == user_id), None)
+        out["canManageTeam"] = out["canEdit"] and t.status != "Cancelled"
     reqs = (MisTaskReopenRequest.query.filter_by(task_id=t.id)
             .order_by(MisTaskReopenRequest.created_at.desc(), MisTaskReopenRequest.id.desc()).all())
     pending = next((r for r in reqs if r.status == "Pending"), None)
@@ -453,7 +478,9 @@ def get_task_by_uuid(task_uuid, user_id):
 def create_task(data, user_id):
     user_id = _uid(user_id)
     project = _project(data.get("projectCode"))
-    owner_id = data.get("ownerUserId") or user_id
+    is_team = bool(data.get("isTeam"))
+    team = _parse_members(data.get("members"), user_id) if is_team else []
+    owner_id = user_id if is_team else (data.get("ownerUserId") or user_id)
     try:
         owner_id = int(owner_id)
     except (TypeError, ValueError):
@@ -464,7 +491,7 @@ def create_task(data, user_id):
     if not _can_assign_to(user_id, owner_id, project):
         raise _Err("You can only assign tasks to users you manage in this project", 403)
 
-    t = MisTask(owner_user_id=owner_id, created_by=user_id,
+    t = MisTask(owner_user_id=owner_id, created_by=user_id, is_team=is_team,
                 project_id=project.id if project else None,
                 priority=data.get("priority") or DEFAULT_PRIORITY, status="To Do")
     if "title" not in data:
@@ -479,11 +506,15 @@ def create_task(data, user_id):
     _log(t.id, user_id, "CREATED", new=t.title)
     if owner_id != user_id:
         _log(t.id, user_id, "ASSIGNED", new=owner.username)
+    added = _add_members(t, team, user_id)
     db.session.commit()
 
     if owner_id != user_id:
         _notify_assigned(t, user_id)
-    return res("Task created", t.to_dict(), 201)
+    for m in added:
+        if m.user_id != user_id:
+            _notify_user(m.user_id, t, "Team task – your part", user_id, "TEAM_MEMBER_ADDED")
+    return res("Team task created" if is_team else "Task created", t.to_dict(), 201)
 
 
 @_wrap
@@ -493,6 +524,11 @@ def update_task(task_id, data, user_id):
     if not _can(t, user_id, "EDIT"):
         raise _Err("You do not have permission to edit this task", 403)
     _require_unlocked(t)
+
+    if t.is_team and data.get("status"):
+        raise _Err("A team task follows its members' parts — use Close to finish it early")
+    if t.is_team:
+        data = {k: v for k, v in data.items() if k != "ownerUserId"}
 
     changes = []
     before = {k: getattr(t, k) for k in ("title", "priority", "due_date")}
@@ -554,6 +590,8 @@ def change_status(task_id, data, user_id):
         raise _Err("You do not have permission to change this task", 403)
     if not data.get("status"):
         raise _Err("status is required")
+    if t.is_team:
+        return _team_set_status(t, user_id, data["status"], (data.get("comment") or "").strip() or None)
     old = _set_status(t, data["status"])
     if old:
         _log(t.id, user_id, "STATUS", old=old, new=t.status, comment=data.get("comment") or None)
@@ -637,6 +675,11 @@ def assignable_users(args, user_id):
     """Users the caller may assign a task to (optionally within a project)."""
     user_id = _uid(user_id)
     project = _project(args.get("projectCode"))
+    if args.get("purpose") == "team":
+        # team members: anyone active in the company
+        users = (User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
+                 .order_by(User.username.asc()).all())
+        return res("ok", [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in users])
     if args.get("purpose") == "handover":
         # handover is informational: anyone active in the project (or anyone, for company tasks)
         q = User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
@@ -683,6 +726,8 @@ def start_task(task_id, user_id):
     t = _get_task(task_id)
     if not _can(t, user_id, "EDIT"):
         raise _Err("You do not have permission to start this task", 403)
+    if t.is_team:
+        raise _Err("In a team task each member starts their own part")
     if t.status == "In Progress":
         return res("Already running", t.to_dict())
     old = _set_status(t, "In Progress")
@@ -728,7 +773,7 @@ def _reopen(task, user_id):
     """Unlock a Done task: back to In Progress, clock resumes, counted as rework (quality)."""
     task.status = "In Progress"
     task.completed_at = None
-    task.run_started_at = datetime.utcnow()
+    task.run_started_at = None if task.is_team else datetime.utcnow()   # team: no task clock
     task.reopen_count = (task.reopen_count or 0) + 1
 
 
@@ -847,3 +892,256 @@ def reopen_direct(task_id, data, user_id):
     if t.owner_user_id != user_id:
         _notify_user(t.owner_user_id, t, "Reopened", user_id, "REOPENED")
     return res("Task reopened", t.to_dict())
+
+
+# ─────────────────────────────── team tasks ────────────────────────────
+# A Team Task belongs to its creator (owner = creator). Members (any active user) each have
+# their own part: Pending → In Progress → Done (with a note). The task's status follows:
+# no part started → To Do · some started → In Progress · every part Done → Done (locked).
+# The creator (or a manager with EDIT) adds / removes members, sends a Done part back,
+# or closes the task early (open parts → Closed). Every step lands in mis_activity — the chain.
+
+def _parse_members(raw, creator_id):
+    if not isinstance(raw, list) or not raw:
+        raise _Err("Add at least one team member")
+    out, seen = [], set()
+    for i, m in enumerate(raw, 1):
+        if not isinstance(m, dict):
+            raise _Err(f"Member {i}: invalid")
+        try:
+            uid = int(m.get("userId"))
+        except (TypeError, ValueError):
+            raise _Err(f"Member {i}: pick a user")
+        if uid in seen:
+            raise _Err(f"Member {i}: added twice")
+        seen.add(uid)
+        u = User.query.get(uid)
+        if not u or u.is_active is False:
+            raise _Err(f"Member {i}: user not found or inactive", 404)
+        part = (m.get("part") or "").strip()[:2000] or None
+        out.append((u, part))
+    return out
+
+
+def _add_members(task, members, actor_id):
+    added = []
+    for u, part in members:
+        m = MisTaskMember(task_id=task.id, user_id=u.id, part=part, added_by=actor_id)
+        db.session.add(m)
+        added.append(m)
+        _log(task.id, actor_id, "MEMBER_ADDED", new=u.username, comment=part)
+    return added
+
+
+def _team_task(task_id, user_id, manage=False):
+    t = _get_task(task_id)
+    if not t.is_team:
+        raise _Err("Not a team task")
+    if manage:
+        if not _can(t, user_id, "EDIT"):
+            raise _Err("Only the task creator or a permitted manager can manage the team", 403)
+        _require_unlocked(t)
+        if t.status == "Cancelled":
+            raise _Err("The task is cancelled — restore it first")
+    return t
+
+
+def _part(t, member_id):
+    m = MisTaskMember.query.filter_by(id=member_id, task_id=t.id, is_removed=False).first()
+    if not m:
+        raise _Err("Team member not found", 404)
+    return m
+
+
+def _sync_team_status(t, actor_id):
+    """Task status follows the parts (never touches a Cancelled task)."""
+    if t.status == "Cancelled":
+        return
+    parts = t.members.filter_by(is_removed=False).all()
+    if parts and all(p.status in ("Done", "Closed") for p in parts) and any(p.status == "Done" for p in parts):
+        new = "Done"
+    elif any(p.status != "Pending" for p in parts):
+        new = "In Progress"
+    else:
+        new = "To Do"
+    if new == t.status:
+        return
+    now = datetime.utcnow()
+    old = t.status
+    if new != "To Do":
+        t.started_at = t.started_at or min((p.started_at for p in parts if p.started_at), default=now)
+    if new == "Done":
+        t.completed_at = now
+        if t.started_at:
+            t.actual_hours = round((now - t.started_at).total_seconds() / 3600, 2)
+    else:
+        t.completed_at = None
+    t.status = new
+    _log(t.id, actor_id, "STATUS", old=old, new=new,
+         comment="All parts done" if new == "Done" else None)
+
+
+def _team_set_status(t, user_id, status, comment):
+    """Creator / manager: Close (→ Done, open parts Closed), Cancel, or restore a cancelled task."""
+    old = t.status
+    if old == "Done":
+        raise _Err(LOCKED_MSG, 409)
+    now = datetime.utcnow()
+    if status == "Done":
+        if old == "Cancelled":
+            raise _Err("Restore the task first")
+        parts = t.members.filter_by(is_removed=False).all()
+        if not any(p.status == "Done" for p in parts):
+            raise _Err("No part is done yet — cancel the task instead")
+        for p in parts:
+            if p.status in ("Pending", "In Progress"):
+                p.status = "Closed"
+                _log(t.id, user_id, "PART_CLOSED", new=p.user.username if p.user else None, comment=comment)
+        t.status, t.completed_at = "Done", now
+        if t.started_at:
+            t.actual_hours = round((now - t.started_at).total_seconds() / 3600, 2)
+        _log(t.id, user_id, "STATUS", old=old, new="Done", comment=comment or "Closed by creator")
+    elif status == "Cancelled":
+        if old == "Cancelled":
+            return res("Already cancelled", t.to_dict())
+        t.status = "Cancelled"
+        _log(t.id, user_id, "STATUS", old=old, new="Cancelled", comment=comment)
+    elif status == "To Do" and old == "Cancelled":
+        t.status = "To Do"
+        _log(t.id, user_id, "STATUS", old=old, new="To Do", comment=comment)
+        _sync_team_status(t, user_id)
+    else:
+        raise _Err("A team task can only be closed, cancelled or restored — members move their own parts")
+    db.session.commit()
+    return res("Status updated", t.to_dict())
+
+
+@_wrap
+def add_team_members(task_id, data, user_id):
+    user_id = _uid(user_id)
+    t = _team_task(task_id, user_id, manage=True)
+    members = _parse_members(data.get("members"), user_id)
+    existing = {m.user_id for m in t.members.filter_by(is_removed=False)}
+    dup = [u.username for u, _ in members if u.id in existing]
+    if dup:
+        raise _Err(f"Already in the team: {', '.join(dup)}", 409)
+    added = _add_members(t, members, user_id)
+    _sync_team_status(t, user_id)
+    db.session.commit()
+    for m in added:
+        if m.user_id != user_id:
+            _notify_user(m.user_id, t, "Team task – your part", user_id, "TEAM_MEMBER_ADDED")
+    return res(f"{len(added)} member{'s' if len(added) != 1 else ''} added", [m.to_dict() for m in added], 201)
+
+
+@_wrap
+def edit_team_part(task_id, member_id, data, user_id):
+    user_id = _uid(user_id)
+    t = _team_task(task_id, user_id, manage=True)
+    m = _part(t, member_id)
+    part = (data.get("part") or "").strip()[:2000] or None
+    if part != m.part:
+        m.part = part
+        _log(t.id, user_id, "PART_UPDATED", new=m.user.username if m.user else None, comment=part)
+        db.session.commit()
+    return res("Part updated", m.to_dict())
+
+
+@_wrap
+def remove_team_member(task_id, member_id, user_id):
+    user_id = _uid(user_id)
+    t = _team_task(task_id, user_id, manage=True)
+    m = _part(t, member_id)
+    if m.status != "Pending":
+        raise _Err("Only a member who has not started can be removed")
+    if t.members.filter_by(is_removed=False).count() <= 1:
+        raise _Err("A team task needs at least one member")
+    m.is_removed = True
+    _log(t.id, user_id, "MEMBER_REMOVED", old=m.user.username if m.user else None)
+    _sync_team_status(t, user_id)
+    db.session.commit()
+    return res("Member removed", [])
+
+
+def _own_part(task_id, member_id, user_id):
+    t = _team_task(task_id, user_id)
+    m = _part(t, member_id)
+    if m.user_id != user_id:
+        raise _Err("Only the member can move their own part", 403)
+    _require_unlocked(t)
+    if t.status == "Cancelled":
+        raise _Err("The task is cancelled")
+    return t, m
+
+
+@_wrap
+def start_team_part(task_id, member_id, user_id):
+    user_id = _uid(user_id)
+    t, m = _own_part(task_id, member_id, user_id)
+    if m.status != "Pending":
+        raise _Err(f"Your part is already {m.status}")
+    m.status, m.started_at = "In Progress", datetime.utcnow()
+    _log(t.id, user_id, "PART_STARTED", new=m.user.username if m.user else None)
+    _sync_team_status(t, user_id)
+    db.session.commit()
+    return res("Your part is started", m.to_dict())
+
+
+@_wrap
+def finish_team_part(task_id, member_id, data, user_id):
+    user_id = _uid(user_id)
+    t, m = _own_part(task_id, member_id, user_id)
+    if m.status != "In Progress":
+        raise _Err("Start your part first" if m.status == "Pending" else f"Your part is already {m.status}")
+    note = (data.get("note") or "").strip()
+    if not note:
+        raise _Err("Say what you did")
+    m.status, m.completed_at, m.completion_note = "Done", datetime.utcnow(), note[:2000]
+    _log(t.id, user_id, "PART_DONE", new=m.user.username if m.user else None, comment=m.completion_note)
+    _sync_team_status(t, user_id)
+    db.session.commit()
+    if t.created_by != user_id:
+        _notify_user(t.created_by, t, "Team part done" if t.status != "Done" else "Team task done",
+                     user_id, "TEAM_PART_DONE")
+    return res("Team task done — all parts finished" if t.status == "Done" else "Your part is done", m.to_dict())
+
+
+@_wrap
+def send_back_team_part(task_id, member_id, data, user_id):
+    user_id = _uid(user_id)
+    t = _team_task(task_id, user_id, manage=True)
+    m = _part(t, member_id)
+    if m.status != "Done":
+        raise _Err("Only a Done part can be sent back")
+    reason = (data.get("reason") or "").strip()
+    if not reason:
+        raise _Err("Say what must be redone")
+    m.status, m.completed_at = "In Progress", None
+    m.rework_count = (m.rework_count or 0) + 1
+    _log(t.id, user_id, "PART_SENT_BACK", new=m.user.username if m.user else None, comment=reason[:2000])
+    _sync_team_status(t, user_id)
+    db.session.commit()
+    if m.user_id != user_id:
+        _notify_user(m.user_id, t, "Your part was sent back", user_id, "TEAM_PART_SENT_BACK")
+    return res("Part sent back", m.to_dict())
+
+
+def _with_team_summary(rows, user_id):
+    """List rows of team tasks get teamSize / teamDone / myPartStatus."""
+    ids = [r["id"] for r in rows if r.get("isTeam")]
+    if not ids:
+        return rows
+    parts = MisTaskMember.query.filter(MisTaskMember.task_id.in_(ids), MisTaskMember.is_removed.is_(False)).all()
+    by_task = {}
+    for p in parts:
+        by_task.setdefault(p.task_id, []).append(p)
+    for r in rows:
+        if not r.get("isTeam"):
+            continue
+        ps = by_task.get(r["id"], [])
+        r["teamSize"] = len(ps)
+        r["teamDone"] = sum(1 for p in ps if p.status == "Done")
+        r["teamNames"] = [p.user.username for p in ps if p.user]
+        mine = next((p for p in ps if p.user_id == user_id), None)
+        r["myPartStatus"] = mine.status if mine else None
+    return rows

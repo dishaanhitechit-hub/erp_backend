@@ -67,6 +67,11 @@ RULES = {
     "/project-mgmt/og-sale-order/amendment": (("sale_order",), "ogSaleOrder:OgSaleOrderAmendment", "project_code"),
     "/project-mgmt/uncertain-allocation": (("uncertified_statement",), "uncertainAllocation:UncertainAllocationMaster", "project_code"),
     "/project-mgmt/contract/budget":      (("budget_master",), "budget:BudgetMaster", "project_code"),
+    "/project-mgmt/planning/l1":          (("l1_schedule",), "planning:PlanL1Schedule", "project_code"),
+    "/project-mgmt/planning/monthly":     (("monthly_planning",), "planning:PlanMonthlyPlan", "project_code"),
+    "/project-mgmt/planning/micro":       (("micro_planning",), "planning:PlanMonthlyPlan", "project_code"),
+    "/project-mgmt/planning/achievement": (("job_achievement",), "planning:PlanProgressEntry", "project_code"),
+    "/project-mgmt/planning/promise":     (("promise_schedule",), "planning:PlanPromiseMilestone", "project_code"),
     # ---- Finance ----
     "/finance/sale-bill":            (("sale",), "saleBill:SaleBillMaster", "project_code"),
     "/finance/cash-flow":            (("cash_flow",), "cashFlow:CashFlowWeek", "scope"),

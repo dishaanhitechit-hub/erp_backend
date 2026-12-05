@@ -13,7 +13,7 @@ def _body():
 @mis_task_bp.route("", methods=["GET"])
 @jwt_required()
 def api_list():
-    # ?scope=mine|assigned_by_me|team|all &status=a,b &priority= &ownerUserId= &projectCode=<code>|company
+    # ?scope=mine|my_all|self|team_task|assigned_by_me|team|all &status=a,b &priority= &ownerUserId= &projectCode=<code>|company
     # &fromDate= &toDate= &overdue=1 &search= &page= &perPage=
     return svc.list_tasks(request.args, get_jwt_identity())
 
@@ -113,3 +113,41 @@ def api_reopen_request(task_id):
 @jwt_required()
 def api_reopen(task_id):
     return svc.reopen_direct(task_id, _body(), get_jwt_identity())        # { note? } higher level only
+
+
+# ── team tasks: members and their parts ──
+@mis_task_bp.route("/<int:task_id>/members", methods=["POST"])
+@jwt_required()
+def api_team_add(task_id):
+    return svc.add_team_members(task_id, _body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/members/<int:member_id>", methods=["PUT"])
+@jwt_required()
+def api_team_edit_part(task_id, member_id):
+    return svc.edit_team_part(task_id, member_id, _body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/members/<int:member_id>", methods=["DELETE"])
+@jwt_required()
+def api_team_remove(task_id, member_id):
+    return svc.remove_team_member(task_id, member_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/members/<int:member_id>/start", methods=["POST"])
+@jwt_required()
+def api_team_start(task_id, member_id):
+    return svc.start_team_part(task_id, member_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/members/<int:member_id>/done", methods=["POST"])
+@jwt_required()
+def api_team_done(task_id, member_id):
+    return svc.finish_team_part(task_id, member_id, _body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/members/<int:member_id>/send-back", methods=["POST"])
+@jwt_required()
+def api_team_send_back(task_id, member_id):
+    return svc.send_back_team_part(task_id, member_id, _body(), get_jwt_identity())
+

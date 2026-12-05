@@ -105,6 +105,9 @@ class MisTask(db.Model):
     reopen_count = db.Column(db.Integer, nullable=False, default=0)   # feeds performance "error" score
 
     tags = db.Column(db.JSON)
+    # Team Task: the creator adds members (any user); each member does their own part
+    # (mis_task_members). The task's status follows the parts. owner = creator.
+    is_team = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false(), index=True)
     is_deleted = db.Column(db.Boolean, nullable=False, default=False, index=True)
 
     # ── Boards fields (all nullable / defaulted — existing rows = plain Task) ──
@@ -195,6 +198,7 @@ class MisTask(db.Model):
             "actualHours": float(self.actual_hours) if self.actual_hours is not None else None,
             "reopenCount": self.reopen_count or 0,
             "tags": self.tags or [],
+            "isTeam": bool(self.is_team),
             "isOverdue": self.is_overdue(today),
             "workItemType": self.work_item_type or "Task",
             "parentId": self.parent_id,
@@ -211,6 +215,54 @@ class MisTask(db.Model):
             "boardLane": self.board_lane,
             "createdAt": _d(self.created_at),
             "updatedAt": _d(self.updated_at),
+        }
+
+
+TEAM_PART_STATUSES = ("Pending", "In Progress", "Done", "Closed")
+
+
+class MisTaskMember(db.Model):
+    """One member of a Team Task and their own part of the work.
+    Pending → In Progress (started) → Done (with a note). The creator can send a Done part
+    back (→ In Progress, counted as rework) or close the whole task (open parts → Closed)."""
+    __tablename__ = "mis_task_members"
+
+    id = db.Column(db.Integer, primary_key=True)
+    task_id = db.Column(db.Integer, db.ForeignKey("mis_tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    part = db.Column(db.Text)                       # what this member has to do
+    status = db.Column(db.String(20), nullable=False, default="Pending", server_default="Pending")
+    started_at = db.Column(db.DateTime)             # UTC
+    completed_at = db.Column(db.DateTime)           # UTC
+    completion_note = db.Column(db.Text)
+    rework_count = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    added_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    added_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now())
+    is_removed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+
+    task = db.relationship("MisTask", backref=db.backref("members", lazy="dynamic"))
+    user = db.relationship("User", foreign_keys=[user_id])
+    adder = db.relationship("User", foreign_keys=[added_by])
+
+    __table_args__ = (
+        db.Index("ix_mis_task_members_task_user", "task_id", "user_id"),
+    )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "taskId": self.task_id,
+            "userId": self.user_id,
+            "userName": self.user.username if self.user else None,
+            "empCode": self.user.emp_code if self.user else None,
+            "part": self.part,
+            "status": self.status,
+            "startedAt": _d(self.started_at),
+            "completedAt": _d(self.completed_at),
+            "completionNote": self.completion_note,
+            "reworkCount": self.rework_count or 0,
+            "addedBy": self.adder.username if self.adder else None,
+            "addedAt": _d(self.added_at),
         }
 
 
