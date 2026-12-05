@@ -866,6 +866,22 @@ def get_purchase_bill_payment_items(bill_id):
                 "isSelected":     g.is_selected,
             })
 
+        # ── Distribute bill discount proportionally across basic items ──
+        bill_discount = Decimal(str(bill.discount or 0))
+        if bill_discount > 0 and items:
+            raw_basic_total = sum(Decimal(str(it["bookedAmount"])) for it in items)
+            if raw_basic_total > 0:
+                running = Decimal("0")
+                for it in items[:-1]:
+                    share = (Decimal(str(it["bookedAmount"])) * bill_discount / raw_basic_total).quantize(Decimal("0.01"))
+                    it["bookedAmount"] = float(Decimal(str(it["bookedAmount"])) - share)
+                    it["balanceAmount"] = float(Decimal(str(it["bookedAmount"])) - Decimal(str(it["paidAmount"])))
+                    running += share
+                last = items[-1]
+                last_share = bill_discount - running
+                last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
+                last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["paidAmount"])))
+
         _apply_bill_advance(bill, items, gst_lines)
 
         return res("Purchase bill payment items fetched", {
@@ -973,6 +989,23 @@ def get_purchase_bills_payment_items_multi(bill_ids):
                     "currentAmount":  0,
                     "isSelected":     g.is_selected,
                 })
+
+            # ── Distribute bill discount proportionally across basic items ──
+            bill_discount = Decimal(str(bill.discount or 0))
+            bill_items_slice = all_items[item_start:]
+            if bill_discount > 0 and bill_items_slice:
+                raw_basic_total = sum(Decimal(str(it["bookedAmount"])) for it in bill_items_slice)
+                if raw_basic_total > 0:
+                    running = Decimal("0")
+                    for it in bill_items_slice[:-1]:
+                        share = (Decimal(str(it["bookedAmount"])) * bill_discount / raw_basic_total).quantize(Decimal("0.01"))
+                        it["bookedAmount"] = float(Decimal(str(it["bookedAmount"])) - share)
+                        it["balanceAmount"] = float(Decimal(str(it["bookedAmount"])) - Decimal(str(it["paidAmount"])))
+                        running += share
+                    last = bill_items_slice[-1]
+                    last_share = bill_discount - running
+                    last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
+                    last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["paidAmount"])))
 
             bills_meta.append({
                 "id":             bill.id,
