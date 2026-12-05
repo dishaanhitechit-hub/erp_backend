@@ -347,6 +347,8 @@ def _validate_item(raw, ctx):
         bad("gstPercent", e)
     r["_qty"], r["_rate"], r["_gst"] = qty, rate, gst
 
+    if not r["storeLocation"]:
+        bad("storeLocation", "Store Location is required")
     for f in ("useLocation", "storeLocation"):
         if len(r[f]) > _LEN[f]:
             bad(f, f"{f[0].upper() + f[1:]} is longer than {_LEN[f]} characters")

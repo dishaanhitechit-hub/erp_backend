@@ -422,6 +422,13 @@ def create_grn(data, user_id, files=None):
                     [], 400
                 )
 
+            if not row.get("storeLocation"):
+                db.session.rollback()
+                return res(
+                    f"Store Location is required for item {ref_code}",
+                    [], 400
+                )
+
             if order_item.is_asset:
                 unit_name = (
                     order_item.asset.unit.unit_name
@@ -1179,6 +1186,13 @@ def edit_grn(grn_id, data, user_id, files=None):
                 db.session.rollback()
                 return res(
                     f"Only {balance} qty remaining for item {ref_code}",
+                    [], 400
+                )
+
+            if not row.get("storeLocation"):
+                db.session.rollback()
+                return res(
+                    f"Store Location is required for item {ref_code}",
                     [], 400
                 )
 
