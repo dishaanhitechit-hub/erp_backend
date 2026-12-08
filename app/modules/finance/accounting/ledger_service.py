@@ -565,116 +565,43 @@ def get_trial_balance(params):
 # PROFIT & LOSS
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _build_subgroup_tree(accounts_by_subgroup, all_subgroups_map):
-    """
-    Build a nested tree from SubGroupMaster hierarchy.
-    accounts_by_subgroup: {sub_group_id: [account_rows]}
-    all_subgroups_map: {id: SubGroupMaster}
-    Returns list of top-level nodes (level-0 sub-groups or ungrouped accounts).
-    Each node: {type, subGroupId, subGroupName, children, accounts, total}
-    """
-    # Collect all sub-group IDs that have accounts (directly or via descendants)
-    sg_ids_with_data = set()
-    for sg_id in accounts_by_subgroup:
-        if sg_id and sg_id in all_subgroups_map:
-            node = all_subgroups_map[sg_id]
-            while node:
-                sg_ids_with_data.add(node.id)
-                node = all_subgroups_map.get(node.parent_id) if node.parent_id else None
+# ── Shared Group → Sub Group tree (P&L and Balance Sheet) ─────────────────
+# Order always follows the Category-Group master: groups by (sort_order, id),
+# sub-groups by (sort_order, id) within their parent. Every Active group and
+# sub-group is shown even when it has no CC code; an Inactive one is shown
+# only when an account under it has postings in the period, so nothing that
+# moves the totals is ever hidden.
 
-    # Build children map
-    children_map = {}  # parent_id -> [SubGroupMaster]
-    roots = []  # level-0 sub-groups
-    for sg_id in sg_ids_with_data:
-        sg = all_subgroups_map[sg_id]
-        if sg.parent_id:
-            children_map.setdefault(sg.parent_id, []).append(sg)
-        else:
-            roots.append(sg)
-
-    roots.sort(key=lambda s: (s.fixed_code or "", s.sub_group_name))
-    for k in children_map:
-        children_map[k].sort(key=lambda s: (s.fixed_code or "", s.sub_group_name))
-
-    def _build_node(sg):
-        direct_accounts = sorted(accounts_by_subgroup.get(sg.id, []), key=lambda a: a.get("ccCode", ""))
-        child_sgs = children_map.get(sg.id, [])
-        child_nodes = [_build_node(c) for c in child_sgs]
-        total = sum(a["net"] for a in direct_accounts if not a.get("_informational")) + sum(c["total"] for c in child_nodes)
-        node = {
-            "type": "subGroup",
-            "subGroupId": sg.id,
-            "subGroupCode": sg.fixed_code,
-            "subGroupName": sg.sub_group_name,
-            "level": sg.level,
-            "children": child_nodes,
-            "accounts": direct_accounts,
-            "total": total,
-        }
-        return node
-
-    return [_build_node(r) for r in roots]
+def _master_key(obj):
+    return (obj.sort_order or 0, obj.id)
 
 
-def get_profit_loss(params):
-    """
-    P&L from actual posted income and expense transactions.
-    Uses GroupMaster.head_under == 'Profit & Loss'.
-    Returns a hierarchical tree: Group → SubGroup (nested) → CC accounts.
-    """
-    from_date = _parse_date(params.get("from_date"))
-    to_date = _parse_date(params.get("to_date"))
-    project_code = params.get("project_code")
+def _is_active(obj):
+    return (obj.status or "Active") == "Active"
 
-    # 1. Load all P&L groups
-    pl_groups = GroupMaster.query.filter_by(head_under="Profit & Loss", status="Active").all()
-    pl_group_ids = [g.id for g in pl_groups]
-    pl_groups_map = {g.id: g for g in pl_groups}
 
-    empty_resp = {"message": "OK", "data": {
-        "income": [], "expense": [], "totalIncome": 0, "totalExpense": 0, "netProfit": 0,
-        "fromDate": _fmt_date(from_date), "toDate": _fmt_date(to_date), "projectCode": project_code,
-    }}, 200
-
-    if not pl_group_ids:
-        return empty_resp
-
-    # 2. Eager-load all relevant CC codes in ONE query
-    pl_ccs = CCCode.query.filter(
-        or_(
-            and_(CCCode.group_id.in_(pl_group_ids), CCCode.status == "Active"),
-            and_(CCCode.pl_linked == True, CCCode.status == "Active"),
-        )
+def _load_groups(group_filter):
+    """One query, already in master order."""
+    return GroupMaster.query.filter(group_filter).order_by(
+        GroupMaster.sort_order, GroupMaster.id
     ).all()
 
-    if not pl_ccs:
-        return empty_resp
 
-    cc_map = {cc.id: cc for cc in pl_ccs}
-    all_pl_ids = list(cc_map.keys())
+def _load_subgroups_by_group(group_ids):
+    """One query for all sub-groups of these groups → {group_id: [sg, ...]} in master order."""
+    out = {}
+    if not group_ids:
+        return out
+    rows = SubGroupMaster.query.filter(SubGroupMaster.group_id.in_(list(group_ids))).order_by(
+        SubGroupMaster.sort_order, SubGroupMaster.id
+    ).all()
+    for sg in rows:
+        out.setdefault(sg.group_id, []).append(sg)
+    return out
 
-    # 3. Eager-load all SubGroupMasters that these CCs reference
-    sg_ids = set()
-    for cc in pl_ccs:
-        if cc.pl_linked and cc.pl_sub_group_id:
-            sg_ids.add(cc.pl_sub_group_id)
-        elif cc.sub_group_id:
-            sg_ids.add(cc.sub_group_id)
-    # Also load parent chain
-    all_sgs = SubGroupMaster.query.filter(SubGroupMaster.group_id.in_(pl_group_ids)).all() if pl_group_ids else []
-    # Also load sub-groups for pl_linked groups that might be outside pl_group_ids
-    pl_linked_group_ids = set()
-    for cc in pl_ccs:
-        if cc.pl_linked and cc.pl_group_id and cc.pl_group_id not in pl_group_ids:
-            pl_linked_group_ids.add(cc.pl_group_id)
-            grp = GroupMaster.query.get(cc.pl_group_id)
-            if grp:
-                pl_groups_map[grp.id] = grp
-    if pl_linked_group_ids:
-        all_sgs += SubGroupMaster.query.filter(SubGroupMaster.group_id.in_(list(pl_linked_group_ids))).all()
-    all_subgroups_map = {sg.id: sg for sg in all_sgs}
 
-    # 4. Single aggregated query for balances (excluding cancelled/reversed pairs)
+def _cc_balances(from_date=None, to_date=None, project_code=None):
+    """One aggregate query: {cc_id: (dr, cr)} for every CC with postings (cancelled pairs excluded)."""
     q = db.session.query(
         AccountingLedgerLine.cc_id,
         func.coalesce(func.sum(case(
@@ -687,68 +614,187 @@ def get_profit_loss(params):
         )), 0).label("cr"),
     ).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id).filter(
         AccountingLedgerLine.account_type == "CC",
-        AccountingLedgerLine.cc_id.in_(all_pl_ids),
+        AccountingLedgerLine.cc_id.isnot(None),
         _not_cancelled(),
     )
-
     if from_date:
         q = q.filter(AccountingLedger.posting_date >= from_date)
     if to_date:
         q = q.filter(AccountingLedger.posting_date <= to_date)
     if project_code:
         q = q.filter(AccountingLedger.project_code == project_code)
+    return {row[0]: (_d(row[1]), _d(row[2])) for row in q.group_by(AccountingLedgerLine.cc_id).all()}
 
-    q = q.group_by(AccountingLedgerLine.cc_id)
-    balances = {row[0]: (row[1], row[2]) for row in q.all()}
 
-    # 5. Build tree: group_id → {sub_group_id → [accounts]}
-    # Include ALL pl-linked CCs, even those with zero balances
-    income_by_group = {}   # group_id → {sg_id → [rows]}
-    expense_by_group = {}  # group_id → {sg_id → [rows]}
+def _has_activity(rows):
+    return any((a.get("debit") or 0) or (a.get("credit") or 0) or (a.get("net") or 0) for a in rows)
+
+
+def _node_has_activity(node):
+    return _has_activity(node["accounts"]) or any(_node_has_activity(c) for c in node["children"])
+
+
+def _account_sort_key(a):
+    return str(a.get("ccCode") or "")
+
+
+def _build_subgroup_tree(accounts_by_subgroup, group_subgroups):
+    """
+    Full sub-group tree of ONE group, in master order.
+
+    accounts_by_subgroup: {sub_group_id: [account_rows]} for this group (no None key)
+    group_subgroups:      this group's SubGroupMaster rows, ordered by (sort_order, id)
+
+    Returns (nodes, orphan_rows). orphan_rows are accounts whose sub-group does not
+    belong to this group — the caller lists them directly under the group so they
+    are never dropped from the tree.
+    """
+    sg_by_id = {sg.id: sg for sg in group_subgroups}
+    orphans = []
+    for sg_id, rows in accounts_by_subgroup.items():
+        if sg_id not in sg_by_id:
+            orphans.extend(rows)
+
+    children, roots = {}, []
+    for sg in group_subgroups:  # already in master order → children stay ordered
+        if sg.parent_id and sg.parent_id in sg_by_id and sg.parent_id != sg.id:
+            children.setdefault(sg.parent_id, []).append(sg)
+        else:
+            roots.append(sg)
+
+    def _node(sg, seen):
+        if sg.id in seen:  # defensive: bad parent loop in master data
+            return None
+        seen = seen | {sg.id}
+        accounts = sorted(accounts_by_subgroup.get(sg.id, []), key=_account_sort_key)
+        kids = [n for n in (_node(c, seen) for c in children.get(sg.id, [])) if n]
+        node = {
+            "type": "subGroup",
+            "subGroupId": sg.id,
+            "subGroupCode": sg.fixed_code,
+            "subGroupName": sg.sub_group_name,
+            "level": sg.level,
+            "sortOrder": sg.sort_order or 0,
+            "children": kids,
+            "accounts": accounts,
+            "total": sum(a["net"] for a in accounts if not a.get("_informational"))
+                     + sum(c["total"] for c in kids),
+        }
+        if not _is_active(sg) and not _node_has_activity(node):
+            return None
+        return node
+
+    return [n for n in (_node(r, frozenset()) for r in roots) if n], orphans
+
+
+def _assemble_group_tree(group_bucket, groups_map, subgroups_by_group, unmapped_name="Ungrouped"):
+    """
+    group_bucket: {group_id | None: {sub_group_id | None: [account_rows]}}
+    Returns groups in master order; unknown / None groups last.
+    """
+    def _order(item):
+        grp = groups_map.get(item[0])
+        return (0,) + _master_key(grp) if grp else (1, 0, item[0] or 0)
+
+    result = []
+    for grp_id, sg_accounts in sorted(group_bucket.items(), key=_order):
+        grp = groups_map.get(grp_id)
+        sg_accounts = dict(sg_accounts)
+        ungrouped = list(sg_accounts.pop(None, []))
+        sg_tree, orphans = _build_subgroup_tree(sg_accounts, subgroups_by_group.get(grp_id, []))
+        ungrouped = sorted(ungrouped + orphans, key=_account_sort_key)
+
+        if grp is not None and not _is_active(grp):
+            if not _has_activity(ungrouped) and not any(_node_has_activity(n) for n in sg_tree):
+                continue
+        if grp is None and not ungrouped:
+            continue
+
+        result.append({
+            "groupId": grp_id,
+            "groupName": grp.group_name if grp else unmapped_name,
+            "sortOrder": (grp.sort_order or 0) if grp else None,
+            "subGroups": sg_tree,
+            "accounts": ungrouped,
+            "total": sum(a["net"] for a in ungrouped if not a.get("_informational"))
+                     + sum(n["total"] for n in sg_tree),
+        })
+    return result
+
+
+def _pl_is_income(grp):
+    if grp is None:
+        return False
+    if grp.pl_section:
+        return grp.pl_section == "Income"
+    return any(kw in (grp.group_name or "").lower() for kw in _PL_INCOME_KEYWORDS)
+
+
+def get_profit_loss(params):
+    """
+    P&L from actual posted income and expense transactions.
+    Uses GroupMaster.head_under == 'Profit & Loss'.
+    Returns a hierarchical tree: Group → SubGroup (nested) → CC accounts,
+    in the order set on the Category-Group master.
+    """
+    from_date = _parse_date(params.get("from_date"))
+    to_date = _parse_date(params.get("to_date"))
+    project_code = params.get("project_code")
+
+    empty_resp = {"message": "OK", "data": {
+        "income": [], "expense": [], "totalIncome": 0, "totalExpense": 0, "netProfit": 0,
+        "fromDate": _fmt_date(from_date), "toDate": _fmt_date(to_date), "projectCode": project_code,
+    }}, 200
+
+    # Q1 — P&L groups (all statuses; inactive ones are hidden later unless they have postings)
+    pl_groups = _load_groups(GroupMaster.head_under == "Profit & Loss")
+    groups_map = {g.id: g for g in pl_groups}
+    pl_group_ids = list(groups_map)
+    if not pl_group_ids:
+        return empty_resp
+
+    # Q2 — balances for every CC in the period
+    balances = _cc_balances(from_date, to_date, project_code)
+    posted_ids = [cid for cid, (dr, cr) in balances.items() if dr or cr]
+
+    # Q3 — CCs that belong in P&L: Active ones, plus inactive ones that still carry postings
+    pl_ccs = CCCode.query.filter(
+        or_(CCCode.group_id.in_(pl_group_ids), CCCode.pl_linked.is_(True)),
+        or_(CCCode.status == "Active", CCCode.id.in_(posted_ids)),
+    ).all()
+
+    # pl_linked CCs pointing at a P&L group outside head 'Profit & Loss' (rare) — one batched query
+    extra_ids = {cc.pl_group_id for cc in pl_ccs
+                 if cc.pl_linked and cc.pl_group_id and cc.pl_group_id not in groups_map}
+    if extra_ids:
+        for g in _load_groups(GroupMaster.id.in_(list(extra_ids))):
+            groups_map[g.id] = g
+
+    # Q4 — every sub-group of those groups, in master order
+    subgroups_by_group = _load_subgroups_by_group(groups_map.keys())
+
+    income_by_group, expense_by_group = {}, {}
     total_income = Decimal("0")
     total_expense = Decimal("0")
 
-    # Pre-populate ALL P&L groups so groups with no accounts still appear in output
-    for _grp in pl_groups:
-        if _grp.pl_section:
-            _is_income = _grp.pl_section == "Income"
-        else:
-            _is_income = any(kw in (_grp.group_name or "").lower() for kw in _PL_INCOME_KEYWORDS)
-        if _is_income:
-            income_by_group.setdefault(_grp.id, {})
-        else:
-            expense_by_group.setdefault(_grp.id, {})
+    # Every Active P&L group appears, even with no CC codes, on its own side
+    for grp in pl_groups:
+        if _is_active(grp):
+            (income_by_group if _pl_is_income(grp) else expense_by_group).setdefault(grp.id, {})
 
     for cc in pl_ccs:
-        dr_raw, cr_raw = balances.get(cc.id, (0, 0))
-        dr_total = _d(dr_raw)
-        cr_total = _d(cr_raw)
+        dr_total, cr_total = balances.get(cc.id, (Decimal("0"), Decimal("0")))
         net = cr_total - dr_total
 
         if cc.pl_linked and cc.pl_group_id:
-            grp_id = cc.pl_group_id
-            sg_id = cc.pl_sub_group_id
+            grp_id, sg_id = cc.pl_group_id, cc.pl_sub_group_id
+        elif cc.group_id in groups_map:
+            grp_id, sg_id = cc.group_id, cc.sub_group_id
         else:
-            grp_id = cc.group_id
-            sg_id = cc.sub_group_id
+            grp_id, sg_id = None, None  # pl_linked but no P&L group set on the CC
 
-        # Determine side by explicit pl_section field; fall back to keyword match
-        # for groups that pre-date the pl_section column (pl_section IS NULL).
-        grp = pl_groups_map.get(grp_id)
-        if grp and grp.pl_section:
-            is_income_group = grp.pl_section == "Income"
-        else:
-            is_income_group = grp and any(
-                kw in (grp.group_name or "").lower() for kw in _PL_INCOME_KEYWORDS
-            )
-
-        # For income: net = Cr - Dr (positive when credit-heavy = earned)
-        # For expense: net = Cr - Dr (negative when debit-heavy = spent)
-        # We show the natural-side amount: income as positive, expense as positive
-        if is_income_group:
-            side_amount = net           # positive = income earned
-        else:
-            side_amount = -net          # flip sign: positive = expense incurred
+        grp = groups_map.get(grp_id)
+        is_income = _pl_is_income(grp)
 
         row = {
             "type": "account",
@@ -756,51 +802,24 @@ def get_profit_loss(params):
             "ccCode": cc.cc_code,
             "ccName": cc.cc_name,
             "plLinked": bool(cc.pl_linked),
+            "inactive": (cc.status or "Active") != "Active",
             "debit": float(dr_total),
             "credit": float(cr_total),
-            "net": float(side_amount),
+            # natural side: income positive when earned, expense positive when spent
+            "net": float(net if is_income else -net),
         }
 
-        if is_income_group:
+        if is_income:
             bucket = income_by_group
             total_income += net
         else:
             bucket = expense_by_group
             total_expense -= net
-
         bucket.setdefault(grp_id, {}).setdefault(sg_id, []).append(row)
 
-    # 6. Assemble hierarchical response
-    def _build_group_tree(group_bucket):
-        result = []
-        for grp_id, sg_accounts in sorted(group_bucket.items(), key=lambda x: (pl_groups_map.get(x[0], GroupMaster()).sort_order or 0, pl_groups_map.get(x[0], GroupMaster()).group_name or "")):
-            grp = pl_groups_map.get(grp_id)
-            grp_name = grp.group_name if grp else "Ungrouped"
-
-            # Accounts without sub-group
-            ungrouped = sorted(sg_accounts.pop(None, []), key=lambda a: a.get("ccCode", ""))
-
-            # Build sub-group tree for this group's sub-groups
-            sg_tree = _build_subgroup_tree(sg_accounts, all_subgroups_map) if sg_accounts else []
-
-            group_total = (
-                sum(a["net"] for a in ungrouped)
-                + sum(n["total"] for n in sg_tree)
-            )
-
-            result.append({
-                "groupId": grp_id,
-                "groupName": grp_name,
-                "subGroups": sg_tree,
-                "accounts": ungrouped,
-                "total": group_total,
-            })
-        return result
-
-    income_tree = _build_group_tree(income_by_group)
-    expense_tree = _build_group_tree(expense_by_group)
-
-    net_profit = float(total_income - total_expense)
+    unmapped = "Unmapped (no P&L group on CC)"
+    income_tree = _assemble_group_tree(income_by_group, groups_map, subgroups_by_group, unmapped)
+    expense_tree = _assemble_group_tree(expense_by_group, groups_map, subgroups_by_group, unmapped)
 
     return {
         "message": "OK",
@@ -812,7 +831,7 @@ def get_profit_loss(params):
             "expense": expense_tree,
             "totalIncome": float(total_income),
             "totalExpense": float(total_expense),
-            "netProfit": net_profit,
+            "netProfit": float(total_income - total_expense),
         },
     }, 200
 
@@ -831,50 +850,27 @@ def get_balance_sheet_report(params):
     as_of_date = _parse_date(params.get("as_of_date") or params.get("to_date"))
     from_date = _parse_date(params.get("from_date"))
     project_code = params.get("project_code")
-    # 1. Load all BS groups and their sub-groups
-    bs_groups = GroupMaster.query.filter_by(head_under="Balance Sheet", status="Active").all()
+    # 1. BS groups (Q1, master order) + CC balances (Q2) + CCs (Q3) + sub-groups (Q4)
+    bs_groups = _load_groups(GroupMaster.head_under == "Balance Sheet")
     bs_group_ids = [g.id for g in bs_groups]
     bs_groups_map = {g.id: g for g in bs_groups}
+
+    cc_balances = _cc_balances(from_date, as_of_date, project_code)
+    posted_ids = [cid for cid, (dr, cr) in cc_balances.items() if dr or cr]
 
     # Every CC sits in a BS group (group_id). pl_linked CCs also appear
     # in P&L under their pl_group_id, but they still belong here under
     # their BS group. The P&L result is shown under Equity for reference
     # but NOT added to totals (the individual CC balances already capture
     # all income/expense, so the BS balances from account totals alone).
+    # Inactive CCs are kept when they still carry postings, so the BS balances.
     bs_ccs = CCCode.query.filter(
         CCCode.group_id.in_(bs_group_ids),
-        CCCode.status == "Active",
+        or_(CCCode.status == "Active", CCCode.id.in_(posted_ids)),
     ).all() if bs_group_ids else []
-    cc_map = {cc.id: cc for cc in bs_ccs}
 
-    # Eager-load all sub-groups for BS groups
-    all_sgs = SubGroupMaster.query.filter(
-        SubGroupMaster.group_id.in_(bs_group_ids)
-    ).all() if bs_group_ids else []
-    all_subgroups_map = {sg.id: sg for sg in all_sgs}
-
-    # 2. Single aggregated query for CC balances (excluding cancelled/reversed pairs)
-    cc_q = db.session.query(
-        AccountingLedgerLine.cc_id,
-        func.coalesce(func.sum(case(
-            (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
-            else_=literal_column("0"),
-        )), 0).label("dr"),
-        func.coalesce(func.sum(case(
-            (AccountingLedgerLine.dr_cr == "Cr", AccountingLedgerLine.amount),
-            else_=literal_column("0"),
-        )), 0).label("cr"),
-    ).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id).filter(
-        AccountingLedgerLine.account_type == "CC",
-        _not_cancelled(),
-    )
-    if as_of_date:
-        cc_q = cc_q.filter(AccountingLedger.posting_date <= as_of_date)
-    if from_date:
-        cc_q = cc_q.filter(AccountingLedger.posting_date >= from_date)
-    if project_code:
-        cc_q = cc_q.filter(AccountingLedger.project_code == project_code)
-    cc_q = cc_q.group_by(AccountingLedgerLine.cc_id)
+    subgroups_by_group = _load_subgroups_by_group(bs_group_ids)
+    all_sgs = [sg for sgs in subgroups_by_group.values() for sg in sgs]
 
     # Date/project filter helper for vendor and bank queries
     def _apply_date_project_filters(q):
@@ -892,16 +888,16 @@ def get_balance_sheet_report(params):
     total_assets = Decimal("0")
     total_liabilities = Decimal("0")
 
-    cc_balances = {row[0]: (_d(row[1]), _d(row[2])) for row in cc_q.all()}
-
     def _is_asset_group(grp):
         if not grp:
             return True
         name = (grp.group_name or "").lower()
         return any(kw in name for kw in _BS_ASSET_KEYWORDS)
 
-    # Pre-populate ALL BS groups so groups with no accounts still appear in output
+    # Pre-populate every Active BS group so groups with no accounts still appear
     for _bgrp in bs_groups:
+        if not _is_active(_bgrp):
+            continue
         if _is_asset_group(_bgrp):
             asset_by_group.setdefault(_bgrp.id, {})
         else:
@@ -927,6 +923,7 @@ def get_balance_sheet_report(params):
             "ccId": cc.id,
             "ccCode": cc.cc_code,
             "ccName": cc.cc_name,
+            "inactive": (cc.status or "Active") != "Active",
             "debit": float(dr_total),
             "credit": float(cr_total),
             "net": float(side_net),
@@ -940,20 +937,7 @@ def get_balance_sheet_report(params):
             total_liabilities += -net  # Cr - Dr: positive when credit-heavy
 
     def _build_bs_group_tree(group_bucket):
-        result = []
-        for grp_id, sg_accounts in sorted(group_bucket.items(), key=lambda x: (bs_groups_map.get(x[0], GroupMaster()).group_name or "")):
-            grp = bs_groups_map.get(grp_id)
-            ungrouped = sorted(sg_accounts.pop(None, []), key=lambda a: a.get("ccCode", ""))
-            sg_tree = _build_subgroup_tree(sg_accounts, all_subgroups_map) if sg_accounts else []
-            group_total = sum(a["net"] for a in ungrouped if not a.get("_informational")) + sum(n["total"] for n in sg_tree)
-            result.append({
-                "groupId": grp_id,
-                "groupName": grp.group_name if grp else "Ungrouped",
-                "subGroups": sg_tree,
-                "accounts": ungrouped,
-                "total": group_total,
-            })
-        return result
+        return _assemble_group_tree(group_bucket, bs_groups_map, subgroups_by_group)
 
     # Tree building deferred until after bank/cash accounts are placed into groups
 
@@ -1118,14 +1102,6 @@ def get_balance_sheet_report(params):
             bank_liabilities.append(row)
             total_liabilities += abs(net)
 
-    # Ensure ALL BS groups appear in the tree, even those with no CC codes
-    for grp in bs_groups:
-        is_asset = _is_asset_group(grp)
-        if is_asset:
-            asset_by_group.setdefault(grp.id, {})
-        else:
-            liability_by_group.setdefault(grp.id, {})
-
     # 8. P&L retained earnings — inject into Equity group tree
     pl_data, _ = get_profit_loss({
         "to_date": _fmt_date(as_of_date),
@@ -1137,7 +1113,7 @@ def get_balance_sheet_report(params):
     equity_group_id = None
     pl_sg_id = None
     for grp in bs_groups:
-        if "equity" in (grp.group_name or "").lower():
+        if _is_active(grp) and "equity" in (grp.group_name or "").lower():
             equity_group_id = grp.id
             break
     if equity_group_id:
