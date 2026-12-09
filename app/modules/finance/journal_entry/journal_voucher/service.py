@@ -1,4 +1,4 @@
-from app.utils.date_utils import created_ts
+from app.utils.date_utils import created_ts, parse_date
 import json
 import math
 from sqlalchemy.exc import SQLAlchemyError
@@ -226,6 +226,10 @@ def create_journal_voucher(data, user_id):
             return res("projectCode required", [], 400)
         if not fund_source:
             return res("fundSource required", [], 400)
+        try:
+            voucher_date = parse_date(data.get("voucherDate"), "voucherDate") or date.today()
+        except ValueError as ve:
+            return res(str(ve), [], 400)
 
         if not is_creator(project_code, _MODULE, user_id):
             return res("You are not authorized to create journal vouchers", [], 403)
@@ -248,7 +252,7 @@ def create_journal_voucher(data, user_id):
         jv = PettyCashJournalVoucher(
             voucher_uuid    = str(_uuid.uuid4()),
             voucher_no      = _generate_voucher_no(),
-            voucher_date    = date.today(),
+            voucher_date    = voucher_date,
             fund_source     = fund_source,
             project_code    = project_code,
             total_amount    = total,
@@ -373,6 +377,10 @@ def edit_journal_voucher(journal_id, data, user_id):
             return res("Only Draft or Reback records can be edited", [], 400)
         if not is_creator(jv.project_code, _MODULE, user_id):
             return res("You are not authorized to edit this journal voucher", [], 403)
+        try:
+            new_voucher_date = parse_date(data.get("voucherDate"), "voucherDate")
+        except ValueError as ve:
+            return res(str(ve), [], 400)
 
         lines_data = _parse_lines(data)
         err = _validate_lines(jv.fund_source, lines_data)
@@ -405,6 +413,8 @@ def edit_journal_voucher(journal_id, data, user_id):
             ))
 
         jv.total_amount = total
+        if new_voucher_date:
+            jv.voucher_date = new_voucher_date
         jv.updated_by   = user_id
         jv.updated_at   = datetime.utcnow()
 

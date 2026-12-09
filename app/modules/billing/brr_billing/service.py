@@ -62,6 +62,24 @@ def _already_billed_grn(grn_item_id):
     return Decimal(str(result or 0))
 
 
+_QTY_STEP = Decimal("0.0001")   # brb_items.billing_qty is Numeric(17, 4)
+
+
+def _qty_str(d):
+    """Decimal → plain string without trailing zeros or exponent (10, 5.5)."""
+    return format(Decimal(d).normalize(), "f")
+
+
+def _locked_grn_item(grn_item_id):
+    """Fetch a GRN line with a row lock so two bills saved at the same moment
+    cannot both claim the same remaining qty (partial billing)."""
+    return GrnItem.query.filter(GrnItem.id == grn_item_id).with_for_update(of=GrnItem).first()
+
+
+def _locked_srn_item(srn_item_id):
+    return SrnItem.query.filter(SrnItem.id == srn_item_id).with_for_update(of=SrnItem).first()
+
+
 def _already_billed_srn(srn_item_id):
     result = (
         db.session.query(func.coalesce(func.sum(BrbItem.billing_qty), 0))
@@ -412,6 +430,7 @@ def create_brb(data, user_id):
         total_gst   = 0
 
         if billing_type == "GRN":
+            seen_ids = set()
             for row in items:
                 grn_item_id = row.get("grnItemId")
                 billing_qty = Decimal(str(row.get("billingQty") or 0))
@@ -419,8 +438,15 @@ def create_brb(data, user_id):
                 if billing_qty <= 0:
                     db.session.rollback()
                     return res(f"Invalid billingQty for grnItemId {grn_item_id}", [], 400)
+                if billing_qty != billing_qty.quantize(_QTY_STEP):
+                    db.session.rollback()
+                    return res(f"Billing qty for GRN item {grn_item_id} allows at most 4 decimals", [], 400)
+                if str(grn_item_id) in seen_ids:
+                    db.session.rollback()
+                    return res(f"GRN item {grn_item_id} is added more than once", [], 400)
+                seen_ids.add(str(grn_item_id))
 
-                gi = GrnItem.query.get(grn_item_id)
+                gi = _locked_grn_item(grn_item_id)
                 if not gi:
                     db.session.rollback()
                     return res(f"GRN item {grn_item_id} not found", [], 404)
@@ -429,7 +455,11 @@ def create_brb(data, user_id):
                 available = Decimal(str(gi.current_received_qty or 0)) - already
                 if billing_qty > available:
                     db.session.rollback()
-                    return res(f"Only {available} qty available for GRN item {grn_item_id}", [], 400)
+                    return res(
+                        f"Billing qty {_qty_str(billing_qty)} exceeds remaining qty "
+                        f"{_qty_str(max(available, 0))} for GRN item {grn_item_id}",
+                        [], 400,
+                    )
 
                 oi         = gi.order_item
                 rate        = Decimal(str(oi.rate        or 0)) if oi else Decimal('0')
@@ -451,6 +481,7 @@ def create_brb(data, user_id):
                 total_gst   += gst_amount
 
         else:
+            seen_ids = set()
             for row in items:
                 srn_item_id = row.get("srnItemId")
                 billing_qty = Decimal(str(row.get("billingQty") or 0))
@@ -458,8 +489,15 @@ def create_brb(data, user_id):
                 if billing_qty <= 0:
                     db.session.rollback()
                     return res(f"Invalid billingQty for srnItemId {srn_item_id}", [], 400)
+                if billing_qty != billing_qty.quantize(_QTY_STEP):
+                    db.session.rollback()
+                    return res(f"Billing qty for SRN item {srn_item_id} allows at most 4 decimals", [], 400)
+                if str(srn_item_id) in seen_ids:
+                    db.session.rollback()
+                    return res(f"SRN item {srn_item_id} is added more than once", [], 400)
+                seen_ids.add(str(srn_item_id))
 
-                si = SrnItem.query.get(srn_item_id)
+                si = _locked_srn_item(srn_item_id)
                 if not si:
                     db.session.rollback()
                     return res(f"SRN item {srn_item_id} not found", [], 404)
@@ -468,7 +506,11 @@ def create_brb(data, user_id):
                 available = Decimal(str(si.current_received_qty or 0)) - already
                 if billing_qty > available:
                     db.session.rollback()
-                    return res(f"Only {available} qty available for SRN item {srn_item_id}", [], 400)
+                    return res(
+                        f"Billing qty {_qty_str(billing_qty)} exceeds remaining qty "
+                        f"{_qty_str(max(available, 0))} for SRN item {srn_item_id}",
+                        [], 400,
+                    )
 
                 oi          = si.pw_order_item
                 rate        = Decimal(str(oi.rate        or 0)) if oi else Decimal('0')
@@ -903,14 +945,22 @@ def edit_brb(brb_id, data, user_id):
         total_gst   = 0
 
         if brb.billing_type == "GRN":
+            seen_ids = set()
             for row in items:
                 grn_item_id = row.get("grnItemId")
                 billing_qty = Decimal(str(row.get("billingQty") or 0))
                 if billing_qty <= 0:
                     db.session.rollback()
                     return res(f"Invalid billingQty for grnItemId {grn_item_id}", [], 400)
+                if billing_qty != billing_qty.quantize(_QTY_STEP):
+                    db.session.rollback()
+                    return res(f"Billing qty for GRN item {grn_item_id} allows at most 4 decimals", [], 400)
+                if str(grn_item_id) in seen_ids:
+                    db.session.rollback()
+                    return res(f"GRN item {grn_item_id} is added more than once", [], 400)
+                seen_ids.add(str(grn_item_id))
 
-                gi = GrnItem.query.get(grn_item_id)
+                gi = _locked_grn_item(grn_item_id)
                 if not gi:
                     db.session.rollback()
                     return res(f"GRN item {grn_item_id} not found", [], 404)
@@ -919,7 +969,11 @@ def edit_brb(brb_id, data, user_id):
                 available = Decimal(str(gi.current_received_qty or 0)) - already
                 if billing_qty > available:
                     db.session.rollback()
-                    return res(f"Only {available} qty available for GRN item {grn_item_id}", [], 400)
+                    return res(
+                        f"Billing qty {_qty_str(billing_qty)} exceeds remaining qty "
+                        f"{_qty_str(max(available, 0))} for GRN item {grn_item_id}",
+                        [], 400,
+                    )
 
                 oi          = gi.order_item
                 rate        = Decimal(str(oi.rate        or 0)) if oi else Decimal('0')
@@ -936,14 +990,22 @@ def edit_brb(brb_id, data, user_id):
                 total_gst   += gst_amount
 
         else:
+            seen_ids = set()
             for row in items:
                 srn_item_id = row.get("srnItemId")
                 billing_qty = Decimal(str(row.get("billingQty") or 0))
                 if billing_qty <= 0:
                     db.session.rollback()
                     return res(f"Invalid billingQty for srnItemId {srn_item_id}", [], 400)
+                if billing_qty != billing_qty.quantize(_QTY_STEP):
+                    db.session.rollback()
+                    return res(f"Billing qty for SRN item {srn_item_id} allows at most 4 decimals", [], 400)
+                if str(srn_item_id) in seen_ids:
+                    db.session.rollback()
+                    return res(f"SRN item {srn_item_id} is added more than once", [], 400)
+                seen_ids.add(str(srn_item_id))
 
-                si = SrnItem.query.get(srn_item_id)
+                si = _locked_srn_item(srn_item_id)
                 if not si:
                     db.session.rollback()
                     return res(f"SRN item {srn_item_id} not found", [], 404)
@@ -952,7 +1014,11 @@ def edit_brb(brb_id, data, user_id):
                 available = Decimal(str(si.current_received_qty or 0)) - already
                 if billing_qty > available:
                     db.session.rollback()
-                    return res(f"Only {available} qty available for SRN item {srn_item_id}", [], 400)
+                    return res(
+                        f"Billing qty {_qty_str(billing_qty)} exceeds remaining qty "
+                        f"{_qty_str(max(available, 0))} for SRN item {srn_item_id}",
+                        [], 400,
+                    )
 
                 oi          = si.pw_order_item
                 rate        = Decimal(str(oi.rate        or 0)) if oi else Decimal('0')

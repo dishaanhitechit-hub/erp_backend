@@ -652,7 +652,7 @@ def _reconciliation(graph, items, visible):
             billed = {r[0]: _d(r[1]) for r in (
                 db.session.query(BrbItem.grn_item_id, func.sum(BrbItem.billing_qty))
                 .join(BrbMaster, BrbMaster.id == BrbItem.brb_id)
-                .filter(BrbItem.grn_item_id.in_(grn_ids), BrbMaster.workflow_status != REJECTED)
+                .filter(BrbItem.grn_item_id.in_(grn_ids), BrbMaster.workflow_status.notin_((REJECTED, "Cancelled")))
                 .group_by(BrbItem.grn_item_id).all())}
         issued = {r[0]: _d(r[1]) for r in (
             db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty))
@@ -708,7 +708,7 @@ def _reconciliation(graph, items, visible):
             billed = {r[0]: _d(r[1]) for r in (
                 db.session.query(BrbItem.srn_item_id, func.sum(BrbItem.billing_qty))
                 .join(BrbMaster, BrbMaster.id == BrbItem.brb_id)
-                .filter(BrbItem.srn_item_id.in_(srn_ids), BrbMaster.workflow_status != REJECTED)
+                .filter(BrbItem.srn_item_id.in_(srn_ids), BrbMaster.workflow_status.notin_((REJECTED, "Cancelled")))
                 .group_by(BrbItem.srn_item_id).all())}
         agg = defaultdict(lambda: defaultdict(lambda: ZERO))
         for s in srn_lines:
