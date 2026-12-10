@@ -1,47 +1,95 @@
+from datetime import date, timedelta
+
+from flask_jwt_extended import get_jwt_identity
+from sqlalchemy import func
+
 from app.utils.date_utils import created_ts_db
 from app.extensions import db
 from app.response import res
-from app.models.onboarding import OnboardingTask, DEFAULT_TASKS
+from app.models.onboarding import OnboardingTask, DEFAULT_TASKS, CATEGORY_PLAN
 from app.models.employee import Employee
-from datetime import datetime
+
+TASK_STATUSES = ("Pending", "Done", "NA")
+
+
+def _user_name():
+    from app.models.user import User
+    try:
+        uid = get_jwt_identity()
+        u = User.query.get(int(uid)) if uid else None
+        return u.username if u else None
+    except Exception:
+        return None
+
+
+def _summary(tasks):
+    today = date.today()
+    total = len(tasks)
+    closed = sum(1 for t in tasks if t.status in ("Done", "NA"))
+    open_tasks = [t for t in tasks if t.status == "Pending"]
+    overdue = sum(1 for t in open_tasks if t.due_date and t.due_date < today)
+    next_due = min((t.due_date for t in open_tasks if t.due_date), default=None)
+    if total and closed == total:
+        status = "Completed"
+    elif overdue:
+        status = "Overdue"
+    elif closed:
+        status = "In Progress"
+    else:
+        status = "Not Started"
+    return {
+        "total_tasks": total,
+        "done_tasks": closed,
+        "pending_tasks": len(open_tasks),
+        "overdue_tasks": overdue,
+        "next_due": str(next_due) if next_due else None,
+        "progress_pct": round((closed / total) * 100) if total else 0,
+        "onboarding_status": status,
+    }
+
+
+def _emp_brief(emp):
+    return {
+        "id": emp.id,
+        "emp_code": emp.emp_code,
+        "full_name": emp.full_name,
+        "designation": emp.designation,
+        "department": emp.department,
+        "work_location": emp.work_location,
+        "date_of_joining": str(emp.date_of_joining) if emp.date_of_joining else None,
+        "employee_status": emp.employee_status,
+        "reporting_manager": emp.reporting_manager.username if emp.reporting_manager else None,
+    }
 
 
 def get_onboarding_list(data):
-    search = data.get("search", "").strip()
-    q = Employee.query
-
+    search = (data.get("search") or "").strip()
+    q = Employee.query.filter(Employee.id.in_(db.session.query(OnboardingTask.employee_id)))
     if search:
-        q = q.filter(
-            db.or_(
-                Employee.full_name.ilike(f"%{search}%"),
-                Employee.emp_code.ilike(f"%{search}%"),
-            )
-        )
+        q = q.filter(db.or_(Employee.full_name.ilike(f"%{search}%"), Employee.emp_code.ilike(f"%{search}%")))
 
-    employees = q.order_by(Employee.date_of_joining.desc()).all()
+    employees = q.order_by(Employee.date_of_joining.desc().nullslast()).all()
+    by_emp = {}
+    for t in OnboardingTask.query.filter(OnboardingTask.employee_id.in_([e.id for e in employees])).all():
+        by_emp.setdefault(t.employee_id, []).append(t)
+
     result = []
     for emp in employees:
-        tasks = OnboardingTask.query.filter_by(employee_id=emp.id).all()
-        if not tasks:
-            continue
-        total = len(tasks)
-        done = sum(1 for t in tasks if t.status == "Done")
-        result.append({
-            "id": emp.id,
-            "emp_code": emp.emp_code,
-            "full_name": emp.full_name,
-            "designation": emp.designation,
-            "department": emp.department,
-            "date_of_joining": str(emp.date_of_joining) if emp.date_of_joining else None,
-            "employee_status": emp.employee_status,
-            "total_tasks": total,
-            "done_tasks": done,
-            "progress_pct": round((done / total) * 100) if total else 0,
-            "onboarding_status": "Completed" if done == total else ("In Progress" if done > 0 else "Pending"),
-            # onboarding started = first task created (Postgres now(), DB time zone)
-            "createdTs": created_ts_db(min((t.created_at for t in tasks if t.created_at), default=None)),
-        })
+        tasks = by_emp.get(emp.id, [])
+        row = {**_emp_brief(emp), **_summary(tasks)}
+        # onboarding started = first task created (Postgres now(), DB time zone)
+        row["createdTs"] = created_ts_db(min((t.created_at for t in tasks if t.created_at), default=None))
+        result.append(row)
     return res("ok", result)
+
+
+def get_pending_start():
+    """Active employees who have no onboarding checklist yet (newest joiners first)."""
+    started = db.session.query(OnboardingTask.employee_id)
+    emps = (Employee.query.filter(~Employee.id.in_(started))
+            .filter(db.or_(Employee.employee_status.is_(None), Employee.employee_status != "Inactive"))
+            .order_by(Employee.date_of_joining.desc().nullslast(), Employee.id.desc()).limit(200).all())
+    return res("ok", [_emp_brief(e) for e in emps])
 
 
 def get_employee_tasks(emp_id):
@@ -49,63 +97,42 @@ def get_employee_tasks(emp_id):
     if not emp:
         return res("Employee not found", {}, 404)
 
-    tasks = OnboardingTask.query.filter_by(employee_id=emp_id).order_by(
-        OnboardingTask.category, OnboardingTask.id
-    ).all()
+    tasks = OnboardingTask.query.filter_by(employee_id=emp_id).order_by(OnboardingTask.id).all()
+    order = list(CATEGORY_PLAN.keys())
+    tasks.sort(key=lambda t: (order.index(t.category) if t.category in order else len(order), t.category or "", t.id))
+    today = date.today()
 
-    categories = {}
+    rows = []
     for t in tasks:
-        cat = t.category or "General"
-        categories.setdefault(cat, []).append(t.to_dict())
+        d = t.to_dict()
+        d["overdue"] = bool(t.status == "Pending" and t.due_date and t.due_date < today)
+        rows.append(d)
 
-    total = len(tasks)
-    done = sum(1 for t in tasks if t.status == "Done")
-
-    return res("ok", {
-        "employee": {
-            "id": emp.id,
-            "emp_code": emp.emp_code,
-            "full_name": emp.full_name,
-            "designation": emp.designation,
-            "department": emp.department,
-            "date_of_joining": str(emp.date_of_joining) if emp.date_of_joining else None,
-        },
-        "categories": categories,
-        "summary": {
-            "total": total,
-            "done": done,
-            "progress_pct": round((done / total) * 100) if total else 0,
-        },
-    })
+    return res("ok", {"employee": _emp_brief(emp), "tasks": rows, "summary": _summary(tasks)})
 
 
 def init_onboarding(emp_id, data):
     emp = Employee.query.get(emp_id)
     if not emp:
         return res("Employee not found", {}, 404)
+    if OnboardingTask.query.filter_by(employee_id=emp_id).first():
+        return res("Onboarding has already been started for this employee", {}, 400)
 
-    existing = OnboardingTask.query.filter_by(employee_id=emp_id).first()
-    if existing:
-        return res("Onboarding already initialised for this employee", {}, 400)
-
-    custom_tasks = data.get("tasks", [])
-    task_list = custom_tasks if custom_tasks else DEFAULT_TASKS
-
+    base = emp.date_of_joining or date.today()
+    manager = emp.reporting_manager.username if emp.reporting_manager else None
+    task_list = data.get("tasks") or DEFAULT_TASKS
     for item in task_list:
         if isinstance(item, (list, tuple)):
             cat, name = item[0], item[1]
         else:
-            cat = item.get("category", "General")
-            name = item.get("task_name", "")
-
-        task = OnboardingTask(
-            employee_id=emp_id,
-            category=cat,
-            task_name=name,
-            status="Pending",
-        )
-        db.session.add(task)
-
+            cat, name = item.get("category", "General"), item.get("task_name", "")
+        days, owner = CATEGORY_PLAN.get(cat, (7, "HR"))
+        if owner == "Reporting Manager" and manager:
+            owner = manager
+        db.session.add(OnboardingTask(
+            employee_id=emp_id, category=cat, task_name=name, status="Pending",
+            due_date=base + timedelta(days=days), owner=owner,
+        ))
     db.session.commit()
     return get_employee_tasks(emp_id)
 
@@ -116,16 +143,23 @@ def update_task(task_id, data):
         return res("Task not found", {}, 404)
 
     if "status" in data:
+        if data["status"] not in TASK_STATUSES:
+            return res("Status must be Pending, Done or NA", {}, 400)
+        if data["status"] == "NA" and not (data.get("notes") or task.notes):
+            return res("Write a remark when a task is not applicable", {}, 400)
         task.status = data["status"]
-        if data["status"] == "Done" and not task.completed_at:
-            task.completed_at = datetime.utcnow()
-        elif data["status"] != "Done":
+        if data["status"] in ("Done", "NA"):
+            task.completed_at = func.now()
+            task.done_by = _user_name()
+        else:
             task.completed_at = None
+            task.done_by = None
 
-    if "notes" in data:
-        task.notes = data["notes"]
+    for f in ("notes", "owner", "task_name", "category"):
+        if f in data:
+            setattr(task, f, (data[f] or "").strip() or None)
     if "due_date" in data:
-        task.due_date = data["due_date"]
+        task.due_date = data["due_date"] or None
 
     db.session.commit()
     return res("Task updated", task.to_dict())
@@ -135,13 +169,17 @@ def add_task(emp_id, data):
     emp = Employee.query.get(emp_id)
     if not emp:
         return res("Employee not found", {}, 404)
+    name = (data.get("task_name") or "").strip()
+    if not name:
+        return res("Task name is required", {}, 400)
 
     task = OnboardingTask(
         employee_id=emp_id,
-        category=data.get("category", "General"),
-        task_name=data.get("task_name", ""),
-        status=data.get("status", "Pending"),
-        due_date=data.get("due_date"),
+        category=data.get("category") or "General",
+        task_name=name,
+        status="Pending",
+        due_date=data.get("due_date") or None,
+        owner=(data.get("owner") or "").strip() or None,
         notes=data.get("notes"),
     )
     db.session.add(task)
@@ -149,34 +187,28 @@ def add_task(emp_id, data):
     return res("Task added", task.to_dict(), 201)
 
 
+def delete_task(task_id):
+    task = OnboardingTask.query.get(task_id)
+    if not task:
+        return res("Task not found", {}, 404)
+    if task.status != "Pending":
+        return res("Only a pending task can be removed — set it back to Pending first", {}, 400)
+    db.session.delete(task)
+    db.session.commit()
+    return res("Task removed", {})
+
+
 def get_onboarding_stats():
-    from sqlalchemy import func
-
-    total_employees = Employee.query.count()
-
-    emp_ids_with_onboarding = db.session.query(
-        OnboardingTask.employee_id
-    ).distinct().all()
-    emp_ids = [r[0] for r in emp_ids_with_onboarding]
-
-    completed = 0
-    in_progress = 0
-    pending = 0
-
-    for eid in emp_ids:
-        tasks = OnboardingTask.query.filter_by(employee_id=eid).all()
-        total = len(tasks)
-        done = sum(1 for t in tasks if t.status == "Done")
-        if done == total:
-            completed += 1
-        elif done > 0:
-            in_progress += 1
-        else:
-            pending += 1
-
+    by_emp = {}
+    for t in OnboardingTask.query.all():
+        by_emp.setdefault(t.employee_id, []).append(t)
+    counts = {"Completed": 0, "In Progress": 0, "Not Started": 0, "Overdue": 0}
+    for tasks in by_emp.values():
+        counts[_summary(tasks)["onboarding_status"]] += 1
     return res("ok", {
-        "total_onboarding": len(emp_ids),
-        "completed": completed,
-        "in_progress": in_progress,
-        "pending": pending,
+        "total_onboarding": len(by_emp),
+        "completed": counts["Completed"],
+        "in_progress": counts["In Progress"],
+        "pending": counts["Not Started"],
+        "overdue": counts["Overdue"],
     })

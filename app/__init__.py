@@ -337,6 +337,12 @@ def create_app():
     from .modules.hr.onboarding.routes import onboarding_bp
     app.register_blueprint(onboarding_bp, url_prefix="/hr/onboarding")
 
+    from .models import hr_letter, employee_exit  # noqa — registers HrLetter / EmployeeExit with Alembic
+    from .modules.hr.letters.routes import letters_bp
+    app.register_blueprint(letters_bp, url_prefix="/hr/letters")
+    from .modules.hr.exit.routes import exit_bp
+    app.register_blueprint(exit_bp, url_prefix="/hr/exit")
+
     from .models import gang_tracker  # noqa — registers GangMember & GangFollowupLog with Alembic
     from .modules.hr.gang_tracker.routes import gang_tracker_bp
     app.register_blueprint(gang_tracker_bp, url_prefix="/hr/gang-tracker")

@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import date, timedelta
 from app.extensions import db
 from app.response import res
 from app.models.employee import Employee
@@ -30,18 +31,56 @@ def get_all_employees(data):
 
 
 def get_employee(emp_id):
+    from app.models.onboarding import OnboardingTask
+    from app.models.employee_exit import EmployeeExit
+    from app.models.hr_letter import HrLetter
+
     emp = Employee.query.get(emp_id)
     if not emp:
         return res("Employee not found", {}, 404)
-    return res("ok", emp.to_detail_dict())
+    d = emp.to_detail_dict()
+    tasks = OnboardingTask.query.filter_by(employee_id=emp.id).all()
+    done = sum(1 for t in tasks if t.status in ("Done", "NA"))
+    d["onboarding"] = {"total": len(tasks), "done": done,
+                       "pct": round(done / len(tasks) * 100) if tasks else 0} if tasks else None
+    d["letters"] = [{"id": l.id, "ref_no": l.ref_no, "letter_type": l.letter_type, "status": l.status,
+                     "letter_date": str(l.letter_date) if l.letter_date else None, "print_uuid": l.print_uuid}
+                    for l in HrLetter.query.filter_by(employee_id=emp.id).order_by(HrLetter.id.desc()).all()]
+    x = EmployeeExit.query.filter_by(employee_id=emp.id).filter(EmployeeExit.status != "Cancelled") \
+        .order_by(EmployeeExit.id.desc()).first()
+    d["exit"] = x.to_dict() if x else None
+    return res("ok", d)
+
+
+def get_summary():
+    """Head-count figures for the Employee Master list."""
+    from sqlalchemy import func
+    rows = db.session.query(Employee.employee_status, func.count()).group_by(Employee.employee_status).all()
+    by_status = {(k or "Active"): v for k, v in rows}
+    month_start = date.today().replace(day=1)
+    joined = Employee.query.filter(Employee.date_of_joining >= month_start).count()
+    probation = Employee.query.filter(Employee.probation_end_date.isnot(None),
+                                      Employee.probation_end_date >= date.today(),
+                                      Employee.probation_end_date <= date.today() + timedelta(days=30),
+                                      Employee.confirmation_date.is_(None)).count()
+    return res("ok", {"total": sum(by_status.values()), "by_status": by_status,
+                      "joined_this_month": joined, "probation_due_30d": probation})
+
+
+def get_next_code():
+    from app.modules.hr.recruitment.service import next_emp_code
+    return res("ok", {"emp_code": next_emp_code()})
 
 
 def create_employee(data):
-    if not data.get("emp_code") or not data.get("full_name"):
-        return res("emp_code and full_name are required", {}, 400)
-
+    data = {k: (None if isinstance(v, str) and not v.strip() else v) for k, v in data.items()}
+    if not data.get("full_name"):
+        return res("Full name is required", {}, 400)
+    if not data.get("emp_code"):
+        from app.modules.hr.recruitment.service import next_emp_code
+        data["emp_code"] = next_emp_code()
     if Employee.query.filter_by(emp_code=data["emp_code"]).first():
-        return res("Employee code already exists", {}, 400)
+        return res(f"Employee code {data['emp_code']} already exists", {}, 400)
 
     emp = Employee(
         emp_code=data["emp_code"],
@@ -67,7 +106,7 @@ def create_employee(data):
         department=data.get("department"),
         date_of_joining=data.get("date_of_joining"),
         employment_type=data.get("employment_type"),
-        employee_status=data.get("employee_status", "Active"),
+        employee_status=data.get("employee_status") or "Active",
         grade_band=data.get("grade_band"),
         reporting_manager_id=data.get("reporting_manager_id"),
         work_location=data.get("work_location"),
@@ -76,11 +115,11 @@ def create_employee(data):
         confirmation_date=data.get("confirmation_date"),
         work_email=data.get("work_email"),
         desk_seat_number=data.get("desk_seat_number"),
-        ctc_annual=data.get("ctc_annual", 0),
-        basic_monthly=data.get("basic_monthly", 0),
-        hra_monthly=data.get("hra_monthly", 0),
-        special_allowance=data.get("special_allowance", 0),
-        other_allowances=data.get("other_allowances", 0),
+        ctc_annual=data.get("ctc_annual") or 0,
+        basic_monthly=data.get("basic_monthly") or 0,
+        hra_monthly=data.get("hra_monthly") or 0,
+        special_allowance=data.get("special_allowance") or 0,
+        other_allowances=data.get("other_allowances") or 0,
         pf_applicable=data.get("pf_applicable", True),
         pf_uan=data.get("pf_uan"),
         esi_applicable=data.get("esi_applicable", False),
@@ -134,7 +173,10 @@ def update_employee(emp_id, data):
     ]
     for f in fields:
         if f in data:
-            setattr(emp, f, data[f])
+            v = data[f]
+            setattr(emp, f, None if isinstance(v, str) and not v.strip() else v)
+    if not (emp.full_name or "").strip():
+        return res("Full name is required", {}, 400)
 
     db.session.commit()
     return res("Employee updated", emp.to_detail_dict())

@@ -1,4 +1,15 @@
 from app.extensions import db
+from app.utils.date_utils import created_ts_db
+
+# Days after the date of joining each category should be finished by,
+# and who usually does it — used to fill due date and owner when onboarding starts.
+CATEGORY_PLAN = {
+    "Documentation": (0, "HR"),
+    "IT Setup": (0, "IT"),
+    "HR Formalities": (3, "HR"),
+    "Induction": (7, "Reporting Manager"),
+    "Training": (30, "Reporting Manager"),
+}
 
 DEFAULT_TASKS = [
     ("Documentation", "Collect offer letter acceptance"),
@@ -34,6 +45,8 @@ class OnboardingTask(db.Model):
     due_date = db.Column(db.Date)
     completed_at = db.Column(db.DateTime)
     notes = db.Column(db.Text)
+    owner = db.Column(db.String(100))      # team / person responsible
+    done_by = db.Column(db.String(100))
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
     employee = db.relationship("Employee", backref="onboarding_tasks")
@@ -47,5 +60,8 @@ class OnboardingTask(db.Model):
             "status": self.status,
             "due_date": str(self.due_date) if self.due_date else None,
             "completed_at": str(self.completed_at) if self.completed_at else None,
+            "completedTs": created_ts_db(self.completed_at),
             "notes": self.notes,
+            "owner": self.owner,
+            "done_by": self.done_by,
         }

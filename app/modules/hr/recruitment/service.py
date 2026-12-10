@@ -183,6 +183,13 @@ def get_candidate_detail(candidate_id):
     parsed = parsed_json(c.cv_parsed) or {}
     d["work_history"] = parsed.get("work_history") or []
     d["education_list"] = parsed.get("education") or []
+    d["letters"] = [
+        {"id": l.id, "letter_type": l.letter_type, "ref_no": l.ref_no, "status": l.status,
+         "letter_date": str(l.letter_date) if l.letter_date else None}
+        for l in sorted(c.letters, key=lambda l: l.id, reverse=True) if l.status != "Cancelled"
+    ]
+    emp_id = next((l.employee_id for l in c.letters if l.employee_id), None)
+    d["employee_id"] = emp_id
     return res("ok", d)
 
 
@@ -345,6 +352,9 @@ def _check_move(candidate, to_stage, reason, remarks):
             return "Only a candidate at Offer can be marked as Joined."
         if not candidate.offer_letter_generated:
             return "Cannot mark as Joined — Offer Letter has not been generated yet."
+        offers = [l for l in candidate.letters if l.letter_type == "offer" and l.status != "Cancelled"]
+        if offers and not any(l.status == "Accepted" for l in offers):
+            return "Cannot mark as Joined — record the candidate's acceptance on the offer letter first."
         if not candidate.appointment_letter_generated:
             return "Cannot mark as Joined — Appointment Letter has not been generated yet."
     if to_stage == "Offer":
@@ -491,49 +501,62 @@ def check_duplicates(data):
     return res("ok", find_duplicates(data.get("email"), data.get("mobile"), data.get("exclude_id")))
 
 
-def _auto_init_onboarding(candidate):
-    from app.models.onboarding import OnboardingTask, DEFAULT_TASKS
+def _first_number(text):
+    m = re.search(r"\d+(?:\.\d+)?", str(text or "").replace(",", ""))
+    return float(m.group()) if m else None
 
-    # Try to find existing employee by email
+
+def next_emp_code():
+    """Next code in the EMP-0001 series."""
+    rows = db.session.query(Employee.emp_code).filter(Employee.emp_code.op("~")(r"^EMP-\d+$")).all()
+    n = max((int(r[0].split("-")[1]) for r in rows), default=0) + 1
+    return f"EMP-{n:04d}"
+
+
+def _auto_init_onboarding(candidate):
+    """Candidate joined: create (or find) the employee from the letters and start the onboarding checklist."""
+    from app.models.onboarding import OnboardingTask
+    from app.modules.hr.letters.service import joining_details
+    from app.modules.hr.onboarding.service import init_onboarding
+
+    d = joining_details(candidate)
     emp = None
     if candidate.email:
-        emp = Employee.query.filter_by(work_email=candidate.email).first()
-        if not emp:
-            emp = Employee.query.filter_by(personal_email=candidate.email).first()
+        emp = (Employee.query.filter_by(work_email=candidate.email).first()
+               or Employee.query.filter_by(personal_email=candidate.email).first())
 
-    # Auto-create employee record if not found
     if not emp:
-        suffix = ''.join(random.choices(string.digits, k=4))
-        emp_code = f"EMP-{suffix}"
-        while Employee.query.filter_by(emp_code=emp_code).first():
-            suffix = ''.join(random.choices(string.digits, k=4))
-            emp_code = f"EMP-{suffix}"
-
         job = candidate.job_opening
+        num = lambda k: d.get(k) or 0  # noqa: E731
         emp = Employee(
-            emp_code=emp_code,
-            full_name=candidate.name,
-            work_email=candidate.email,
-            designation=job.title if job else None,
-            department=job.department if job else None,
+            emp_code=next_emp_code(),
+            full_name=d.get("name") or candidate.name,
+            personal_email=candidate.email,
+            personal_mobile=candidate.mobile,
+            current_address=d.get("address"),
+            designation=d.get("position") or (job.title if job else None),
+            department=d.get("department") or (job.department if job else None),
+            work_location=d.get("location") or (job.location if job else None),
+            employment_type=d.get("employment_type") or (job.job_type if job else None),
+            date_of_joining=d.get("date_of_joining") or date.today(),
+            ctc_annual=num("ctc_annual") or _first_number(candidate.expected_ctc) or 0,
+            basic_monthly=num("basic_monthly"), hra_monthly=num("hra_monthly"),
+            special_allowance=num("special_allowance"), other_allowances=num("other_allowances"),
+            total_experience=int(_first_number(candidate.total_experience) or 0) or None,
+            primary_skills=candidate.skills,
+            cv_url=candidate.resume_url,
             employee_status="Active",
         )
         db.session.add(emp)
         db.session.flush()
+        for l in candidate.letters:  # the letters now belong to the employee too
+            if not l.employee_id:
+                l.employee_id = emp.id
 
-    # Init onboarding tasks if not already done
-    existing = OnboardingTask.query.filter_by(employee_id=emp.id).first()
-    if not existing:
-        for item in DEFAULT_TASKS:
-            cat, name = item[0], item[1]
-            task = OnboardingTask(
-                employee_id=emp.id,
-                category=cat,
-                task_name=name,
-                status="Pending",
-            )
-            db.session.add(task)
-        db.session.commit()
+    db.session.commit()
+    if not OnboardingTask.query.filter_by(employee_id=emp.id).first():
+        init_onboarding(emp.id, {})
+    return emp
 
 
 def mark_offer_letter(candidate_id):

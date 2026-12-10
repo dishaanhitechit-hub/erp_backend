@@ -1,7 +1,7 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required
 from app.middleware.permission_middleware import page_permission
-from .service import get_all_employees, get_employee, create_employee, update_employee, get_departments, upload_employee_doc, get_my_profile
+from .service import get_all_employees, get_employee, create_employee, update_employee, get_departments, upload_employee_doc, get_my_profile, get_summary, get_next_code
 from flask_jwt_extended import get_jwt_identity
 
 employee_bp = Blueprint("employee", __name__)
@@ -59,3 +59,17 @@ def api_departments():
 @page_permission("employee_management", "EDIT")
 def api_upload_employee_doc(emp_id):
     return upload_employee_doc(emp_id, request.files.get("file"), request.form)
+
+
+@employee_bp.route("/summary", methods=["GET"])
+@jwt_required()
+@page_permission("employee_management", "VIEW")
+def api_summary():
+    return get_summary()
+
+
+@employee_bp.route("/next-code", methods=["GET"])
+@jwt_required()
+@page_permission("employee_management", "VIEW")
+def api_next_code():
+    return get_next_code()
