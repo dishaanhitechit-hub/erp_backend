@@ -1,7 +1,7 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required
 from app.middleware.permission_middleware import page_permission
-from .service import get_all_employees, get_employee, create_employee, update_employee, get_departments, upload_employee_doc, get_my_profile, get_summary, get_next_code
+from .service import get_all_employees, get_employee, create_employee, update_employee, get_departments, upload_employee_doc, get_my_profile, get_summary, get_next_code, login_options, set_employee_login
 from flask_jwt_extended import get_jwt_identity
 
 employee_bp = Blueprint("employee", __name__)
@@ -73,3 +73,17 @@ def api_summary():
 @page_permission("employee_management", "VIEW")
 def api_next_code():
     return get_next_code()
+
+
+@employee_bp.route("/login-options", methods=["GET"])
+@jwt_required()
+@page_permission("employee_management", "EDIT")
+def api_login_options():
+    return login_options()
+
+
+@employee_bp.route("/<int:emp_id>/login", methods=["PUT"])
+@jwt_required()
+@page_permission("employee_management", "EDIT")
+def api_set_employee_login(emp_id):
+    return set_employee_login(emp_id, request.get_json() or {})

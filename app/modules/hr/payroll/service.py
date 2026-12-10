@@ -79,12 +79,22 @@ def run_payroll(data):
     db.session.add(payroll_run)
     db.session.flush()
 
-    employees = Employee.query.filter_by(employee_status="Active").all()
+    import calendar
+    days_in_month = calendar.monthrange(int(year), int(month))[1]
+    use_att = bool(data.get("use_attendance"))
+    lop_map = _lop_days(int(year), int(month)) if use_att else {}
+
+    employees = Employee.query.filter(Employee.employee_status.in_(["Active", "On Notice"])).all()
     for emp in employees:
         basic = float(emp.basic_monthly or 0)
         hra = float(emp.hra_monthly or 0)
         special = float(emp.special_allowance or 0)
         others = float(emp.other_allowances or 0)
+        full_gross = basic + hra + special + others
+        lop_days = min(lop_map.get(emp.id, 0), days_in_month)
+        lop_amt = round(full_gross / days_in_month * lop_days, 2) if lop_days else 0
+        factor = (days_in_month - lop_days) / days_in_month
+        basic, hra, special, others = (round(x * factor, 2) for x in (basic, hra, special, others))
         gross = basic + hra + special + others
 
         pf = round(basic * 0.12, 2) if emp.pf_applicable else 0
@@ -97,8 +107,9 @@ def run_payroll(data):
         entry = PayrollEntry(
             payroll_run_id=payroll_run.id,
             employee_id=emp.id,
-            days_worked=26,
-            working_days=26,
+            days_worked=round(days_in_month - lop_days),
+            working_days=days_in_month,
+            lop=lop_amt,
             basic=basic,
             hra=hra,
             special_allowance=special,
@@ -115,6 +126,54 @@ def run_payroll(data):
 
     db.session.commit()
     return res("Payroll run created", payroll_run.to_dict(), 201)
+
+
+def _lop_days(year, month):
+    """Loss-of-pay days per employee for a month, from Attendance and Leave:
+    absent on a working day (no attendance, no approved leave), half days count ½,
+    and approved leave of an unpaid type (e.g. LOP)."""
+    import calendar
+    from datetime import timedelta
+    from app.models.hr_time import HrAttendance, HrLeaveRequest
+    from app.modules.hr.timeoff.common import day_type, get_settings, holidays_between, tracking_from
+
+    start = max(date(year, month, 1), tracking_from())
+    end = min(date(year, month, calendar.monthrange(year, month)[1]), date.today() - timedelta(days=1))
+    if end < start:
+        return {}
+    s = get_settings()
+    hol = holidays_between(start, end)
+    working = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    working = [d for d in working if day_type(d, s, hol) == "Working"]
+    att = {(a.employee_id, a.att_date): a for a in HrAttendance.query.filter(HrAttendance.att_date.between(start, end)).all()}
+    leave, unpaid = {}, {}
+    for r in HrLeaveRequest.query.filter(HrLeaveRequest.status == "Approved", HrLeaveRequest.from_date <= end,
+                                         HrLeaveRequest.to_date >= start).all():
+        d = max(r.from_date, start)
+        while d <= min(r.to_date, end):
+            leave[(r.employee_id, d)] = 0.5 if r.half_day else 1
+            if r.leave_type and not r.leave_type.is_paid:
+                unpaid[(r.employee_id, d)] = 0.5 if r.half_day else 1
+            d += timedelta(days=1)
+    out = {}
+    for emp in Employee.query.filter(Employee.employee_status.in_(["Active", "On Notice"])).all():
+        n = 0.0
+        for d in working:
+            if emp.date_of_joining and d < emp.date_of_joining:
+                n += 1          # not yet joined: not paid for these days
+                continue
+            k = (emp.id, d)
+            a = att.get(k)
+            if k in unpaid:
+                n += unpaid[k]
+            elif a and a.status == "Absent":
+                n += 1
+            elif a and a.status == "Half Day" and k not in leave:
+                n += 0.5
+            elif not a and k not in leave:
+                n += 1
+        out[emp.id] = n
+    return out
 
 
 def update_payroll_status(entry_id, data):

@@ -30,6 +30,9 @@ class User(db.Model):
 
 
     is_active = db.Column(db.Boolean, default=True)
+    # True = this login deliberately has no employee record (outside staff, test / system logins).
+    # The user ↔ employee sync then never links or creates one for it.
+    employee_opt_out = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     global_role_id = db.Column(db.Integer, db.ForeignKey("roles.id"))
 

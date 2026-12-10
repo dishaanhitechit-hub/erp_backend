@@ -12,6 +12,7 @@ from .service import ( create_user,create_project,delete_role,
                        update_user,get_project_by_id,update_project,
                        update_roles_by_project_code,delete_project_location,
                        create_project_location,update_project_location,get_project_locations,
+                       employee_options,user_employee_sync,
                        )
 
 
@@ -30,6 +31,22 @@ def create_user_route():
         return res(result["error"], code=400)
 
     return result
+
+@setting_bp.route("/employee-options", methods=["GET"])
+@login_required
+@require_super_admin
+def employee_options_route():
+    # employees with no login yet, for "pick from employee directory" on the user form
+    return employee_options(request.args.get("search"))
+
+
+@setting_bp.route("/user-employee-sync", methods=["GET", "POST"])
+@login_required
+@require_super_admin
+def user_employee_sync_route():
+    # GET = preview, POST = apply (same as scripts/sync_users_employees.py)
+    return user_employee_sync(apply=request.method == "POST")
+
 
 @setting_bp.route("/create-project", methods=["POST"])
 @login_required

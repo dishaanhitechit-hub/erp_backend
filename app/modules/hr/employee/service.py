@@ -46,6 +46,9 @@ def get_employee(emp_id):
     d["letters"] = [{"id": l.id, "ref_no": l.ref_no, "letter_type": l.letter_type, "status": l.status,
                      "letter_date": str(l.letter_date) if l.letter_date else None, "print_uuid": l.print_uuid}
                     for l in HrLetter.query.filter_by(employee_id=emp.id).order_by(HrLetter.id.desc()).all()]
+    from app.models.user import User
+    from app.modules.hr.employee.user_link import user_brief
+    d["login"] = user_brief(User.query.get(emp.user_id)) if emp.user_id else None
     x = EmployeeExit.query.filter_by(employee_id=emp.id).filter(EmployeeExit.status != "Cancelled") \
         .order_by(EmployeeExit.id.desc()).first()
     d["exit"] = x.to_dict() if x else None
@@ -141,8 +144,58 @@ def create_employee(data):
         other_doc_urls=data.get("other_doc_urls"),
     )
     db.session.add(emp)
+    db.session.flush()
+    if data.get("user_id"):
+        from app.models.user import User
+        from app.modules.hr.employee import user_link
+        u = User.query.get(int(data["user_id"]))
+        if not u:
+            db.session.rollback()
+            return res("Login not found", {}, 404)
+        try:
+            user_link.link(u, emp)
+        except user_link.LinkError as err:
+            db.session.rollback()
+            return res(str(err), {}, 409)
     db.session.commit()
     return res("Employee created", emp.to_detail_dict(), 201)
+
+
+def login_options():
+    """ERP logins that have no employee yet (to link one to an employee)."""
+    from app.modules.hr.employee import user_link
+    return res("ok", user_link.free_users())
+
+
+def set_employee_login(emp_id, data):
+    """Link a login to this employee ({"user_id": n}) or remove the link ({"user_id": null}).
+    Removing keeps both records: the employee stays, the login keeps working without an employee."""
+    from app.models.user import User
+    from app.modules.hr.employee import user_link
+    emp = Employee.query.get(emp_id)
+    if not emp:
+        return res("Employee not found", {}, 404)
+    uid = data.get("user_id")
+    try:
+        if uid:
+            u = User.query.get(int(uid))
+            if not u:
+                return res("Login not found", {}, 404)
+            if emp.user_id and emp.user_id != u.id:
+                user_link.unlink_employee(emp)
+            user_link.link(u, emp)
+            msg = f"Linked to login {u.username}"
+        else:
+            old = user_link.unlink_employee(emp)
+            msg = f"Login {old.username} unlinked; it keeps working without an employee record" if old \
+                else "No login was linked"
+    except user_link.LinkError as err:
+        db.session.rollback()
+        return res(str(err), {}, 409)
+    db.session.commit()
+    d = emp.to_detail_dict()
+    d["login"] = user_link.user_brief(User.query.get(emp.user_id)) if emp.user_id else None
+    return res(msg, d)
 
 
 def update_employee(emp_id, data):
@@ -234,9 +287,8 @@ def get_my_profile(user_id):
     user = User.query.get(int(user_id))
     if not user:
         return res("User not found", {}, 404)
-    emp = None
-    if user.emp_code:
-        emp = Employee.query.filter(func.upper(Employee.emp_code) == user.emp_code.strip().upper()).first()
+    from app.modules.hr.timeoff.common import employee_of_user
+    emp = employee_of_user(user.id)
 
     projects = []
     for r in ProjectUserRole.query.filter_by(user_id=user.id).all():

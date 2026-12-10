@@ -64,6 +64,19 @@ def create_user(request): # Test done & pass
     if not role:
         return res("Role not found", code=404)
 
+    # Employee record: new (default) | existing (from the employee directory) | none
+    from app.modules.hr.employee import user_link
+    emp_choice = (request.form.get("employeeLink") or "new").strip().lower()
+    emp_pick = request.form.get("employeeId")
+    if emp_choice == "existing":
+        from app.models.employee import Employee
+        picked = Employee.query.get(int(emp_pick)) if str(emp_pick or "").isdigit() else None
+        if not picked:
+            return res("Pick the employee from the employee directory", code=400)
+        if picked.user_id:
+            return res(f"{picked.full_name} ({picked.emp_code}) already has a login", code=409)
+        emp_code = picked.emp_code     # the login takes the employee's code
+
     status_value = True
 
     if is_active is not None:
@@ -83,6 +96,12 @@ def create_user(request): # Test done & pass
 
     db.session.add(user)
     db.session.flush()
+
+    try:
+        linked_emp = user_link.apply_choice(user, emp_choice, emp_pick)
+    except user_link.LinkError as err:
+        db.session.rollback()
+        return res(str(err), code=409)
 
     if signatureFile:
         user.signature = upload_file_to_bunny(
@@ -111,12 +130,32 @@ def create_user(request): # Test done & pass
         "role":user.global_role.name if user.global_role else None,
         "status":user.is_active,
         "signatureUrl": user.signature,
-        "profilePictureUrl": user.profile_picture
+        "profilePictureUrl": user.profile_picture,
+        "employee": _emp_json(linked_emp),
+        "employeeOptOut": bool(user.employee_opt_out),
 
     }]
     return res(
         "User created", data,code=200
     )
+
+
+def _emp_json(e):
+    if not e:
+        return None
+    return {"id": e.id, "empCode": e.emp_code, "name": e.full_name, "designation": e.designation,
+            "department": e.department, "status": e.employee_status}
+
+
+def employee_options(search=None):
+    """Employees with no login yet (user form: 'pick from employee directory')."""
+    from app.modules.hr.employee import user_link
+    return res("ok", user_link.free_employees(search))
+
+
+def user_employee_sync(apply=False):
+    from app.modules.hr.employee import user_link
+    return res("Applied" if apply else "Preview (nothing changed)", user_link.sync(apply=apply), 200)
 
 def parse_date(date_str): #Test done & pass
     try:
@@ -808,6 +847,8 @@ def get_all_users(projectCode=None):  # Test done & pass
         )
 
     users = query.all()
+    from app.modules.hr.employee import user_link
+    emp_by_user = user_link.links_by_user([u.id for u in users])
 
     data = [{
         # users.created_at is filled by Postgres now() (DB time zone), not utcnow
@@ -820,7 +861,9 @@ def get_all_users(projectCode=None):  # Test done & pass
         "mobile": u.mobile,
         "whatsapp": u.wp_mobile,
         "role": u.global_role.name if u.global_role else None,
-        "status": u.is_active
+        "status": u.is_active,
+        "employee": _emp_json(emp_by_user.get(u.id)),
+        "employeeOptOut": bool(u.employee_opt_out),
     } for u in users]
     return data
 
@@ -1064,6 +1107,8 @@ def get_user_by_id(userId):
         "password": "",
         "signatureUrl": user.signature,
         "profilePictureUrl": user.profile_picture,
+        "employee": _emp_json(_linked_employee(user)),
+        "employeeOptOut": bool(user.employee_opt_out),
         **_audit(user),
     }]
 
@@ -1111,6 +1156,16 @@ def update_user(userId, request):
     # password update
     if password:
         user.set_password(password)
+
+    # Employee record change (only when the form sends it)
+    emp_choice = request.form.get("employeeLink")
+    if emp_choice:
+        from app.modules.hr.employee import user_link
+        try:
+            user_link.apply_choice(user, emp_choice, request.form.get("employeeId"))
+        except user_link.LinkError as err:
+            db.session.rollback()
+            return res(str(err), code=409)
 
     # file upload
     # base_url = request.host_url
@@ -1187,10 +1242,17 @@ def update_user(userId, request):
         "role": user.global_role.name if user.global_role else None,
         "status": user.is_active,
         "signatureUrl": user.signature,
-        "profilePictureUrl": user.profile_picture
+        "profilePictureUrl": user.profile_picture,
+        "employee": _emp_json(_linked_employee(user)),
+        "employeeOptOut": bool(user.employee_opt_out),
     }]
 
     return res("User updated successfully", data, 200)
+
+
+def _linked_employee(user):
+    from app.modules.hr.employee import user_link
+    return user_link.employee_of(user)
 
 
 

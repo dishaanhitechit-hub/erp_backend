@@ -1,0 +1,343 @@
+"""Attendance, leave and comp-off.
+
+Leave balances are a ledger: every credit (yearly quota, comp-off for working on a
+Sunday / holiday, HR adjustment) and every debit (approved leave) is one row, and
+the balance is the sum. Nothing is overwritten, so HR can always see why a balance
+is what it is.
+"""
+import json
+
+from app.extensions import db
+from app.utils.date_utils import created_ts_db
+
+HOLIDAY_TYPES = ["National", "Festival", "Company", "Optional"]
+LEDGER_TYPES = ["Opening", "Quota", "Comp-off", "Taken", "Adjustment", "Reversal"]
+REQUEST_STATUSES = ["Pending", "Approved", "Rejected", "Cancelled"]
+DAY_STATUSES = ["Present", "Half Day", "Absent", "On Leave", "Holiday", "Week Off"]
+
+# Rules HR sets on the Leave › Settings tab. "sunday" covers every weekly off day.
+DEFAULT_SETTINGS = {
+    "week_off_days": [6],            # Python weekday(): Monday 0 … Sunday 6
+    "approver_user_ids": [],         # get every leave request, besides the reporting manager
+    "email_notify": True,
+    "comp_off": {
+        "auto_approve": False,
+        "rules": {
+            # day type → which leave goes up, and by how much
+            "sunday":   {"enabled": True, "leave_type_id": None, "full_day_hours": 8, "full_day_credit": 1, "half_day_hours": 4, "half_day_credit": 0.5},
+            "national": {"enabled": True, "leave_type_id": None, "full_day_hours": 8, "full_day_credit": 2, "half_day_hours": 4, "half_day_credit": 1},
+            "holiday":  {"enabled": True, "leave_type_id": None, "full_day_hours": 8, "full_day_credit": 1, "half_day_hours": 4, "half_day_credit": 0.5},
+        },
+    },
+    "attendance": {
+        "full_day_hours": 8,
+        "half_day_hours": 4,
+        "allow_outside_if_no_site": False,   # employee with no site mapped and no site at all
+        "tracking_from": None,               # absences count from this date (default: first attendance marked)
+    },
+}
+
+DEFAULT_LEAVE_TYPES = [
+    ("CL", "Casual Leave", 12, False),
+    ("SL", "Sick Leave", 7, False),
+    ("EL", "Earned Leave", 15, True),
+    ("CO", "Compensatory Off", 0, False),
+    ("LOP", "Loss of Pay", 0, False),
+]
+
+
+def _f(v):
+    return float(v) if v is not None else None
+
+
+class HrSetting(db.Model):
+    __tablename__ = "hr_settings"
+
+    key = db.Column(db.String(60), primary_key=True)
+    value = db.Column(db.Text)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+
+
+class HrHoliday(db.Model):
+    __tablename__ = "hr_holidays"
+
+    id = db.Column(db.Integer, primary_key=True)
+    holiday_date = db.Column(db.Date, nullable=False, unique=True, index=True)
+    name = db.Column(db.String(120), nullable=False)
+    holiday_type = db.Column(db.String(20), nullable=False, default="Festival")
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "holiday_date": str(self.holiday_date),
+            "name": self.name,
+            "holiday_type": self.holiday_type,
+            "createdTs": created_ts_db(self.created_at),
+        }
+
+
+class HrLeaveType(db.Model):
+    __tablename__ = "hr_leave_types"
+
+    id = db.Column(db.Integer, primary_key=True)
+    code = db.Column(db.String(10), nullable=False, unique=True)
+    name = db.Column(db.String(60), nullable=False)
+    annual_quota = db.Column(db.Numeric(6, 2), default=0)
+    carry_forward = db.Column(db.Boolean, default=False)
+    allow_half_day = db.Column(db.Boolean, default=True)
+    allow_negative = db.Column(db.Boolean, default=False)   # e.g. Loss of Pay — no balance needed
+    is_paid = db.Column(db.Boolean, default=True)
+    is_active = db.Column(db.Boolean, default=True)
+    sort_order = db.Column(db.Integer, default=0)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "code": self.code,
+            "name": self.name,
+            "annual_quota": _f(self.annual_quota) or 0,
+            "carry_forward": bool(self.carry_forward),
+            "allow_half_day": bool(self.allow_half_day),
+            "allow_negative": bool(self.allow_negative),
+            "is_paid": bool(self.is_paid),
+            "is_active": bool(self.is_active),
+            "sort_order": self.sort_order or 0,
+        }
+
+
+class HrLeaveLedger(db.Model):
+    __tablename__ = "hr_leave_ledger"
+
+    id = db.Column(db.Integer, primary_key=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id"), nullable=False, index=True)
+    leave_type_id = db.Column(db.Integer, db.ForeignKey("hr_leave_types.id"), nullable=False, index=True)
+    year = db.Column(db.Integer, nullable=False, index=True)
+    entry_type = db.Column(db.String(20), nullable=False)
+    days = db.Column(db.Numeric(6, 2), nullable=False)     # + credit, − debit
+    entry_date = db.Column(db.Date)
+    ref_type = db.Column(db.String(20))                   # request / attendance
+    ref_id = db.Column(db.Integer)
+    remarks = db.Column(db.Text)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    leave_type = db.relationship("HrLeaveType")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "employee_id": self.employee_id,
+            "leave_type_id": self.leave_type_id,
+            "leave_code": self.leave_type.code if self.leave_type else None,
+            "leave_name": self.leave_type.name if self.leave_type else None,
+            "year": self.year,
+            "entry_type": self.entry_type,
+            "days": _f(self.days),
+            "entry_date": str(self.entry_date) if self.entry_date else None,
+            "ref_type": self.ref_type,
+            "ref_id": self.ref_id,
+            "remarks": self.remarks,
+            "createdTs": created_ts_db(self.created_at),
+        }
+
+
+class HrLeaveRequest(db.Model):
+    __tablename__ = "hr_leave_requests"
+
+    id = db.Column(db.Integer, primary_key=True)
+    request_no = db.Column(db.String(40), unique=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id"), nullable=False, index=True)
+    leave_type_id = db.Column(db.Integer, db.ForeignKey("hr_leave_types.id"), nullable=False)
+    from_date = db.Column(db.Date, nullable=False)
+    to_date = db.Column(db.Date, nullable=False)
+    half_day = db.Column(db.String(10))          # None / First half / Second half (single day only)
+    days = db.Column(db.Numeric(6, 2), nullable=False)
+    reason = db.Column(db.Text)
+    contact_during_leave = db.Column(db.String(60))
+    status = db.Column(db.String(20), nullable=False, default="Pending", index=True)
+    approver_user_ids = db.Column(db.Text)       # JSON — who was asked
+    applied_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    decided_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    decided_at = db.Column(db.DateTime)
+    decision_remarks = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    employee = db.relationship("Employee")
+    leave_type = db.relationship("HrLeaveType")
+    applier = db.relationship("User", foreign_keys=[applied_by])
+    decider = db.relationship("User", foreign_keys=[decided_by])
+
+    def approvers(self):
+        try:
+            return [int(x) for x in json.loads(self.approver_user_ids or "[]")]
+        except (ValueError, TypeError):
+            return []
+
+    def to_dict(self):
+        e = self.employee
+        return {
+            "id": self.id,
+            "request_no": self.request_no,
+            "employee_id": self.employee_id,
+            "employee_name": e.full_name if e else None,
+            "emp_code": e.emp_code if e else None,
+            "department": e.department if e else None,
+            "leave_type_id": self.leave_type_id,
+            "leave_code": self.leave_type.code if self.leave_type else None,
+            "leave_name": self.leave_type.name if self.leave_type else None,
+            "from_date": str(self.from_date),
+            "to_date": str(self.to_date),
+            "half_day": self.half_day,
+            "days": _f(self.days),
+            "reason": self.reason,
+            "contact_during_leave": self.contact_during_leave,
+            "status": self.status,
+            "approver_user_ids": self.approvers(),
+            "applied_by_name": self.applier.username if self.applier else None,
+            "decided_by_name": self.decider.username if self.decider else None,
+            "decided_at": self.decided_at.isoformat() if self.decided_at else None,
+            "decision_remarks": self.decision_remarks,
+            "createdTs": created_ts_db(self.created_at),
+        }
+
+
+class HrAttendanceSite(db.Model):
+    __tablename__ = "hr_attendance_sites"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    address = db.Column(db.Text)
+    latitude = db.Column(db.Numeric(10, 7), nullable=False)
+    longitude = db.Column(db.Numeric(10, 7), nullable=False)
+    radius_m = db.Column(db.Integer, nullable=False, default=200)
+    is_active = db.Column(db.Boolean, default=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    def to_dict(self, members=None):
+        d = {
+            "id": self.id,
+            "name": self.name,
+            "address": self.address,
+            "latitude": _f(self.latitude),
+            "longitude": _f(self.longitude),
+            "radius_m": self.radius_m,
+            "is_active": bool(self.is_active),
+            "createdTs": created_ts_db(self.created_at),
+        }
+        if members is not None:
+            d["member_count"] = members
+        return d
+
+
+class HrSiteMember(db.Model):
+    """Which sites an employee may mark attendance at. No rows = any active site."""
+    __tablename__ = "hr_attendance_site_members"
+
+    id = db.Column(db.Integer, primary_key=True)
+    site_id = db.Column(db.Integer, db.ForeignKey("hr_attendance_sites.id", ondelete="CASCADE"), nullable=False, index=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id", ondelete="CASCADE"), nullable=False, index=True)
+
+    __table_args__ = (db.UniqueConstraint("site_id", "employee_id", name="uq_hr_site_member"),)
+
+
+class HrAttendance(db.Model):
+    __tablename__ = "hr_attendance"
+
+    id = db.Column(db.Integer, primary_key=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id"), nullable=False, index=True)
+    att_date = db.Column(db.Date, nullable=False, index=True)
+    day_type = db.Column(db.String(20), default="Working")      # Working / Sunday / National / Holiday
+    status = db.Column(db.String(20), default="Present")
+
+    check_in_at = db.Column(db.DateTime)
+    check_in_lat = db.Column(db.Numeric(10, 7))
+    check_in_lng = db.Column(db.Numeric(10, 7))
+    check_in_accuracy = db.Column(db.Integer)
+    check_in_site_id = db.Column(db.Integer, db.ForeignKey("hr_attendance_sites.id"))
+    check_in_distance_m = db.Column(db.Integer)
+
+    check_out_at = db.Column(db.DateTime)
+    check_out_lat = db.Column(db.Numeric(10, 7))
+    check_out_lng = db.Column(db.Numeric(10, 7))
+    check_out_accuracy = db.Column(db.Integer)
+    check_out_site_id = db.Column(db.Integer, db.ForeignKey("hr_attendance_sites.id"))
+    check_out_distance_m = db.Column(db.Integer)
+
+    work_hours = db.Column(db.Numeric(5, 2))
+    source = db.Column(db.String(10), default="GPS")           # GPS / HR
+    remarks = db.Column(db.Text)
+    edited_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+
+    # Worked on a Sunday / holiday → leave credit, once approved
+    comp_off_status = db.Column(db.String(20))                   # None / Pending / Approved / Rejected
+    comp_off_days = db.Column(db.Numeric(4, 2))
+    comp_off_leave_type_id = db.Column(db.Integer, db.ForeignKey("hr_leave_types.id"))
+    comp_off_decided_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    comp_off_decided_at = db.Column(db.DateTime)
+    comp_off_remarks = db.Column(db.Text)
+
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
+
+    employee = db.relationship("Employee")
+    check_in_site = db.relationship("HrAttendanceSite", foreign_keys=[check_in_site_id])
+    check_out_site = db.relationship("HrAttendanceSite", foreign_keys=[check_out_site_id])
+    comp_off_leave_type = db.relationship("HrLeaveType")
+
+    __table_args__ = (db.UniqueConstraint("employee_id", "att_date", name="uq_hr_attendance_day"),)
+
+    def to_dict(self):
+        e = self.employee
+        return {
+            "id": self.id,
+            "employee_id": self.employee_id,
+            "employee_name": e.full_name if e else None,
+            "emp_code": e.emp_code if e else None,
+            "department": e.department if e else None,
+            "att_date": str(self.att_date),
+            "day_type": self.day_type,
+            "status": self.status,
+            "check_in_at": self.check_in_at.isoformat() if self.check_in_at else None,
+            "check_in_site": self.check_in_site.name if self.check_in_site else None,
+            "check_in_distance_m": self.check_in_distance_m,
+            "check_in_lat": _f(self.check_in_lat),
+            "check_in_lng": _f(self.check_in_lng),
+            "check_out_at": self.check_out_at.isoformat() if self.check_out_at else None,
+            "check_out_site": self.check_out_site.name if self.check_out_site else None,
+            "check_out_distance_m": self.check_out_distance_m,
+            "check_out_lat": _f(self.check_out_lat),
+            "check_out_lng": _f(self.check_out_lng),
+            "work_hours": _f(self.work_hours),
+            "source": self.source,
+            "remarks": self.remarks,
+            "comp_off_status": self.comp_off_status,
+            "comp_off_days": _f(self.comp_off_days),
+            "comp_off_leave": self.comp_off_leave_type.name if self.comp_off_leave_type else None,
+            "comp_off_remarks": self.comp_off_remarks,
+            "createdTs": created_ts_db(self.created_at),
+        }
+
+
+class HrStatutoryFiling(db.Model):
+    """One statutory payment for one month: PF, ESI, PT or TDS."""
+    __tablename__ = "hr_statutory_filings"
+
+    id = db.Column(db.Integer, primary_key=True)
+    year = db.Column(db.Integer, nullable=False)
+    month = db.Column(db.Integer, nullable=False)
+    kind = db.Column(db.String(10), nullable=False)
+    amount = db.Column(db.Numeric(14, 2), default=0)
+    due_date = db.Column(db.Date)
+    paid_on = db.Column(db.Date)
+    challan_ref = db.Column(db.String(80))
+    remarks = db.Column(db.Text)
+    status = db.Column(db.String(20), default="Pending")      # Pending / Paid
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    __table_args__ = (db.UniqueConstraint("year", "month", "kind", name="uq_hr_statutory_month_kind"),)
