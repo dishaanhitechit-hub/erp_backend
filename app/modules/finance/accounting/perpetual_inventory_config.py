@@ -105,6 +105,40 @@ GRN_RETURNABLE_CATEGORIES = {"Returnable_Inventory", "Loan_Return"}
 PB_NO_VENDOR_PAYABLE_CATEGORIES = {"Site_Transfer_Order", "Customer_Supply_Order"}
 
 
+# ─── MATERIAL COSTING MODEL ───────────────────────────────────────
+# "on_receipt" (construction / site-delivery model — CURRENT):
+#   Material delivered to a project site is charged to that project's cost
+#   when it is received.
+#     GRN  → Dr item material CC (P&L; a fixed-asset item CC is capitalised)
+#            / Cr GRNC  (accrual: goods received, bill not yet booked)
+#     PB   → Dr GRNC (clears the accrual) [+/- price variance] / Cr Vendor
+#     GIN  → Project_Consumption: no GL (already costed at receipt);
+#            vendor returns reverse the cost (Dr Vendor / Cr item CC)
+#   Unused material at site at a period end is brought back as closing
+#   stock by a period-end valuation entry (see ACCOUNTING_FIXES.md).
+#
+# "on_issue" (perpetual inventory — stores with GIN discipline):
+#     GRN  → Dr STIH / Cr GRNC;  GIN → Dr item CC / Cr STIH
+#   Only correct when every consumption is recorded as a GIN. Live data had
+#   470 approved GRNs and 1 GIN, so on_issue left ~all material cost on the
+#   Balance Sheet and P&L showed almost no material expense.
+MATERIAL_COSTING = "on_receipt"
+
+
+def material_cost_on_receipt():
+    return MATERIAL_COSTING == "on_receipt"
+
+
+def normalise_category(cat):
+    """'Purchases Order' / 'purchases_order ' → 'Purchases_Order'."""
+    c = (cat or "").strip().replace(" ", "_")
+    for known in (GRN_PURCHASE_CATEGORIES | GRN_TRANSFER_CATEGORIES
+                  | GRN_CUSTOMER_SUPPLY_CATEGORIES | GRN_RETURNABLE_CATEGORIES):
+        if c.lower() == known.lower():
+            return known
+    return c
+
+
 # ─── HELPERS ──────────────────────────────────────────────────────
 
 def is_perpetual_active(transaction_date):

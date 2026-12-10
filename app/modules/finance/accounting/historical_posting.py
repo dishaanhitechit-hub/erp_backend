@@ -51,6 +51,13 @@ _POSTING_ORDER = [
 ]
 
 
+def _NO_GL_SOURCE_TYPES():
+    from .revenue_policy import revenue_at_invoice
+    if revenue_at_invoice():
+        return ("sale_certified_bill", "sale_claim_bill", "uncertified_statement")
+    return ("sale_certified_bill",)
+
+
 def _get_model_class(model_name):
     """Import a model class by name."""
     if model_name == "PurchaseBillMaster":
@@ -230,8 +237,10 @@ def run_historical_posting(user_id, options=None):
                         # GRN/GIN may legitimately have no GL entries (legacy mode)
                         # but their stock was already posted above — count as success.
                         posted_count += 1
-                    elif source_type == "sale_certified_bill":
-                        # Certified bills have no GL posting (approval step only).
+                    elif source_type in _NO_GL_SOURCE_TYPES():
+                        # No GL posting by policy: certified bills are an
+                        # approval step; claims and uncertified statements
+                        # post nothing while revenue is recognised at invoice.
                         posted_count += 1
                     else:
                         warning_list.append({"id": doc.id, "docNo": doc_no, "project": project, "reason": "Cannot post — no vendor/bank account linked or zero amount"})
@@ -311,6 +320,9 @@ def get_posting_status():
             pending_count = approved_q.filter(
                 ~Model.id.in_(posted_ids_q)
             ).count()
+            if source_type in _NO_GL_SOURCE_TYPES():
+                # nothing to post for these by policy — never "pending"
+                pending_count = 0
 
             status[source_type] = {
                 "totalApproved": total_approved,

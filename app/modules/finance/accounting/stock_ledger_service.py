@@ -283,6 +283,28 @@ def recalculate_running_balances(item_id, project_code, location_id, from_date=N
 # C8: GIN Rate Lookup (connects to WAC)
 # ─────────────────────────────────────────────────────────────────
 
+def stock_ledger_key(order_item_id, item_id):
+    """
+    The item_id a stock position is kept under in stock_ledger.
+
+    post_grn_stock keys a PO-based receipt by its order_item_id and a non-PO
+    receipt by the master items.id, so an issue line must use the same rule:
+    order_item_id when it has one, else item_id. (A PO-based GIN line carries
+    BOTH — the master item_id is informational there and finds no stock.)
+    """
+    return order_item_id or item_id
+
+
+def stock_ledger_item_code(key, project_code):
+    """item_code recorded on the stock position `key` (None if no entry)."""
+    row = (StockLedger.query
+           .filter_by(item_id=key, project_code=project_code)
+           .filter(StockLedger.item_code.isnot(None))
+           .order_by(StockLedger.id.desc())
+           .first())
+    return row.item_code if row else None
+
+
 def get_gin_item_rate(item_id, project_code, location_id):
     """
     Return the rate to use for a GIN (stock-out) line.

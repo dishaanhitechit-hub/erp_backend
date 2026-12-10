@@ -8,7 +8,6 @@ from app.models.budget import BudgetMaster, BudgetItem, BudgetItemCCCode
 from app.models.accounting import AccountingLedger, AccountingLedgerLine
 from app.models.cc_code import CCCode
 
-_DE_SIBLING_CODES = {"DRMC", "DRFD", "DRMH", "DRUS", "DRMR", "DRLC", "DRLS", "DRMS"}
 from app.models.purchaseBill import PurchaseBillMaster, PurchaseBillItem
 from app.response import res
 
@@ -22,162 +21,209 @@ def _parse_date(val):
         return None
 
 
-_ALL_CODES = [
-    "CRIN", "CRHL", "CRAP", "UCAP", "WIPS", "INOC",
-    "DRCW", "DRMC", "DRFD", "DRMH", "DRUS", "DRMR", "DRLC", "DRLS", "DRMS",
-    "IRDC", "IRAD", "IRLE", "IRFS", "IRMR", "IRLU", "IRMT", "IRPS", "IRSD",
-    "IRIM", "IRIL", "IRFM", "IRTT", "IRLH", "IRLM", "IRLT",
-    "IOFM", "IOHR", "IOME", "IOMS", "IOMB", "IOSS", "IOVR", "IOTV",
-    "IOCR", "CRBC", "CRBD", "CRCC", "CRDR", "CRES", "CRIC", "CRIP", "CRLC", "CRPF", "CRIT",
-]
+# ── Approved PL_Format rows → real COA codes ───────────────────────────────
+# The business format (frontend profitLoss.config.js) still uses the original
+# row codes (IR* / IO* / CR*); the COA was later renamed (PO* / EO* / OF*).
+# Each format row reads the CCs listed here, so the statement keeps its
+# approved layout while every value comes from a real ledger account.
+# Any P&L CC with activity that is not mapped lands on OTHX / OTHI, so the
+# statement always ties to the accounting P&L.
+_FORMAT_MAP = {
+    # A. Sale — actual = invoiced revenue (Sale Invoice), never orders/claims
+    "CRIN": ["SRCW", "OPMT", "SMCR", "SMSP", "SPMC"],
+    "CRHL": [], "CRAP": [], "UCAP": [], "WIPS": [], "INOC": [],
+    "OTHI": [],   # other income: filled with every unmapped income CC
+    # B.1 Direct
+    "DRCW": ["DRCW"], "DRMC": ["DRMC"], "DRFD": ["DRFD"], "DRMH": ["DRMH"],
+    "DRUS": ["DRUS"], "DRMR": ["DRMR"], "DRLC": ["DRLC"], "DRLS": ["DRLS"],
+    "DRMS": ["DRMS"],
+    # B.2.1 Project overhead
+    "IRDC": ["PODC"], "IRAD": ["POAD"], "IRLE": ["POLE"], "IRFS": ["POFS"],
+    "IRMR": ["POMR"], "IRLU": ["POLU"], "IRMT": ["POMT"], "IRPS": ["POPS"],
+    "IRSD": ["POSD"], "IRIM": ["POIM"], "IRIL": ["POIL"], "IRFM": ["POFM"],
+    "IRTT": ["POTT"], "IRLH": ["POLH"], "IRLM": ["POLM"], "IRLT": ["POLT"],
+    # B.2.2 Employee overhead
+    "IOFM": ["EOFM"], "IOHR": ["EOHR"], "IOME": ["EOME"], "IOMS": ["EOMS"],
+    "IOMB": ["EOMB"], "IOSS": ["EOSS"], "IOVR": ["EOVR"], "IOTV": ["EOTV"],
+    # B.2.3 Office overhead
+    "IOCR": ["IOCR", "EOCR"], "CRBC": ["OFBC"], "CRBD": ["OFBP"], "CRCC": ["OFCF"],
+    "CRDR": ["OFDR"], "CRES": ["OFPF"], "CRIC": ["INSC", "OFIN"], "CRIP": ["OFIP"],
+    "CRLC": ["EOLC"], "CRPF": ["EPFE"], "CRIT": ["CRIT"],
+    "OTHX": [],   # other expenses: every unmapped expense CC (round-off, discounts …)
+}
 
-_SALE_CODES = {"CRIN", "CRHL", "CRAP", "UCAP", "WIPS", "INOC"}
+_SALE_CODES = {"CRIN", "CRHL", "CRAP", "UCAP", "WIPS", "INOC", "OTHI"}
+_MEMO_SALE_CODES = {"CRHL", "CRAP", "UCAP", "WIPS"}   # pipeline only — never revenue
+_ALL_CODES = list(_FORMAT_MAP.keys())
 
-_STOCK_CODES = {"CARM", "DRMC", "DRFD", "DRMH", "DRUS", "DRMR", "DRLC", "DRLS", "DRMS"}
+_UA_HOLD_FIELDS = {
+    "CRAP": ("certified_hold_amendment_pending",),
+    "UCAP": ("non_boq_items_rate",),
+    "CRHL": ("hold_work", "hold_for_full_work_not_completed"),
+}
+
+
+def _pl_cc_index():
+    """{cc_code: is_income} for every P&L account (pl_linked or in a P&L group)."""
+    from app.models.category_group import GroupMaster
+    groups = {g.id: g for g in GroupMaster.query.all()}
+
+    def income(g):
+        if g is None:
+            return False
+        if g.pl_section:
+            return g.pl_section == "Income"
+        return any(k in (g.group_name or "").lower() for k in ("revenue", "income", "sales"))
+
+    out = {}
+    for cc in CCCode.query.all():
+        g = groups.get(cc.pl_group_id) if cc.pl_linked else groups.get(cc.group_id)
+        if cc.pl_linked or (g is not None and g.head_under == "Profit & Loss"):
+            out[cc.cc_code.upper()] = income(g)
+    return out
+
+
+def _ledger_net_by_cc(project_code=None, from_date=None, to_date=None):
+    """{cc_code: Dr - Cr} from the central ledger (cancelled pairs excluded)."""
+    q = (
+        db.session.query(
+            func.upper(CCCode.cc_code),
+            func.coalesce(func.sum(case(
+                (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
+                else_=-AccountingLedgerLine.amount,
+            )), 0),
+        )
+        .join(CCCode, AccountingLedgerLine.cc_id == CCCode.id)
+        .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
+        .filter(
+            AccountingLedgerLine.account_type == "CC",
+            and_(AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)),
+        )
+        .group_by(func.upper(CCCode.cc_code))
+    )
+    if project_code:
+        q = q.filter(AccountingLedger.project_code == project_code)
+    if from_date:
+        q = q.filter(AccountingLedger.posting_date >= from_date)
+    if to_date:
+        q = q.filter(AccountingLedger.posting_date <= to_date)
+    return {code: float(net or 0) for code, net in q.all()}
 
 
 def _actual_from_ledger(project_code=None, from_date=None, to_date=None):
     """
-    Actual column: net posted amounts per CC code from the accounting ledger.
-    For expense codes: sum of Dr amounts (actual cost incurred).
-    For revenue codes: sum of Cr amounts (actual revenue recognised).
-    Returns {cc_code_upper: float}.
+    Actual column, per format row: NET ledger amount in its natural sign
+    (income = Cr - Dr, expense = Dr - Cr) — so credit notes, vendor returns
+    and price savings reduce the figure instead of being ignored.
     """
-    q = (
-        db.session.query(
-            func.upper(CCCode.cc_code).label("code"),
-            func.coalesce(func.sum(case(
-                (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
-                else_=literal_column("0"),
-            )), 0).label("dr"),
-            func.coalesce(func.sum(case(
-                (AccountingLedgerLine.dr_cr == "Cr", AccountingLedgerLine.amount),
-                else_=literal_column("0"),
-            )), 0).label("cr"),
-        )
-        .join(CCCode, AccountingLedgerLine.cc_id == CCCode.id)
-        .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
-        .filter(
-            AccountingLedgerLine.account_type == "CC",
-            # Exclude cancelled/reversed pairs so they don't inflate actuals
-            and_(AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)),
-        )
-        .group_by(func.upper(CCCode.cc_code))
-    )
-    if project_code:
-        q = q.filter(AccountingLedger.project_code == project_code)
-    if from_date:
-        q = q.filter(AccountingLedger.posting_date >= from_date)
-    if to_date:
-        q = q.filter(AccountingLedger.posting_date <= to_date)
-
+    net = _ledger_net_by_cc(project_code, from_date, to_date)
+    pl_index = _pl_cc_index()
+    mapped = {c for codes in _FORMAT_MAP.values() for c in codes}
     result = {}
-    for row in q.all():
-        code = row.code
-        dr_val = float(row.dr or 0)
-        cr_val = float(row.cr or 0)
-        if code in _SALE_CODES:
-            result[code] = cr_val
-        else:
-            result[code] = dr_val
+    for row, codes in _FORMAT_MAP.items():
+        if row in _MEMO_SALE_CODES:
+            continue
+        sign = -1 if row in _SALE_CODES else 1
+        vals = [net[c] for c in codes if c in net]
+        if vals:
+            result[row] = sign * sum(vals)
+    # every P&L account with activity that the format does not list
+    for code, value in net.items():
+        if code in mapped or code not in pl_index or not value:
+            continue
+        key = "OTHI" if pl_index[code] else "OTHX"
+        result[key] = result.get(key, 0.0) + (-value if pl_index[code] else value)
     return result
 
 
-def _work_done_from_ledger(project_code=None, from_date=None, to_date=None):
+def _work_done_memo(project_code=None, from_date=None, to_date=None):
     """
-    Work Done column: same as actual for most codes (posted amounts).
-    For sale-side codes:
-      CRIN = actual invoiced revenue (Cr from sale_bill postings)
-      CRHL = certified amounts on hold (from JE postings to CAHL)
-      CRAP = certified amendment pending (from JE postings to CAAP)
-      UCAP = work done uncertified (from JE postings to CAUM)
+    Sale-side Work Done (memo — NOT revenue): the billing pipeline.
+      CRIN  certified value (approved Certified Bills)
+      CRAP / UCAP / CRHL  held amounts justified on approved Uncertified
+            Statements (amendment pending / non-BOQ / hold & incomplete)
+      WIPS  claimed but neither certified nor justified on a statement
+    Totals to the amount claimed. Revenue (Actual) comes only from invoices.
     """
-    return _actual_from_ledger(project_code, from_date, to_date)
+    from app.models.billingMaster import BillingMaster
+    from app.models.uncertainAllocation import UncertainAllocationMaster
+
+    def _sum(mode):
+        q = db.session.query(func.coalesce(func.sum(BillingMaster.this_bill_claim), 0)).filter(
+            BillingMaster.mode == mode, BillingMaster.workflow_status == "Approved")
+        if project_code:
+            q = q.filter(BillingMaster.project_code == project_code)
+        if from_date:
+            q = q.filter(BillingMaster.billing_date >= from_date)
+        if to_date:
+            q = q.filter(BillingMaster.billing_date <= to_date)
+        return float(q.scalar() or 0)
+
+    claimed, certified = _sum("sale_claim_bill"), _sum("sale_certified_bill")
+
+    holds = {k: 0.0 for k in _UA_HOLD_FIELDS}
+    uq = UncertainAllocationMaster.query.filter(UncertainAllocationMaster.workflow_status == "Approved")
+    if project_code:
+        uq = uq.filter(UncertainAllocationMaster.project_code == project_code)
+    if from_date:
+        uq = uq.filter(UncertainAllocationMaster.ua_date >= from_date)
+    if to_date:
+        uq = uq.filter(UncertainAllocationMaster.ua_date <= to_date)
+    for ua in uq.all():
+        for line in ua.lines:
+            rate = float(line.unit_rate or 0)
+            for key, fields in _UA_HOLD_FIELDS.items():
+                holds[key] += sum(float(getattr(line, f, 0) or 0) for f in fields) * rate
+
+    out = {"CRIN": certified, **holds}
+    out["WIPS"] = max(claimed - certified - sum(holds.values()), 0.0)
+    return {k: v for k, v in out.items() if v}
+
+
+def _to_format(by_real_code):
+    """Re-key {real CC code: value} onto format rows; unmapped → OTHX."""
+    reverse = {c: row for row, codes in _FORMAT_MAP.items() for c in codes}
+    out = {}
+    for code, val in by_real_code.items():
+        if not val:
+            continue
+        row = reverse.get(code) or (code if code in _FORMAT_MAP else "OTHX")
+        out[row] = out.get(row, 0.0) + val
+    return out
 
 
 def _stock_from_ledger(project_code=None, from_date=None, to_date=None):
     """
-    Stock column: closing stock value per CC code.
-
-    Perpetual mode (STIH exists in the ledger):
-      Total closing stock = STIH balance (Dr from GRN − Cr from GIN).
-      Distributed across material CC codes proportionally based on each
-      CC's share of GIN consumption (Dr amounts on material CCs from GIN).
-
-    Legacy mode (direct expense, no STIH):
-      Dr − Cr on material CC codes from the accounting ledger.
+    Stock column (memo): value of material still on hand per the stock
+    ledger as of to_date (received - issued, at weighted average cost),
+    on the row of the item's material CC. It is only as good as the GIN
+    entries: material consumed but never issued on a GIN still shows here.
+    Closing stock is a balance, so from_date does not apply.
     """
-    from app.modules.finance.accounting.perpetual_inventory_config import (
-        PERPETUAL_INVENTORY_ENABLED, SIH_CC_CODE,
-    )
+    from app.models.stockLedger import StockLedger as SL
+    from app.models.item import Item
 
-    if PERPETUAL_INVENTORY_ENABLED:
-        stih_q = (
-            db.session.query(
-                func.coalesce(func.sum(case(
-                    (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
-                    else_=literal_column("0"),
-                )), 0).label("dr"),
-                func.coalesce(func.sum(case(
-                    (AccountingLedgerLine.dr_cr == "Cr", AccountingLedgerLine.amount),
-                    else_=literal_column("0"),
-                )), 0).label("cr"),
-            )
-            .join(CCCode, AccountingLedgerLine.cc_id == CCCode.id)
-            .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
-            .filter(
-                AccountingLedgerLine.account_type == "CC",
-                func.upper(CCCode.cc_code) == SIH_CC_CODE.upper(),
-                and_(AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)),
-            )
-        )
-        if project_code:
-            stih_q = stih_q.filter(AccountingLedger.project_code == project_code)
-        if to_date:
-            stih_q = stih_q.filter(AccountingLedger.posting_date <= to_date)
-        if from_date:
-            stih_q = stih_q.filter(AccountingLedger.posting_date >= from_date)
-
-        stih_row = stih_q.first()
-        total_stock = float((stih_row.dr or 0) - (stih_row.cr or 0)) if stih_row else 0.0
-        if total_stock <= 0:
-            return {}
-        return {"STIH": total_stock}
-
-    q = (
-        db.session.query(
-            func.upper(CCCode.cc_code).label("code"),
-            func.coalesce(func.sum(case(
-                (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
-                else_=literal_column("0"),
-            )), 0).label("dr"),
-            func.coalesce(func.sum(case(
-                (AccountingLedgerLine.dr_cr == "Cr", AccountingLedgerLine.amount),
-                else_=literal_column("0"),
-            )), 0).label("cr"),
-        )
-        .join(CCCode, AccountingLedgerLine.cc_id == CCCode.id)
-        .join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id)
-        .filter(
-            AccountingLedgerLine.account_type == "CC",
-            func.upper(CCCode.cc_code).in_([c.upper() for c in _STOCK_CODES]),
-            and_(AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)),
-        )
-        .group_by(func.upper(CCCode.cc_code))
-    )
+    sq = db.session.query(func.max(SL.id).label("max_id"))
     if project_code:
-        q = q.filter(AccountingLedger.project_code == project_code)
-    if from_date:
-        q = q.filter(AccountingLedger.posting_date >= from_date)
+        sq = sq.filter(SL.project_code == project_code)
     if to_date:
-        q = q.filter(AccountingLedger.posting_date <= to_date)
-
-    result = {}
-    for row in q.all():
-        net = float(row.dr or 0) - float(row.cr or 0)
-        if net != 0:
-            result[row.code] = net
-    return result
+        sq = sq.filter(SL.transaction_date <= to_date)
+    sq = sq.group_by(SL.item_id, SL.project_code, SL.location_id).subquery()
+    rows = (db.session.query(SL.item_code, SL.running_value)
+            .join(sq, SL.id == sq.c.max_id)
+            .filter(SL.running_qty > 0).all())
+    codes = {r.item_code for r in rows if r.item_code}
+    item_cc = {}
+    if codes:
+        for it, cc in (db.session.query(Item.item_code, CCCode.cc_code)
+                       .join(CCCode, CCCode.id == Item.cc_code_id)
+                       .filter(Item.item_code.in_(list(codes))).all()):
+            item_cc[it] = cc.upper()
+    by_cc = {}
+    for r in rows:
+        cc = item_cc.get(r.item_code, "DRMC")
+        by_cc[cc] = by_cc.get(cc, 0.0) + float(r.running_value or 0)
+    return _to_format(by_cc)
 
 
 def get_pl_report(args):
@@ -226,7 +272,6 @@ def get_pl_report(args):
         cc_rows = cc_query.group_by(BudgetItemCCCode.cc_code).all()
         cc_map  = {row.cc_code.strip().upper(): float(row.total or 0) for row in cc_rows}
 
-        cc_map["DRCW"] = sum(cc_map.get(c, 0) for c in _DE_SIBLING_CODES)
 
         # ── B2. Overhead CC codes — estimated costs from BudgetMaster.overhead_data ──
         bm_filter = BudgetMaster.query.filter(
@@ -270,25 +315,19 @@ def get_pl_report(args):
             if row.cc_code
         }
 
-        # ── D. ACTUAL — posted amounts from accounting ledger ──
+        # ── D. ACTUAL — net posted amounts from the accounting ledger ──
         actual_map = _actual_from_ledger(project_code, from_date, to_date)
 
-        # ── E. WORK DONE — posted amounts (same source as actual) ──
-        work_done_map = _work_done_from_ledger(project_code, from_date, to_date)
+        # ── E. WORK DONE — expenses: as actual; sale: billing pipeline memo ──
+        work_done_map = {k: v for k, v in actual_map.items() if k not in _SALE_CODES}
+        work_done_map.update(_work_done_memo(project_code, from_date, to_date))
 
         # ── F. STOCK — closing stock values from accounting ledger ──
         stock_map = _stock_from_ledger(project_code, from_date, to_date)
 
-        # Derive DRCW actual/workDone/stock as sum of DE siblings
-        actual_map["DRCW"] = sum(actual_map.get(c, 0) for c in _DE_SIBLING_CODES)
-        work_done_map["DRCW"] = sum(work_done_map.get(c, 0) for c in _DE_SIBLING_CODES)
-        # In perpetual mode, closing stock is on STIH (single total); show it on DRCW row.
-        # In legacy mode, derive from individual material CC balances.
-        stih_stock = stock_map.get("STIH", 0)
-        if stih_stock > 0:
-            stock_map["DRCW"] = stih_stock
-        else:
-            stock_map["DRCW"] = sum(stock_map.get(c, 0) for c in _DE_SIBLING_CODES)
+        # Budgets and bills are keyed by real CC codes → re-key onto the format
+        cc_map = _to_format(cc_map)
+        booked_map = _to_format(booked_map)
 
         # ── Build rows ──
         rows = []

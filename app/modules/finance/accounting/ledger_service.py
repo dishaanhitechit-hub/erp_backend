@@ -444,21 +444,32 @@ def get_trial_balance(params):
         _not_cancelled(),
     )
 
-    if from_date:
-        q = q.filter(AccountingLedger.posting_date >= from_date)
-    if to_date:
-        q = q.filter(AccountingLedger.posting_date <= to_date)
     if project_code:
         q = q.filter(AccountingLedger.project_code == project_code)
-
-    q = q.group_by(
+    group_cols = (
         AccountingLedgerLine.account_type,
         AccountingLedgerLine.cc_id,
         AccountingLedgerLine.vendor_id,
         AccountingLedgerLine.bank_cash_id,
     )
 
-    raw_rows = q.all()
+    # Opening = everything before from_date. A trial balance lists CLOSING
+    # balances (opening + period), not the period movement alone.
+    opening = {}
+    if from_date:
+        for r in q.filter(AccountingLedger.posting_date < from_date).group_by(*group_cols).all():
+            opening[(r[0], r[1], r[2], r[3])] = (_d(r[4]), _d(r[5]))
+
+    if from_date:
+        q = q.filter(AccountingLedger.posting_date >= from_date)
+    if to_date:
+        q = q.filter(AccountingLedger.posting_date <= to_date)
+
+    period = {(r[0], r[1], r[2], r[3]): (_d(r[4]), _d(r[5])) for r in q.group_by(*group_cols).all()}
+    raw_rows = [
+        k + (opening.get(k, (Decimal("0"), Decimal("0"))), period.get(k, (Decimal("0"), Decimal("0"))))
+        for k in set(opening) | set(period)
+    ]
 
     # Bulk-load all lookup tables to avoid N+1 queries
     tb_cc_ids = {r[1] for r in raw_rows if r[0] == "CC" and r[1]}
@@ -499,13 +510,16 @@ def get_trial_balance(params):
         return str(acct_id)
 
     rows = []
-    grand_dr = Decimal("0")
-    grand_cr = Decimal("0")
+    grand_dr = Decimal("0")       # sum of closing debit balances
+    grand_cr = Decimal("0")       # sum of closing credit balances
+    period_dr = Decimal("0")      # period turnover
+    period_cr = Decimal("0")
 
-    for acct_type, cc_id, vendor_id, bc_id, dr_total, cr_total in raw_rows:
-        dr_total = _d(dr_total)
-        cr_total = _d(cr_total)
-        net = dr_total - cr_total
+    for acct_type, cc_id, vendor_id, bc_id, (op_dr, op_cr), (dr_total, cr_total) in raw_rows:
+        op_net = op_dr - op_cr
+        net = op_net + dr_total - cr_total
+        if net == 0 and dr_total == 0 and cr_total == 0:
+            continue
 
         if acct_type == "CC":
             acct_id = cc_id
@@ -528,8 +542,8 @@ def get_trial_balance(params):
                     group_name = grp.group_name
                     head_under = grp.head_under
 
-        closing_dr = float(net) if net > 0 else 0.0
-        closing_cr = float(abs(net)) if net < 0 else 0.0
+        closing_dr = net if net > 0 else Decimal("0")
+        closing_cr = -net if net < 0 else Decimal("0")
 
         rows.append({
             "accountType": acct_type,
@@ -537,14 +551,18 @@ def get_trial_balance(params):
             "accountName": name,
             "groupName": group_name,
             "headUnder": head_under,
+            "openingDebit": float(op_net) if op_net > 0 else 0.0,
+            "openingCredit": float(-op_net) if op_net < 0 else 0.0,
             "debit": float(dr_total),
             "credit": float(cr_total),
-            "closingDebit": closing_dr,
-            "closingCredit": closing_cr,
+            "closingDebit": float(closing_dr),
+            "closingCredit": float(closing_cr),
         })
 
-        grand_dr += dr_total
-        grand_cr += cr_total
+        grand_dr += closing_dr
+        grand_cr += closing_cr
+        period_dr += dr_total
+        period_cr += cr_total
 
     rows.sort(key=lambda r: (r["accountType"], r["accountName"]))
 
@@ -554,8 +572,12 @@ def get_trial_balance(params):
             "fromDate": _fmt_date(from_date),
             "toDate": _fmt_date(to_date),
             "projectCode": project_code,
+            # Totals of the closing columns (what the report rows show); they
+            # are equal whenever every posting balances.
             "grandTotalDebit": float(grand_dr),
             "grandTotalCredit": float(grand_cr),
+            "periodTotalDebit": float(period_dr),
+            "periodTotalCredit": float(period_cr),
             "rows": rows,
         },
     }, 200
@@ -855,17 +877,20 @@ def get_balance_sheet_report(params):
     bs_group_ids = [g.id for g in bs_groups]
     bs_groups_map = {g.id: g for g in bs_groups}
 
-    cc_balances = _cc_balances(from_date, as_of_date, project_code)
+    # A balance sheet is a position AS OF a date: balances are cumulative from
+    # the first posting, never limited to from_date (that would drop opening
+    # balances). from_date only scopes the "current period" P&L memo row.
+    cc_balances = _cc_balances(None, as_of_date, project_code)
     posted_ids = [cid for cid, (dr, cr) in cc_balances.items() if dr or cr]
 
-    # Every CC sits in a BS group (group_id). pl_linked CCs also appear
-    # in P&L under their pl_group_id, but they still belong here under
-    # their BS group. The P&L result is shown under Equity for reference
-    # but NOT added to totals (the individual CC balances already capture
-    # all income/expense, so the BS balances from account totals alone).
-    # Inactive CCs are kept when they still carry postings, so the BS balances.
+    # Real (Balance Sheet) accounts only. A pl_linked CC is a nominal
+    # income / expense account: it is reported in the P&L, and its net reaches
+    # the Balance Sheet once, as the Profit & Loss A/c under Equity (below).
+    # Listing it under its BS group as well showed expenses as negative
+    # "Sundry Creditors" and sales as negative "Trade Receivables".
     bs_ccs = CCCode.query.filter(
         CCCode.group_id.in_(bs_group_ids),
+        CCCode.pl_linked.isnot(True),
         or_(CCCode.status == "Active", CCCode.id.in_(posted_ids)),
     ).all() if bs_group_ids else []
 
@@ -876,8 +901,6 @@ def get_balance_sheet_report(params):
     def _apply_date_project_filters(q):
         if as_of_date:
             q = q.filter(AccountingLedger.posting_date <= as_of_date)
-        if from_date:
-            q = q.filter(AccountingLedger.posting_date >= from_date)
         if project_code:
             q = q.filter(AccountingLedger.project_code == project_code)
         return q
@@ -1102,58 +1125,85 @@ def get_balance_sheet_report(params):
             bank_liabilities.append(row)
             total_liabilities += abs(net)
 
-    # 8. P&L retained earnings — inject into Equity group tree
-    pl_data, _ = get_profit_loss({
-        "to_date": _fmt_date(as_of_date),
-        "from_date": _fmt_date(from_date),
-        "project_code": project_code,
-    })
-    net_profit = Decimal(str(pl_data["data"]["netProfit"]))
-
+    # 8. Profit & Loss A/c under Equity — COUNTED in the totals.
+    # = net of every ledger CC balance that is not a Balance Sheet account
+    # (pl_linked / P&L-group CCs, and any CC line with no CC id), cumulative
+    # to as_of_date. Split into brought-forward (before from_date) and the
+    # current period, which equals the P&L report's net profit for the period.
     equity_group_id = None
-    pl_sg_id = None
     for grp in bs_groups:
         if _is_active(grp) and "equity" in (grp.group_name or "").lower():
             equity_group_id = grp.id
             break
-    if equity_group_id:
-        for sg in all_sgs:
-            if sg.group_id == equity_group_id:
-                sg_name = (sg.sub_group_name or "").lower()
-                if "current year" in sg_name or "current period" in sg_name:
-                    pl_sg_id = sg.id
-                    break
-                elif ("profit" in sg_name and "loss" in sg_name) and not pl_sg_id:
-                    pl_sg_id = sg.id
 
-    # Place P&L result under Equity > Current Year Profit / Loss — FOR DISPLAY ONLY.
-    # The individual income/expense CC balances already flow through their own BS
-    # groups (pl_linked CCs still have a group_id pointing to a BS group), so the
-    # net profit is already captured in total_assets/total_liabilities through the
-    # CC account rows.  Adding net_profit to total_liabilities a second time would
-    # make the BS grand total wrong.  The row is therefore _informational: True and
-    # is NOT counted in any total — it shows management the period P&L contribution
-    # in the Equity section without distorting the balance.
+    def _sg_like(*names):
+        for sg in all_sgs:
+            if sg.group_id == equity_group_id and any(n in (sg.sub_group_name or "").lower() for n in names):
+                return sg.id
+        return None
+
+    current_sg = _sg_like("current year", "current period") or _sg_like("profit & loss", "profit and loss")
+    retained_sg = _sg_like("retained earnings") or _sg_like("profit & loss", "profit and loss") or current_sg
+
+    bs_cc_ids = {cc.id for cc in bs_ccs}
+
+    def _outside_net(upto=None):
+        """Dr - Cr of every CC balance outside the BS accounts."""
+        bal = cc_balances if upto is None else _cc_balances(None, upto, project_code)
+        net = sum((dr - cr for cid, (dr, cr) in bal.items() if cid not in bs_cc_ids), Decimal("0"))
+        nq = db.session.query(func.coalesce(func.sum(case(
+            (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
+            else_=-AccountingLedgerLine.amount,
+        )), 0)).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id).filter(
+            AccountingLedgerLine.account_type == "CC",
+            AccountingLedgerLine.cc_id.is_(None),
+            _not_cancelled(),
+        )
+        if upto is not None:
+            nq = nq.filter(AccountingLedger.posting_date <= upto)
+        elif as_of_date:
+            nq = nq.filter(AccountingLedger.posting_date <= as_of_date)
+        if project_code:
+            nq = nq.filter(AccountingLedger.project_code == project_code)
+        return net + _d(nq.scalar())
+
+    from datetime import timedelta
+    total_outside = _outside_net()                     # Dr-positive
+    # brought forward = everything up to the day before from_date
+    brought_fwd = _outside_net(from_date - timedelta(days=1)) if from_date else Decimal("0")
+    current = total_outside - brought_fwd
+
     pl_section = None
-    if net_profit != 0 and equity_group_id and pl_sg_id:
-        pl_row = {
+    pl_rows = []
+    for label, amount, sg_id, key in (
+        ("Profit & Loss A/c — brought forward", brought_fwd, retained_sg, "pl_bf"),
+        ("Profit & Loss A/c — current period" if from_date else "Profit & Loss A/c", current, current_sg, "pl_cur"),
+    ):
+        if amount == 0:
+            continue
+        row = {
             "type": "account",
-            "ccId": "pl_result",
+            "ccId": key,
             "ccCode": "P&L",
-            "ccName": "Net Profit (Current Period)" if net_profit > 0 else "Net Loss (Current Period)",
-            "debit": 0.0,
-            "credit": 0.0,
-            "net": float(net_profit),
-            "_informational": True,  # display only — not counted in group/section totals
+            "ccName": label + (" (loss)" if amount > 0 else " (profit)"),
+            "debit": float(amount) if amount > 0 else 0.0,
+            "credit": float(-amount) if amount < 0 else 0.0,
+            "net": float(-amount),            # profit positive on the equity side
         }
-        liability_by_group.setdefault(equity_group_id, {}).setdefault(pl_sg_id, []).append(pl_row)
-        # Do NOT add net_profit to total_liabilities — it is already in the CC account rows
-    elif net_profit != 0:
-        pl_section = {
+        total_liabilities += -amount
+        if equity_group_id and sg_id:
+            liability_by_group.setdefault(equity_group_id, {}).setdefault(sg_id, []).append(row)
+        else:
+            pl_rows.append(row)
+    retained_section = None
+    if pl_rows:
+        net_pl = -sum((Decimal(str(r["debit"])) - Decimal(str(r["credit"])) for r in pl_rows), Decimal("0"))
+        retained_section = {
             "type": "plResult",
-            "code": "NET_PROFIT" if net_profit > 0 else "NET_LOSS",
-            "name": "Net Profit (Current Period)" if net_profit > 0 else "Net Loss (Current Period)",
-            "balance": float(abs(net_profit)),
+            "code": "PL_ACCOUNT",
+            "name": "Profit & Loss A/c",
+            "balance": float(net_pl),
+            "counted": True,
         }
 
     # Build group trees now that all groups, bank/cash and P&L are in the buckets
@@ -1217,10 +1267,11 @@ def get_balance_sheet_report(params):
             "bankLiabilities": bank_liabilities,
             "bankTotal": float(bank_total),
             "plResult": pl_section,
+            "plAccount": retained_section,
             "stockMemo": stock_memo,
-            "totalAssets": float(total_assets),
-            "totalLiabilities": float(total_liabilities),
-            "difference": float(total_assets - total_liabilities),
+            "totalAssets": float(total_assets.quantize(Decimal("0.01"))),
+            "totalLiabilities": float(total_liabilities.quantize(Decimal("0.01"))),
+            "difference": float((total_assets - total_liabilities).quantize(Decimal("0.01"))),
         },
     }, 200
 
@@ -1669,38 +1720,59 @@ def get_outstanding_receivables(params):
 # GST SUMMARY
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _gst_ccs():
+    """{cc_id: ("Input"|"Output", "IGST"|"CGST"|"SGST")} from CCCode.gst_account_type."""
+    out = {}
+    for cc in CCCode.query.filter(CCCode.gst_account_type.isnot(None)).all():
+        direction, _, kind = (cc.gst_account_type or "").upper().partition("_")
+        if direction in ("INPUT", "OUTPUT") and kind:
+            out[cc.id] = (direction.title(), kind)
+    return out
+
+
 def get_gst_summary(params):
+    """
+    GST input / output by type, from the GST ACCOUNTS themselves, netted.
+    Classified by the account (CC gst_account_type), not by the Dr/Cr side:
+    a debit note reverses input credit (Cr on an input account) and a credit
+    note reverses output (Dr on an output account) — both reduce their own
+    side instead of being counted on the other one. GST posted through
+    journals (no gst_type on the line) is included too.
+    """
     from_date = _parse_date(params.get("from_date"))
     to_date = _parse_date(params.get("to_date"))
     project_code = params.get("project_code")
 
-    q = db.session.query(
-        AccountingLedgerLine.gst_type,
-        AccountingLedgerLine.dr_cr,
-        func.sum(AccountingLedgerLine.amount).label("total"),
-    ).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id).filter(
-        AccountingLedgerLine.gst_type.isnot(None),
-        _not_cancelled(),
-    )
-    if from_date:
-        q = q.filter(AccountingLedger.posting_date >= from_date)
-    if to_date:
-        q = q.filter(AccountingLedger.posting_date <= to_date)
-    if project_code:
-        q = q.filter(AccountingLedger.project_code == project_code)
-    q = q.group_by(AccountingLedgerLine.gst_type, AccountingLedgerLine.dr_cr)
+    gst = _gst_ccs()
+    input_gst, output_gst = {}, {}
+    if gst:
+        q = db.session.query(
+            AccountingLedgerLine.cc_id,
+            func.coalesce(func.sum(case(
+                (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
+                else_=-AccountingLedgerLine.amount,
+            )), 0),
+        ).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id).filter(
+            AccountingLedgerLine.account_type == "CC",
+            AccountingLedgerLine.cc_id.in_(list(gst)),
+            _not_cancelled(),
+        )
+        if from_date:
+            q = q.filter(AccountingLedger.posting_date >= from_date)
+        if to_date:
+            q = q.filter(AccountingLedger.posting_date <= to_date)
+        if project_code:
+            q = q.filter(AccountingLedger.project_code == project_code)
+        for cc_id, net in q.group_by(AccountingLedgerLine.cc_id).all():
+            direction, kind = gst[cc_id]
+            net = float(net or 0)
+            if direction == "Input":
+                input_gst[kind] = round(input_gst.get(kind, 0) + net, 2)          # Dr - Cr
+            else:
+                output_gst[kind] = round(output_gst.get(kind, 0) - net, 2)        # Cr - Dr
 
-    input_gst = {}
-    output_gst = {}
-    for gst_type, dr_cr, total in q.all():
-        total = float(total or 0)
-        if dr_cr == "Dr":
-            input_gst[gst_type] = input_gst.get(gst_type, 0) + total
-        else:
-            output_gst[gst_type] = output_gst.get(gst_type, 0) + total
-
-    total_input = sum(input_gst.values())
-    total_output = sum(output_gst.values())
+    total_input = round(sum(input_gst.values()), 2)
+    total_output = round(sum(output_gst.values()), 2)
 
     return {
         "message": "OK",
@@ -1711,7 +1783,7 @@ def get_gst_summary(params):
             "output": output_gst,
             "totalInput": total_input,
             "totalOutput": total_output,
-            "netPayable": total_output - total_input,
+            "netPayable": round(total_output - total_input, 2),
         },
     }, 200
 
@@ -1735,13 +1807,15 @@ def get_gst_reconciliation(params):
         AccountingLedger.project_code,
         AccountingLedger.remarks,
     ).join(AccountingLedger, AccountingLedgerLine.posting_id == AccountingLedger.id
-    ).filter(AccountingLedgerLine.gst_type.isnot(None), _not_cancelled())
+    ).filter(AccountingLedgerLine.account_type == "CC", _not_cancelled())
 
-    if gst_type:
-        q = q.filter(AccountingLedgerLine.gst_type == gst_type)
-
-    if dr_cr:
-        q = q.filter(AccountingLedgerLine.dr_cr == dr_cr)
+    # Drill into the GST ACCOUNTS (same basis as the summary): dr_cr picks
+    # the side (Dr = input accounts, Cr = output accounts); both debits and
+    # credits on those accounts are listed so reversals net off.
+    direction = "Input" if dr_cr == "Dr" else "Output" if dr_cr == "Cr" else None
+    ids = [cid for cid, (d, k) in _gst_ccs().items()
+           if (direction is None or d == direction) and (not gst_type or k == gst_type.upper())]
+    q = q.filter(AccountingLedgerLine.cc_id.in_(ids or [-1]))
     if from_date:
         q = q.filter(AccountingLedger.posting_date >= from_date)
     if to_date:

@@ -492,7 +492,7 @@ def create_gin(data, user_id, files=None):
         db.session.add(gin)
         db.session.flush()
 
-        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance, stock_ledger_key
 
         for line_no, row in enumerate(items, start=1):
             issue_qty = Decimal(str(row.get("issueQty") or 0))
@@ -524,9 +524,12 @@ def create_gin(data, user_id, files=None):
                     db.session.rollback()
                     return res(f"Only {rq} qty in stock for item {item_code} at {stock_location or 'all locations'}", [], 400)
 
-            # Get WAC rate for this item at the issue location
+            # Get WAC rate for this item at the issue location. A PO-based GRN
+            # keys its stock_ledger rows by order_item_id (see post_grn_stock),
+            # so a PO-based issue must read the same key — the master item_id
+            # finds no stock there and values the issue at 0.
             rq, rv, wac = get_stock_balance(
-                item_id or (order_item_id if is_po_based else None),
+                stock_ledger_key(order_item_id if is_po_based else None, item_id),
                 project_code,
                 stock_location,
             )
@@ -1203,7 +1206,7 @@ def edit_gin(gin_id, data, user_id, files=None):
         db.session.flush()
 
         is_po_based = gin.issue_category in PO_REQUIRED_CATEGORIES
-        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance, stock_ledger_key
 
         for line_no, row in enumerate(items, start=1):
             issue_qty = Decimal(str(row.get("issueQty") or 0))
@@ -1234,7 +1237,7 @@ def edit_gin(gin_id, data, user_id, files=None):
                     return res(f"Only {rq} qty in stock for item {item_code}", [], 400)
 
             rq, rv, wac = get_stock_balance(
-                item_id or order_item_id,
+                stock_ledger_key(order_item_id if is_po_based else None, item_id),
                 gin.project_code,
                 stock_location,
             )

@@ -98,58 +98,53 @@ def _build_item_cc_map(item_codes):
 
 def post_grn_accounting(source_id):
     """
-    GRN accounting entries — category-aware with perpetual inventory support.
+    GRN accounting — the goods-received accrual.
 
-    Legacy mode (perpetual OFF or before cutoff):
-      Returns no-op. Accounting is deferred to PB.
+    Only purchase receipts (Purchases_Order / With_Out_Purchases_Order) carry
+    a cost: a vendor will bill them. Site transfers, customer-supplied
+    material, returnable inventory and loan returns have no purchase cost and
+    no vendor bill, so they post no GL (stock ledger only).
 
-    Perpetual mode (perpetual ON and on/after cutoff):
-      Purchases_Order / With_Out_Purchases_Order / Returnable / Loan_Return:
-        Dr SIH (Stock-in-Hand asset) / Cr GRNC (GRN Clearing)
-      Site_Transfer_Order:
-        No GL posting (internal stock movement, no external value entry)
-      Customer_Supply_Order:
-        No GL posting (zero-cost stock, no value to record)
+    on_receipt (current):  Dr item CC (material cost of the project; a
+                           fixed-asset item CC is capitalised) / Cr GRNC
+    on_issue (perpetual):  Dr STIH / Cr GRNC
+    Rate = order rate x received qty (what the Purchase Bill will clear).
     """
     from app.models.grnMaster import GrnMaster
+    from .perpetual_inventory_config import material_cost_on_receipt, normalise_category
 
     grn = GrnMaster.query.get(source_id)
     if not grn:
         from .posting_engine import PostingError
         raise PostingError(f"GRN {source_id} not found")
 
-    category = (grn.received_category or "").strip()
-
-    if not is_perpetual_active(grn.grn_date):
+    category = normalise_category(grn.received_category)
+    if category not in GRN_PURCHASE_CATEGORIES:
         return None, []
 
-    # Site transfers and customer supply have no monetary GL impact
-    if category in GRN_TRANSFER_CATEGORIES or category in GRN_CUSTOMER_SUPPLY_CATEGORIES:
+    on_receipt = material_cost_on_receipt()
+    if not on_receipt and not is_perpetual_active(grn.grn_date):
         return None, []
-
-    # Resolve system CCs
-    sih_cc_id, sih_cc_code = _resolve_cc_id(SIH_CC_CODE)
-    if sih_cc_id is None:
-        from .posting_engine import PostingError
-        raise PostingError(
-            f"Stock-in-Hand CC '{SIH_CC_CODE}' not found in cc_codes master. "
-            "Create it before enabling perpetual inventory."
-        )
 
     grnc_cc_id, grnc_cc_code = _resolve_cc_id(GRNC_CC_CODE)
     if grnc_cc_id is None:
         from .posting_engine import PostingError
-        raise PostingError(
-            f"GRN Clearing CC '{GRNC_CC_CODE}' not found in cc_codes master. "
-            "Create it before enabling perpetual inventory."
-        )
+        raise PostingError(f"GRN Clearing CC '{GRNC_CC_CODE}' not found in cc_codes master.")
+    sih_cc_id, sih_cc_code = (None, None)
+    if not on_receipt:
+        sih_cc_id, sih_cc_code = _resolve_cc_id(SIH_CC_CODE)
+        if sih_cc_id is None:
+            from .posting_engine import PostingError
+            raise PostingError(f"Stock-in-Hand CC '{SIH_CC_CODE}' not found in cc_codes master.")
 
-    # Perpetual mode: Dr SIH (stock asset) / Cr GRNC (clearing)
     oi_ids = [item.order_item_id for item in grn.items if item.order_item_id]
     oi_map = {}
     if oi_ids:
         for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
             oi_map[oi.id] = oi
+    codes = {item.item_code or (oi_map[item.order_item_id].item_code if item.order_item_id in oi_map else None)
+             for item in grn.items}
+    cc_map = _build_item_cc_map({c for c in codes if c})
 
     lines = []
     total = Decimal("0")
@@ -172,16 +167,25 @@ def post_grn_accounting(source_id):
         if amt <= 0:
             continue
 
+        if on_receipt:
+            dr_cc_id, dr_cc_code = _item_cc(item_code, cc_map)
+            if dr_cc_id is None:
+                from .posting_engine import PostingError
+                raise PostingError(f"GRN {grn.grn_no}: item {item_code} has no CC code and DRMC is missing")
+        else:
+            dr_cc_id, dr_cc_code = sih_cc_id, sih_cc_code
+
         item_label = f"{item_code} {item_name}" if item_name else (item_code or "")
         lines.append({
             "account_type": "CC",
-            "cc_id": sih_cc_id,
+            "cc_id": dr_cc_id,
             "dr_cr": "Dr",
             "amount": amt,
             "project_code": grn.project_code,
-            "cost_centre_code": sih_cc_code,
+            "cost_centre_code": dr_cc_code,
             "source_line_id": item.id,
-            "narration": f"GRN stock-in: {item_label} qty={qty}",
+            "narration": (f"Material received at site: {item_label} qty={qty}" if on_receipt
+                          else f"GRN stock-in: {item_label} qty={qty}"),
         })
         total += amt
 
@@ -193,7 +197,7 @@ def post_grn_accounting(source_id):
             "amount": total,
             "project_code": grn.project_code,
             "cost_centre_code": grnc_cc_code,
-            "narration": f"GRN Clearing: GRN {grn.grn_no}",
+            "narration": f"Goods received, not yet billed: GRN {grn.grn_no}",
         })
 
     if not lines:
@@ -233,15 +237,23 @@ def post_gin_accounting(source_id):
     """
     from app.models.ginMaster import GinMaster
     from app.models.item import Item
-    from .stock_ledger_service import get_gin_item_rate
+    from app.models.stockLedger import StockLedger
+    from .stock_ledger_service import (
+        get_gin_item_rate, stock_ledger_key, stock_ledger_item_code,
+    )
 
     gin = GinMaster.query.get(source_id)
     if not gin:
         from .posting_engine import PostingError
         raise PostingError(f"GIN {source_id} not found")
 
+    from .perpetual_inventory_config import material_cost_on_receipt
+
     category = (gin.issue_category or "").strip()
-    perpetual = is_perpetual_active(gin.gin_date)
+    # on_receipt: material was costed to the project when received, so an
+    # issue only moves quantity (stock ledger). Only a return to the vendor
+    # changes money: it reverses that cost (handled by the legacy branch).
+    perpetual = is_perpetual_active(gin.gin_date) and not material_cost_on_receipt()
 
     # Site transfers and customer returns have no GL impact in either mode
     if category in GIN_STOCK_TRANSFER_CATEGORIES or category in GIN_CUSTOMER_RETURN_CATEGORIES:
@@ -261,14 +273,40 @@ def post_gin_accounting(source_id):
         for it in Item.query.filter(Item.id.in_(direct_item_ids)).all():
             item_map[it.id] = it
 
-    all_item_codes = set()
-    for oi in oi_map.values():
-        if oi.item_code:
-            all_item_codes.add(oi.item_code)
-    for it in item_map.values():
-        if it.item_code:
-            all_item_codes.add(it.item_code)
+    # Resolve each line's stock position and item code once.
+    #   key       — the stock_ledger item_id (order_item_id for PO stock, else
+    #               the master item id; must match what the GRN posted)
+    #   item_code — from the order item, else from the stock position itself
+    #               (a stock-based line's item_id can be an order_item_id, so
+    #               items.id is not a reliable way to find the item master)
+    resolved = {}
+    for item in gin.items:
+        if not (item.order_item_id or item.item_id):
+            continue
+        key = stock_ledger_key(item.order_item_id, item.item_id)
+        item_name = None
+        if item.order_item_id:
+            oi = oi_map.get(item.order_item_id)
+            item_code = oi.item_code if oi else None
+        else:
+            it_obj = item_map.get(item.item_id)
+            item_code = stock_ledger_item_code(key, gin.project_code) or (it_obj.item_code if it_obj else None)
+            if it_obj and it_obj.item_code == item_code:
+                item_name = it_obj.item_name
+        resolved[item.id] = (key, item_code, item_name)
+
+    all_item_codes = {code for _, code, _ in resolved.values() if code}
     cc_map = _build_item_cc_map(all_item_codes)
+
+    # The GL value of an issue must equal its stock-ledger value, otherwise
+    # STIH drifts from the stock ledger. Use the stock-out entry when the GIN
+    # already posted one (it is posted on submit); else today's WAC.
+    stock_out = {
+        sl.source_line_id: abs(_d(sl.amount))
+        for sl in StockLedger.query.filter_by(
+            source_type="gin", source_id=gin.id, is_reversal=False
+        ).all()
+    }
 
     # Resolve SIH CC for perpetual mode (Cr side of all GIN entries)
     sih_cc_id, sih_cc_code = None, None
@@ -289,26 +327,20 @@ def post_gin_accounting(source_id):
         if qty <= 0:
             continue
 
-        if item.item_id:
-            resolved_item_id = item.item_id
-            it_obj = item_map.get(item.item_id)
-            item_code = it_obj.item_code if it_obj else None
-            item_name = it_obj.item_name if it_obj else None
-        elif item.order_item_id:
-            resolved_item_id = item.order_item_id
-            oi = oi_map.get(item.order_item_id)
-            item_code = oi.item_code if oi else None
-            item_name = None
-        else:
+        if item.id not in resolved:
             continue
+        resolved_item_id, item_code, item_name = resolved[item.id]
         item_label = f"{item_code} {item_name}" if item_name else (item_code or "")
 
-        rate = get_gin_item_rate(
-            item_id=resolved_item_id,
-            project_code=gin.project_code,
-            location_id=item.stock_location,
-        )
-        amt = (qty * rate).quantize(Decimal("0.01"))
+        if item.id in stock_out:
+            amt = stock_out[item.id].quantize(Decimal("0.01"))
+        else:
+            rate = get_gin_item_rate(
+                item_id=resolved_item_id,
+                project_code=gin.project_code,
+                location_id=item.stock_location,
+            )
+            amt = (qty * rate).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
 
@@ -513,7 +545,9 @@ def post_gin_stock(gin_id, user_id=None):
     for reporting, but the stock movement itself is the same.
     """
     from app.models.ginMaster import GinMaster
-    from .stock_ledger_service import post_stock_entry, get_gin_item_rate
+    from .stock_ledger_service import (
+        post_stock_entry, get_gin_item_rate, stock_ledger_key, stock_ledger_item_code,
+    )
 
     gin = GinMaster.query.get(gin_id)
     if not gin:
@@ -538,16 +572,17 @@ def post_gin_stock(gin_id, user_id=None):
         if qty <= 0:
             continue
 
-        if item.item_id:
-            resolved_item_id = item.item_id
-            it_obj = item_map.get(item.item_id)
-            item_code = it_obj.item_code if it_obj else None
-        elif item.order_item_id:
-            resolved_item_id = item.order_item_id
+        if not (item.order_item_id or item.item_id):
+            continue
+        # Same key the GRN stocked the item under (see stock_ledger_key)
+        resolved_item_id = stock_ledger_key(item.order_item_id, item.item_id)
+        if item.order_item_id:
             oi = oi_map.get(item.order_item_id)
             item_code = oi.item_code if oi else None
         else:
-            continue
+            it_obj = item_map.get(item.item_id)
+            item_code = (stock_ledger_item_code(resolved_item_id, gin.project_code)
+                         or (it_obj.item_code if it_obj else None))
 
         rate = get_gin_item_rate(
             item_id=resolved_item_id,

@@ -79,14 +79,14 @@ def post_document(source_type, source_id, user_id=None):
         diff = abs(total_dr - total_cr)
         if diff <= Decimal("1.00"):
             side = "Dr" if total_cr > total_dr else "Cr"
-            lines_data.append({
-                "account_type": "CC",
-                "cc_code": "ROFE" if side == "Dr" else "ROFI",
-                "dr_cr": side,
-                "amount": diff,
-                "project_code": header_data.get("project_code"),
-                "narration": f"Auto round-off adjustment ({diff})",
-            })
+            # _cc_line resolves cc_id: a CC line without cc_id is invisible to
+            # every report that groups by cc_id (TB / P&L / BS would not tie).
+            from .posting_rules import _cc_line
+            lines_data.append(_cc_line(
+                "ROFE" if side == "Dr" else "ROFI", side, diff,
+                project_code=header_data.get("project_code"),
+                narration=f"Auto round-off adjustment ({diff})",
+            ))
             if side == "Dr":
                 total_dr += diff
             else:

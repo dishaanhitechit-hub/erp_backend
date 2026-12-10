@@ -1,0 +1,317 @@
+"""
+Accounting health check & reconciliation — READ ONLY.
+
+GET /finance/accounting/posting-audit?project_code=&to_date=
+
+One screen that tells accounts whether the books can be trusted:
+
+  checks    — ledger integrity, unposted / orphan postings, control accounts
+              that must clear (GRNC, DCLR, UWIP …), COA mapping problems
+  sales     — billing pipeline per project: order → claimed → certified →
+              invoiced → received, and revenue actually in the ledger
+  purchase  — GRN / SRN received → billed → paid, unbilled receipts (the
+              GRN accrual that GRNC must equal)
+
+Nothing here writes. Every figure is recomputed from the documents and the
+central ledger, so a mismatch points at a posting or master-data problem,
+not at the report.
+"""
+
+from datetime import date, timedelta
+from decimal import Decimal
+
+from sqlalchemy import text
+
+from app.extensions import db
+
+
+_ACTIVE = "NOT a.is_reversal AND NOT a.is_reversed"
+_REQUIRED_CCS = {
+    "GRNC": "GRN Clearing — goods received, bill not yet booked",
+    "UWIP": "Unbilled revenue (old claim-bill postings)",
+    "CAAV": "Advance to vendors",
+    "DCLR": "Docket clearing (petty cash awaiting reimbursement)",
+    "DSCR": "Discount received", "DSCA": "Discount allowed",
+    "ROFE": "Round-off expense", "ROFI": "Round-off income",
+    "CASD": "Customer (journal) — sundry debtors",
+}
+# Balance-sheet natured accounts that must NOT be P&L-linked
+_CONTRACT_ASSET_CCS = ("UWIP", "SAMD", "SNBQ", "SUSW", "SFWN")
+
+
+def _rows(sql, **params):
+    return [dict(r._mapping) for r in db.session.execute(text(sql), params).all()]
+
+
+def _one(sql, **params):
+    return db.session.execute(text(sql), params).scalar()
+
+
+def _f(v):
+    return float(v or 0)
+
+
+def _check(key, title, status, value=None, detail=None, hint=None):
+    return {"key": key, "title": title, "status": status, "value": value,
+            "detail": (detail or [])[:100], "detailCount": len(detail or []), "hint": hint}
+
+
+def _proj(alias, project_code):
+    return f" AND {alias}.project_code = :p" if project_code else ""
+
+
+def get_posting_audit(params):
+    project_code = params.get("project_code") or None
+    p = {"p": project_code}
+    checks = []
+
+    # ── 1. Ledger integrity ───────────────────────────────────────────────
+    tb = _rows(f"""
+        SELECT COALESCE(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount END),0) dr,
+               COALESCE(SUM(CASE WHEN l.dr_cr='Cr' THEN l.amount END),0) cr
+        FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
+        WHERE {_ACTIVE}{_proj('a', project_code)}""", **p)[0]
+    diff = _f(tb["dr"]) - _f(tb["cr"])
+    checks.append(_check("tb_balanced", "Ledger debits equal credits", "ok" if abs(diff) < 0.005 else "error",
+                         round(diff, 2), hint="Every posting must balance; a difference means a broken posting."))
+
+    bad_hdr = _rows(f"""
+        SELECT a.id, a.source_type, a.voucher_no, a.total_debit,
+               SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE 0 END) lines_dr,
+               SUM(CASE WHEN l.dr_cr='Cr' THEN l.amount ELSE 0 END) lines_cr
+        FROM accounting_ledger a JOIN accounting_ledger_lines l ON l.posting_id=a.id
+        WHERE {_ACTIVE}{_proj('a', project_code)}
+        GROUP BY a.id HAVING SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE 0 END) <> a.total_debit
+            OR SUM(CASE WHEN l.dr_cr='Cr' THEN l.amount ELSE 0 END) <> a.total_credit""", **p)
+    checks.append(_check("header_lines", "Posting header totals match their lines",
+                         "error" if bad_hdr else "ok", len(bad_hdr), bad_hdr))
+
+    null_cc = _rows(f"""
+        SELECT a.source_type, a.voucher_no, l.dr_cr, l.amount, l.narration
+        FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
+        WHERE {_ACTIVE} AND l.account_type='CC' AND l.cc_id IS NULL{_proj('a', project_code)}""", **p)
+    checks.append(_check("null_cc", "CC lines without a CC account", "error" if null_cc else "ok",
+                         len(null_cc), null_cc,
+                         "Invisible to TB / P&L / BS. Re-post the document (old auto round-off bug)."))
+
+    odd_dates = _rows(f"""
+        SELECT a.source_type, a.voucher_no, a.posting_date
+        FROM accounting_ledger a
+        WHERE {_ACTIVE} AND (a.posting_date < :lo OR a.posting_date > :hi){_proj('a', project_code)}""",
+                      lo=date(2015, 1, 1), hi=date.today() + timedelta(days=366), **p)
+    checks.append(_check("dates", "Posting dates are plausible", "error" if odd_dates else "ok",
+                         len(odd_dates), odd_dates,
+                         "Fix the document date (e.g. year typed as 0026) and re-post; such rows fall outside every period filter."))
+
+    fy = _one("SELECT COUNT(*) FROM financial_year")
+    checks.append(_check("financial_year", "Financial years are defined", "ok" if fy else "warn", fy,
+                         hint="Create FYs so postings carry a financial year and periods can be locked."))
+
+    # ── 2. Coverage: approved but not posted / posted but not approved ───
+    from .historical_posting import get_posting_status
+    status, _ = get_posting_status()
+    pending = [{"sourceType": k, **v} for k, v in (status.get("data") or {}).items() if v.get("pending")]
+    checks.append(_check("unposted", "Approved documents missing from the ledger",
+                         "error" if pending else "ok", sum(r["pending"] for r in pending), pending,
+                         "Run Historical Posting; whatever still fails is listed there with the reason."))
+
+    orphan_sql = []
+    for st, table, extra in (
+        ("purchase_bill", "purchase_bill_master", ""), ("sale_bill", "sale_bill_master", ""),
+        ("grn", "grn_master", ""), ("gin", "gin_master", ""),
+        ("bill_payment", "bill_payment_receipt_master", ""), ("journal_entry", "journal_entry_master", ""),
+        ("petty_cash_docket", "petty_cash_docket_voucher", ""), ("contra_entry", "contra_entry_master", ""),
+        ("sale_receipt_billing", "sale_receipt_billing", ""),
+    ):
+        orphan_sql.append(f"""SELECT '{st}' AS source_type, a.voucher_no, d.workflow_status
+            FROM accounting_ledger a JOIN {table} d ON d.id=a.source_id
+            WHERE a.source_type='{st}' AND {_ACTIVE} AND d.workflow_status <> 'Approved'{_proj('a', project_code)}""")
+    orphans = _rows(" UNION ALL ".join(orphan_sql), **p)
+    checks.append(_check("orphans", "Ledger postings of documents that are no longer approved",
+                         "error" if orphans else "ok", len(orphans), orphans,
+                         "These still move the books although the document was cancelled / sent back."))
+
+    # ── 3. Control accounts that must clear ───────────────────────────────
+    def cc_bal(code, upto=None):
+        return _f(_one(f"""
+            SELECT COALESCE(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),0)
+            FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
+            JOIN cc_codes c ON c.id=l.cc_id WHERE {_ACTIVE} AND c.cc_code=:c{_proj('a', project_code)}""",
+                       c=code, **p))
+
+    unbilled = _rows(f"""
+        SELECT g.grn_no, g.grn_date, g.project_code,
+               ROUND(SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)), 2) AS unbilled_value
+        FROM grn_items gi
+        JOIN grn_master g ON g.id=gi.grn_id AND g.workflow_status='Approved'
+        LEFT JOIN order_items oi ON oi.id=gi.order_item_id
+        LEFT JOIN (SELECT bi.grn_item_id, SUM(bi.billing_qty) billed FROM brb_items bi
+                   JOIN brb_master bm ON bm.id=bi.brb_id AND bm.workflow_status='Approved'
+                   JOIN brr_master br ON br.id=bm.brr_id
+                   JOIN purchase_bill_master pb ON pb.brr_id=br.id AND pb.workflow_status='Approved'
+                   GROUP BY bi.grn_item_id) b ON b.grn_item_id=gi.id
+        WHERE REPLACE(COALESCE(g.received_category,''),' ','_') IN ('Purchases_Order','With_Out_Purchases_Order'){_proj('g', project_code)}
+        GROUP BY g.id HAVING SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)) > 0.5
+        ORDER BY g.grn_date""", **p)
+    unbilled_total = round(sum(_f(r["unbilled_value"]) for r in unbilled), 2)
+    grnc = round(-cc_bal("GRNC"), 2)
+    gap = round(grnc - unbilled_total, 2)
+    checks.append(_check("grnc", "GRN Clearing equals goods received but not yet billed",
+                         "ok" if abs(gap) < 1 else "warn",
+                         {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total, "difference": gap}, unbilled,
+                         "A gap means bills that did not trace their GRN, or GRNs/bills missing from the ledger."))
+
+    dclr = round(-cc_bal("DCLR"), 2)
+    checks.append(_check("dclr", "Petty-cash dockets awaiting reimbursement (DCLR)", "info", dclr,
+                         hint="Expense already in P&L; clears when the Bulk Docket journal is posted."))
+
+    from .revenue_policy import revenue_at_invoice
+    if revenue_at_invoice():
+        wip = {c: round(cc_bal(c), 2) for c in _CONTRACT_ASSET_CCS}
+        wip = {k: v for k, v in wip.items() if v}
+        checks.append(_check("uwip", "Unbilled-revenue / hold accounts are clear (revenue is at invoice)",
+                             "warn" if wip else "ok", wip, [{"cc": k, "balance": v} for k, v in wip.items()],
+                             "Left over from claim-stage postings — they clear when the ledger is re-posted."))
+
+    stih = round(cc_bal("STIH"), 2)
+    sl_val = _f(_one(f"""
+        SELECT COALESCE(SUM(s.running_value),0) FROM stock_ledger s
+        JOIN (SELECT MAX(id) id FROM stock_ledger WHERE 1=1{' AND project_code = :p' if project_code else ''}
+              GROUP BY item_id, project_code, location_id) m ON m.id=s.id WHERE s.running_qty > 0""", **p))
+    from .perpetual_inventory_config import material_cost_on_receipt
+    checks.append(_check("stock", "Stock-in-Hand vs stock ledger", "info",
+                         {"ledgerSTIH": stih, "stockLedgerValue": round(sl_val, 2),
+                          "model": "cost on receipt" if material_cost_on_receipt() else "perpetual (cost on issue)"},
+                         hint=("Cost-on-receipt: STIH holds only period-end closing-stock entries; the stock ledger "
+                               "value is material not issued on a GIN." if material_cost_on_receipt()
+                               else "Perpetual: STIH must equal the stock ledger value.")))
+
+    # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
+    missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
+               if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]
+    core_missing = [m for m in missing if m["cc"] != "CASD"]   # CASD: only journal 'Customer' lines
+    checks.append(_check("required_ccs", "System accounts used by the posting rules exist",
+                         "error" if core_missing else ("warn" if missing else "ok"), len(missing), missing,
+                         "A journal line of type 'Customer' cannot post until CASD exists."))
+
+    cost_on_bs = _rows(f"""
+        SELECT c.cc_code, c.cc_name, g.group_name, a.source_type,
+               ROUND(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),2) net
+        FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
+        JOIN cc_codes c ON c.id=l.cc_id LEFT JOIN group_master g ON g.id=c.group_id
+        WHERE {_ACTIVE} AND NOT COALESCE(c.pl_linked,false) AND g.group_name ILIKE 'liab%'
+          AND l.dr_cr='Dr' AND l.source_line_id IS NOT NULL
+          AND a.source_type IN ('purchase_bill','petty_cash_docket','payment_voucher','grn','gin'){_proj('a', project_code)}
+        GROUP BY c.cc_code, c.cc_name, g.group_name, a.source_type""", **p)
+    checks.append(_check("cost_on_liability", "Costs booked to accounts that are not P&L-linked",
+                         "warn" if cost_on_bs else "ok", len(cost_on_bs), cost_on_bs,
+                         "Link these CCs to a P&L expense group (cc master: P&L linked + P&L group) "
+                         "or the cost never reaches the P&L."))
+
+    # Unbilled-revenue / hold CCs are P&L-linked to Revenue > Uncertified Sale
+    # by design (management view). Under revenue-at-invoice nothing posts to
+    # them, so this only matters if one carries a balance (e.g. a manual JE).
+    misnatured = _rows(f"""
+        SELECT c.cc_code, c.cc_name, pg.group_name pl_group,
+               ROUND(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),2) balance
+        FROM cc_codes c LEFT JOIN group_master pg ON pg.id=c.pl_group_id
+        JOIN accounting_ledger_lines l ON l.cc_id=c.id
+        JOIN accounting_ledger a ON a.id=l.posting_id
+        WHERE {_ACTIVE} AND c.pl_linked AND c.cc_code = ANY(:codes){_proj('a', project_code)}
+        GROUP BY c.cc_code, c.cc_name, pg.group_name
+        HAVING SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END) <> 0""",
+                       codes=list(_CONTRACT_ASSET_CCS), **p)
+    checks.append(_check("misnatured", "Unbilled-revenue / hold accounts carry no balance",
+                         "warn" if misnatured else "ok", len(misnatured), misnatured,
+                         "Revenue is booked at the Sale Invoice; a balance here changes P&L revenue. "
+                         "Old claim / statement postings clear on re-post."))
+
+    rev_cc = _rows(f"""
+        SELECT DISTINCT i.cc_code FROM sale_bill_items i
+        JOIN sale_bill_master m ON m.id=i.sale_bill_id AND m.workflow_status='Approved'
+        LEFT JOIN cc_codes c ON c.cc_code=i.cc_code
+        LEFT JOIN group_master pg ON pg.id=c.pl_group_id
+        WHERE c.id IS NULL OR NOT COALESCE(c.pl_linked,false) OR COALESCE(pg.pl_section,'') <> 'Income'{_proj('m', project_code)}""",
+                    **p)
+    checks.append(_check("revenue_ccs", "Sale invoice rows use income accounts",
+                         "error" if rev_cc else "ok", len(rev_cc), rev_cc))
+
+    # ── 5. Pipelines (memo — what has happened commercially vs in the books)
+    sales = _rows(f"""
+        WITH so AS (SELECT project_code, SUM(total_amount) v FROM og_sale_order_master
+                    WHERE workflow_status='Approved' AND status='Active' GROUP BY 1),
+             bm AS (SELECT project_code,
+                      SUM(CASE WHEN mode='sale_claim_bill' THEN this_bill_claim END) claimed,
+                      SUM(CASE WHEN mode='sale_certified_bill' THEN this_bill_claim END) certified
+                    FROM billing_master WHERE workflow_status='Approved' GROUP BY 1),
+             sb AS (SELECT project_code, SUM(basic_amount) basic, SUM(total_invoice_amount) total
+                    FROM sale_bill_master WHERE workflow_status='Approved'
+                      AND mode NOT ILIKE '%proforma%' GROUP BY 1),
+             rc AS (SELECT project_code, SUM(total_invoice_amount) v FROM sale_receipt_billing
+                    WHERE workflow_status='Approved' GROUP BY 1),
+             rev AS (SELECT a.project_code,
+                       SUM(CASE WHEN l.dr_cr='Cr' THEN l.amount ELSE -l.amount END) v
+                     FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
+                     JOIN cc_codes c ON c.id=l.cc_id JOIN group_master pg ON pg.id=c.pl_group_id
+                     WHERE {_ACTIVE} AND c.pl_linked AND pg.pl_section='Income'
+                       AND c.cc_code <> ALL(:wip) GROUP BY 1)
+        SELECT p.project_code,
+               COALESCE(so.v,0) sale_order, COALESCE(bm.claimed,0) claimed, COALESCE(bm.certified,0) certified,
+               COALESCE(sb.basic,0) invoiced_basic, COALESCE(sb.total,0) invoiced_total,
+               COALESCE(rc.v,0) received, COALESCE(rev.v,0) revenue_in_ledger
+        FROM (SELECT project_code FROM so UNION SELECT project_code FROM bm UNION SELECT project_code FROM sb) p
+        LEFT JOIN so ON so.project_code=p.project_code LEFT JOIN bm ON bm.project_code=p.project_code
+        LEFT JOIN sb ON sb.project_code=p.project_code LEFT JOIN rc ON rc.project_code=p.project_code
+        LEFT JOIN rev ON rev.project_code=p.project_code
+        WHERE 1=1{' AND p.project_code = :p' if project_code else ''} ORDER BY 1""",
+                  wip=list(_CONTRACT_ASSET_CCS), **p)
+    for r in sales:
+        for k in list(r):
+            if k != "project_code":
+                r[k] = round(_f(r[k]), 2)
+        r["certified_not_invoiced"] = round(r["certified"] - r["invoiced_basic"], 2)
+        r["claimed_not_certified"] = round(r["claimed"] - r["certified"], 2)
+        r["receivable"] = round(r["invoiced_total"] - r["received"], 2)
+        r["revenue_vs_invoiced"] = round(r["revenue_in_ledger"] - r["invoiced_basic"], 2)
+    rev_gap = [r for r in sales if abs(r["revenue_vs_invoiced"]) > 1]
+    checks.append(_check("revenue_tie", "Revenue in the ledger equals invoiced value (per project)",
+                         "warn" if rev_gap else "ok", len(rev_gap),
+                         [{"project": r["project_code"], "revenue": r["revenue_in_ledger"],
+                           "invoiced": r["invoiced_basic"], "gap": r["revenue_vs_invoiced"]} for r in rev_gap],
+                         "Gaps come from claim-stage postings, unposted invoices, credit notes or JEs to revenue."))
+
+    purchase = _rows(f"""
+        WITH grn AS (SELECT g.project_code, SUM(gi.current_received_qty*COALESCE(oi.rate,0)) v
+                     FROM grn_items gi JOIN grn_master g ON g.id=gi.grn_id AND g.workflow_status='Approved'
+                     LEFT JOIN order_items oi ON oi.id=gi.order_item_id
+                     WHERE REPLACE(COALESCE(g.received_category,''),' ','_') IN ('Purchases_Order','With_Out_Purchases_Order')
+                     GROUP BY 1),
+             srn AS (SELECT s.project_code, SUM(si.current_received_qty*COALESCE(pi.rate,0)) v
+                     FROM srn_items si JOIN srn_master s ON s.id=si.srn_id AND s.workflow_status='Approved'
+                     LEFT JOIN pw_order_items pi ON pi.id=si.pw_order_item_id GROUP BY 1),
+             pb AS (SELECT m.project_code,
+                      SUM(CASE WHEN b.order_type='SRN' THEN m.basic_amount ELSE 0 END) service_billed,
+                      SUM(CASE WHEN COALESCE(b.order_type,'GRN')<>'SRN' THEN m.basic_amount ELSE 0 END) material_billed,
+                      SUM(m.total_invoice_amount) billed_total
+                    FROM purchase_bill_master m LEFT JOIN brr_master b ON b.id=m.brr_id
+                    WHERE m.workflow_status='Approved' AND m.mode NOT ILIKE '%proforma%' GROUP BY 1),
+             pay AS (SELECT project_code, SUM(total_invoice_amount) v FROM bill_payment_receipt_master
+                     WHERE workflow_status='Approved' GROUP BY 1)
+        SELECT p.project_code, COALESCE(grn.v,0) grn_received, COALESCE(pb.material_billed,0) material_billed,
+               COALESCE(srn.v,0) srn_received, COALESCE(pb.service_billed,0) service_billed,
+               COALESCE(pb.billed_total,0) billed_incl_gst, COALESCE(pay.v,0) paid
+        FROM (SELECT project_code FROM grn UNION SELECT project_code FROM srn UNION SELECT project_code FROM pb) p
+        LEFT JOIN grn ON grn.project_code=p.project_code LEFT JOIN srn ON srn.project_code=p.project_code
+        LEFT JOIN pb ON pb.project_code=p.project_code LEFT JOIN pay ON pay.project_code=p.project_code
+        WHERE 1=1{' AND p.project_code = :p' if project_code else ''} ORDER BY 1""", **p)
+    for r in purchase:
+        for k in list(r):
+            if k != "project_code":
+                r[k] = round(_f(r[k]), 2)
+        r["services_unbilled"] = round(r["srn_received"] - r["service_billed"], 2)
+
+    summary = {s: sum(1 for c in checks if c["status"] == s) for s in ("ok", "info", "warn", "error")}
+    return {"message": "OK", "data": {
+        "projectCode": project_code, "summary": summary, "checks": checks,
+        "salesPipeline": sales, "purchasePipeline": purchase,
+    }}, 200
