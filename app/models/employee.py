@@ -42,6 +42,7 @@ class Employee(db.Model):
     employee_status = db.Column(db.String(20), default="Active")  # Active, Inactive, On Notice
     grade_band = db.Column(db.String(30))
     reporting_manager_id = db.Column(db.Integer, db.ForeignKey("users.id"))
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), unique=True)   # ERP login of this employee
     work_location = db.Column(db.String(100))
     cost_centre = db.Column(db.String(30))
     probation_end_date = db.Column(db.Date)
@@ -82,7 +83,7 @@ class Employee(db.Model):
     updated_at = db.Column(db.DateTime, server_default=db.func.now(), onupdate=db.func.now())
 
     # Relationships
-    reporting_manager = db.relationship("User", backref="direct_reports")
+    reporting_manager = db.relationship("User", backref="direct_reports", foreign_keys=[reporting_manager_id])
 
     def to_dict(self):
         return {
@@ -100,6 +101,7 @@ class Employee(db.Model):
             "ctc_annual": float(self.ctc_annual or 0),
             "reporting_manager": self.reporting_manager.username if self.reporting_manager else None,
             "reporting_manager_id": self.reporting_manager_id,
+            "user_id": self.user_id,
         }
 
     def to_detail_dict(self):
@@ -150,6 +152,7 @@ class Employee(db.Model):
             "cv_url": self.cv_url,
             "other_doc_urls": self.other_doc_urls,
             "reporting_manager_id": self.reporting_manager_id,
+            "user_id": self.user_id,
             "created_at": str(self.created_at) if self.created_at else None,
             "createdTs": created_ts_db(self.created_at),
             "updated_at": str(self.updated_at) if self.updated_at else None,

@@ -1,0 +1,498 @@
+"""Attendance: GPS check-in / check-out inside a site boundary, HR register and corrections,
+and comp-off (leave credit) for working on a weekly off or a holiday."""
+import calendar
+from datetime import date, datetime, time, timedelta
+
+from app.extensions import db
+from app.models.employee import Employee
+from app.models.hr_time import (
+    DAY_STATUSES, HrAttendance, HrAttendanceSite, HrLeaveLedger, HrLeaveRequest, HrLeaveType, HrSiteMember,
+)
+from app.models.user import User
+from app.response import res
+
+from .common import (
+    day_type, distance_m, emp_brief, employee_of_user, get_settings, holidays_between, is_hr, notify, perm,
+    to_date, tracking_from, uid, user_of_employee,
+)
+from .leave_service import _approvers_for, comp_off_type_id
+
+PAGE = "hr_attendance"
+LINK = "/hr-management/admin/attendance"
+RULE_KEY = {"Sunday": "sunday", "National": "national", "Holiday": "holiday"}
+
+
+def _deny():
+    return res("Only HR (Attendance edit permission) can do this", [], 403)
+
+
+def _can_view_all():
+    return is_hr(PAGE) or perm(PAGE, "VIEW") or perm(PAGE, "APPROVER")
+
+
+def _month(args):
+    m = (args.get("month") or date.today().strftime("%Y-%m"))
+    try:
+        y, mm = [int(x) for x in m.split("-")[:2]]
+        return date(y, mm, 1), date(y, mm, calendar.monthrange(y, mm)[1])
+    except (ValueError, TypeError):
+        t = date.today()
+        return date(t.year, t.month, 1), date(t.year, t.month, calendar.monthrange(t.year, t.month)[1])
+
+
+def sites_for(emp):
+    mapped = [m.site_id for m in HrSiteMember.query.filter_by(employee_id=emp.id).all()] if emp else []
+    q = HrAttendanceSite.query.filter_by(is_active=True)
+    if mapped:
+        q = q.filter(HrAttendanceSite.id.in_(mapped))
+    return q.order_by(HrAttendanceSite.name).all()
+
+
+def _hours(a):
+    if a.check_in_at and a.check_out_at and a.check_out_at > a.check_in_at:
+        return round((a.check_out_at - a.check_in_at).total_seconds() / 3600, 2)
+    return None
+
+
+def _apply_hours(a, settings):
+    """Set work hours, status and (on an off day / holiday) the comp-off claim."""
+    a.work_hours = _hours(a)
+    att = settings["attendance"]
+    if a.work_hours is not None and a.status in (None, "Present", "Half Day"):
+        a.status = "Present" if a.work_hours >= float(att["full_day_hours"]) else "Half Day"
+    if a.day_type == "Working" or a.work_hours is None or a.comp_off_status in ("Approved", "Rejected"):
+        return None
+    rule = settings["comp_off"]["rules"].get(RULE_KEY.get(a.day_type, ""), {})
+    if not rule.get("enabled"):
+        return None
+    credit = 0
+    if rule.get("full_day_hours") and a.work_hours >= float(rule["full_day_hours"]):
+        credit = float(rule.get("full_day_credit") or 0)
+    elif rule.get("half_day_hours") and a.work_hours >= float(rule["half_day_hours"]):
+        credit = float(rule.get("half_day_credit") or 0)
+    if credit <= 0:
+        a.comp_off_status, a.comp_off_days = None, None
+        return None
+    a.comp_off_days = credit
+    a.comp_off_leave_type_id = comp_off_type_id(rule)
+    a.comp_off_status = "Pending"
+    if settings["comp_off"].get("auto_approve"):
+        _credit(a, "Auto approved")
+    return credit
+
+
+def _credit(a, remarks):
+    a.comp_off_status = "Approved"
+    a.comp_off_decided_by, a.comp_off_decided_at = uid(), datetime.now()
+    a.comp_off_remarks = remarks
+    db.session.add(HrLeaveLedger(
+        employee_id=a.employee_id, leave_type_id=a.comp_off_leave_type_id, year=a.att_date.year,
+        entry_type="Comp-off", days=float(a.comp_off_days), entry_date=a.att_date, ref_type="attendance",
+        ref_id=a.id, remarks=f"Worked on {a.att_date:%d %b %Y} ({a.day_type}), {float(a.work_hours or 0):g} h",
+        created_by=uid()))
+
+
+# ─── my attendance ───────────────────────────────────────────────
+
+def _leave_map(emp_ids, start, end):
+    """(employee_id, date) → leave code for approved leave in the range."""
+    out = {}
+    q = HrLeaveRequest.query.filter(HrLeaveRequest.employee_id.in_(emp_ids or [0]),
+                                    HrLeaveRequest.status == "Approved",
+                                    HrLeaveRequest.from_date <= end, HrLeaveRequest.to_date >= start)
+    for r in q.all():
+        d = max(r.from_date, start)
+        while d <= min(r.to_date, end):
+            out[(r.employee_id, d)] = (r.leave_type.code if r.leave_type else "L") + ("½" if r.half_day else "")
+            d += timedelta(days=1)
+    return out
+
+
+def _day_code(a, dt, lv, today):
+    if a:
+        if a.status == "Present":
+            return "P"
+        if a.status == "Half Day":
+            return "HD"
+        if a.status == "Absent":
+            return "A"
+        if a.status == "On Leave":
+            return lv or "L"
+    if lv:
+        return lv
+    if dt == "Sunday":
+        return "WO"
+    if dt in ("National", "Holiday"):
+        return "H"
+    return ""
+
+
+def my_attendance(args):
+    me = employee_of_user(uid())
+    start, end = _month(args)
+    today = date.today()
+    s = get_settings()
+    out = {"employee": emp_brief(me), "month": start.strftime("%Y-%m"), "can_manage": is_hr(PAGE),
+           "can_view_all": _can_view_all(), "settings": s["attendance"], "today": str(today), "server_time": datetime.now().isoformat()}
+    if not me:
+        return res("ok", out)
+    rows = {a.att_date: a for a in HrAttendance.query.filter(
+        HrAttendance.employee_id == me.id, HrAttendance.att_date.between(start, end)).all()}
+    hol = holidays_between(start, end)
+    leaves = _leave_map([me.id], start, end)
+    track = tracking_from(s)
+    days, summary = [], {"P": 0, "HD": 0, "A": 0, "L": 0, "H": 0, "WO": 0}
+    d = start
+    while d <= end:
+        dt = day_type(d, s, hol)
+        a = rows.get(d)
+        lv = leaves.get((me.id, d))
+        code = _day_code(a, dt, lv, today)
+        if not code and dt == "Working" and track <= d < today and (not me.date_of_joining or d >= me.date_of_joining):
+            code = "A"
+        if code in summary:
+            summary[code] += 1
+        elif lv:
+            summary["L"] += 1
+        days.append({"date": str(d), "day_type": dt, "holiday": hol[d].name if d in hol else None,
+                     "code": code, "leave": lv, "record": a.to_dict() if a else None})
+        d += timedelta(days=1)
+    t = HrAttendance.query.filter_by(employee_id=me.id, att_date=today).first()
+    out.update({
+        "today_record": t.to_dict() if t else None,
+        "today_type": day_type(today, s),
+        "sites": [x.to_dict() for x in sites_for(me)],
+        "days": days,
+        "summary": summary,
+    })
+    return res("ok", out)
+
+
+def mark(data):
+    me = employee_of_user(uid())
+    if not me:
+        return res("Your login is not linked to an employee record. Ask HR to link it on Attendance › Employee Setup.", [], 400)
+    if me.employee_status == "Inactive":
+        return res("Your employee record is inactive", [], 400)
+    action = data.get("action")
+    if action not in ("in", "out"):
+        return res("Action must be in or out", [], 400)
+    try:
+        lat, lng = float(data.get("latitude")), float(data.get("longitude"))
+    except (TypeError, ValueError):
+        return res("Location not received. Allow location access in the browser and try again.", [], 400)
+    acc = int(float(data.get("accuracy") or 0))
+    s = get_settings()
+
+    sites = sites_for(me)
+    site, dist = None, None
+    if sites:
+        ranked = sorted(((distance_m(lat, lng, float(x.latitude), float(x.longitude)), x) for x in sites), key=lambda p: p[0])
+        dist, site = ranked[0]
+        slack = min(acc, 50)                     # forgive a little GPS error, never more than 50 m
+        if dist - slack > site.radius_m:
+            return res(f"You are {dist:,} m from {site.name}. Attendance can be marked within {site.radius_m:,} m "
+                       f"of the site.", {"distance_m": dist, "site": site.name, "radius_m": site.radius_m}, 400)
+    elif not s["attendance"].get("allow_outside_if_no_site"):
+        return res("No attendance site is set up for you. Ask HR to add your site on Attendance › Sites.", [], 400)
+
+    now = datetime.now()
+    today = now.date()
+    a = HrAttendance.query.filter_by(employee_id=me.id, att_date=today).first()
+    if action == "in":
+        if a and a.check_in_at:
+            return res(f"Already checked in at {a.check_in_at:%I:%M %p}", a.to_dict(), 409)
+        if not a:
+            a = HrAttendance(employee_id=me.id, att_date=today, day_type=day_type(today, s), status="Present", source="GPS")
+            db.session.add(a)
+        a.check_in_at, a.check_in_lat, a.check_in_lng, a.check_in_accuracy = now, lat, lng, acc
+        a.check_in_site_id, a.check_in_distance_m = (site.id if site else None), dist
+        db.session.commit()
+        msg = f"Checked in at {now:%I:%M %p}" + (f" — {site.name}" if site else "")
+        if a.day_type != "Working":
+            msg += f". Today is a {'weekly off' if a.day_type == 'Sunday' else 'holiday'}: check out when you finish to claim comp-off."
+        return res(msg, a.to_dict())
+
+    if not a or not a.check_in_at:
+        return res("Check in first", [], 400)
+    if a.check_out_at:
+        return res(f"Already checked out at {a.check_out_at:%I:%M %p}", a.to_dict(), 409)
+    a.check_out_at, a.check_out_lat, a.check_out_lng, a.check_out_accuracy = now, lat, lng, acc
+    a.check_out_site_id, a.check_out_distance_m = (site.id if site else None), dist
+    credit = _apply_hours(a, s)
+    db.session.commit()
+    msg = f"Checked out at {now:%I:%M %p} — {float(a.work_hours or 0):g} hours"
+    if credit:
+        if a.comp_off_status == "Pending":
+            _ask_comp_off(a)
+            msg += f". Comp-off of {credit:g} day(s) sent for approval."
+        else:
+            msg += f". {credit:g} day(s) added to your leave."
+    return res(msg, a.to_dict())
+
+
+def _ask_comp_off(a):
+    emp = a.employee
+    notify(_approvers_for(emp, get_settings()), kind="hr_comp_off",
+           title=f"Comp-off claim: {emp.full_name}",
+           body=f"Worked {float(a.work_hours or 0):g} h on {a.att_date:%d %b %Y} ({a.day_type}). "
+                f"Asks {float(a.comp_off_days):g} day(s) of leave.",
+           link_path=f"{LINK}?tab=compoff",
+           email_rows=[("Employee", f"{emp.full_name} ({emp.emp_code})"), ("Date", f"{a.att_date:%d %b %Y}"),
+                       ("Day", a.day_type), ("Hours", f"{float(a.work_hours or 0):g}"),
+                       ("Leave credit", f"{float(a.comp_off_days):g} day(s)")])
+
+
+# ─── HR register ─────────────────────────────────────────────────
+
+def register(args):
+    if not _can_view_all():
+        return _deny()
+    start, end = _month(args)
+    today = date.today()
+    s = get_settings()
+    q = Employee.query.filter(Employee.employee_status != "Inactive")
+    if args.get("department"):
+        q = q.filter(Employee.department == args["department"])
+    emps = q.order_by(Employee.full_name).all()
+    ids = [e.id for e in emps]
+    recs = {(a.employee_id, a.att_date): a for a in HrAttendance.query.filter(
+        HrAttendance.employee_id.in_(ids or [0]), HrAttendance.att_date.between(start, end)).all()}
+    hol = holidays_between(start, end)
+    leaves = _leave_map(ids, start, end)
+    track = tracking_from(s)
+    dates = []
+    d = start
+    while d <= end:
+        dates.append({"date": str(d), "day_type": day_type(d, s, hol), "holiday": hol[d].name if d in hol else None})
+        d += timedelta(days=1)
+    rows = []
+    for e in emps:
+        cells, tot = {}, {"P": 0, "HD": 0, "A": 0, "L": 0, "OT": 0}
+        for x in dates:
+            dd = to_date(x["date"])
+            a = recs.get((e.id, dd))
+            lv = leaves.get((e.id, dd))
+            code = _day_code(a, x["day_type"], lv, today)
+            if not code and x["day_type"] == "Working" and track <= dd < today and (not e.date_of_joining or dd >= e.date_of_joining):
+                code = "A"
+            if a and x["day_type"] != "Working" and a.check_in_at:
+                code = "OT"
+                tot["OT"] += 1
+            elif code in tot:
+                tot[code] += 1
+            elif lv:
+                tot["L"] += 1
+            cells[x["date"]] = {"code": code, "id": a.id if a else None,
+                                "in": a.check_in_at.strftime("%H:%M") if a and a.check_in_at else None,
+                                "out": a.check_out_at.strftime("%H:%M") if a and a.check_out_at else None,
+                                "hours": float(a.work_hours) if a and a.work_hours is not None else None,
+                                "src": a.source if a else None, "remarks": a.remarks if a else None}
+        rows.append({**emp_brief(e), "cells": cells, "totals": tot})
+    return res("ok", {"month": start.strftime("%Y-%m"), "dates": dates, "rows": rows, "can_manage": is_hr(PAGE),
+                      "tracking_from": str(track)})
+
+
+def day_view(args):
+    if not _can_view_all():
+        return _deny()
+    d = to_date(args.get("date")) or date.today()
+    emps = Employee.query.filter(Employee.employee_status != "Inactive").order_by(Employee.full_name).all()
+    recs = {a.employee_id: a for a in HrAttendance.query.filter_by(att_date=d).all()}
+    leaves = _leave_map([e.id for e in emps], d, d)
+    rows = []
+    for e in emps:
+        a = recs.get(e.id)
+        rows.append({**emp_brief(e), "record": a.to_dict() if a else None, "leave": leaves.get((e.id, d))})
+    return res("ok", {"date": str(d), "day_type": day_type(d), "rows": rows})
+
+
+def _at(d, hhmm):
+    if not hhmm:
+        return None
+    try:
+        h, m = [int(x) for x in str(hhmm).split(":")[:2]]
+        return datetime.combine(d, time(h, m))
+    except (ValueError, TypeError):
+        raise ValueError(f"Time '{hhmm}' is not HH:MM")
+
+
+def save_record(data):
+    """HR enters or corrects a day. Remarks are required so the change is explained."""
+    if not is_hr(PAGE):
+        return _deny()
+    emp = Employee.query.get(int(data.get("employee_id") or 0))
+    d = to_date(data.get("att_date"))
+    status = data.get("status")
+    remarks = (data.get("remarks") or "").strip()
+    if not emp or not d:
+        return res("Employee and date are required", [], 400)
+    if d > date.today():
+        return res("Cannot mark attendance for a future date", [], 400)
+    if status not in DAY_STATUSES:
+        return res(f"Status must be one of {', '.join(DAY_STATUSES)}", [], 400)
+    if not remarks:
+        return res("Remarks are required when HR enters or changes attendance", [], 400)
+    try:
+        cin, cout = _at(d, data.get("check_in")), _at(d, data.get("check_out"))
+    except ValueError as e:
+        return res(str(e), [], 400)
+    if cin and cout and cout <= cin:
+        return res("Out time must be after In time", [], 400)
+    s = get_settings()
+    a = HrAttendance.query.filter_by(employee_id=emp.id, att_date=d).first()
+    if not a:
+        a = HrAttendance(employee_id=emp.id, att_date=d)
+        db.session.add(a)
+    if a.comp_off_status == "Approved" and (cin != a.check_in_at or cout != a.check_out_at):
+        return res("Comp-off for this day is already credited. Reverse it from the Leave balance first.", [], 409)
+    a.day_type = day_type(d, s)
+    a.status, a.check_in_at, a.check_out_at = status, cin, cout
+    a.source, a.remarks, a.edited_by = "HR", remarks, uid()
+    db.session.flush()
+    credit = _apply_hours(a, s) if status in ("Present", "Half Day") else None
+    db.session.commit()
+    if credit and a.comp_off_status == "Pending":
+        _ask_comp_off(a)
+    return res("Attendance saved" + (f" — comp-off {credit:g} day(s) {a.comp_off_status.lower()}" if credit else ""), a.to_dict())
+
+
+# ─── comp-off ────────────────────────────────────────────────────
+
+def _can_decide_comp_off(a):
+    return is_hr(PAGE) or perm(PAGE, "APPROVER") or uid() in _approvers_for(a.employee, get_settings())
+
+
+def comp_offs(args):
+    status = args.get("status") or "Pending"
+    q = HrAttendance.query.filter(HrAttendance.comp_off_status.isnot(None))
+    if status != "All":
+        q = q.filter(HrAttendance.comp_off_status == status)
+    rows = [a for a in q.order_by(HrAttendance.att_date.desc()).limit(500).all() if _can_decide_comp_off(a)]
+    return res("ok", [a.to_dict() for a in rows])
+
+
+def decide_comp_off(att_id, data):
+    a = HrAttendance.query.get(att_id)
+    if not a or not a.comp_off_status:
+        return res("Comp-off claim not found", [], 404)
+    if not _can_decide_comp_off(a):
+        return res("You cannot decide this comp-off", [], 403)
+    if a.comp_off_status != "Pending":
+        return res(f"Already {a.comp_off_status}", [], 409)
+    action = data.get("action")
+    remarks = (data.get("remarks") or "").strip()
+    if action == "approve":
+        if data.get("days") not in (None, ""):
+            try:
+                days = float(data["days"])
+            except (TypeError, ValueError):
+                return res("Days must be a number", [], 400)
+            if days <= 0 or days > 3:
+                return res("Comp-off days must be between 0.5 and 3", [], 400)
+            a.comp_off_days = days
+        if not a.comp_off_leave_type_id or not HrLeaveType.query.get(a.comp_off_leave_type_id):
+            return res("Set the leave type for comp-off on Leave › Settings", [], 400)
+        _credit(a, remarks or None)
+    elif action == "reject":
+        if not remarks:
+            return res("Give a reason for rejecting", [], 400)
+        a.comp_off_status, a.comp_off_remarks = "Rejected", remarks
+        a.comp_off_decided_by, a.comp_off_decided_at = uid(), datetime.now()
+    else:
+        return res("Action must be approve or reject", [], 400)
+    db.session.commit()
+    u = user_of_employee(a.employee)
+    if u:
+        notify([u.id], kind="hr_comp_off", title=f"Comp-off {a.comp_off_status.lower()}",
+               body=f"{a.att_date:%d %b %Y}: {float(a.comp_off_days or 0):g} day(s)"
+                    + (f" added to {a.comp_off_leave_type.name}" if a.comp_off_status == "Approved" and a.comp_off_leave_type else "")
+                    + (f". {remarks}" if remarks else ""),
+               link_path="/hr-management/admin/leave")
+    return res(f"Comp-off {a.comp_off_status.lower()}", a.to_dict())
+
+
+# ─── sites ───────────────────────────────────────────────────────
+
+def list_sites():
+    counts = dict(db.session.query(HrSiteMember.site_id, db.func.count(HrSiteMember.id)).group_by(HrSiteMember.site_id).all())
+    rows = HrAttendanceSite.query.order_by(HrAttendanceSite.is_active.desc(), HrAttendanceSite.name).all()
+    return res("ok", [x.to_dict(members=counts.get(x.id, 0)) for x in rows])
+
+
+def save_site(data, site_id=None):
+    if not is_hr(PAGE):
+        return _deny()
+    name = (data.get("name") or "").strip()
+    try:
+        lat, lng = float(data.get("latitude")), float(data.get("longitude"))
+    except (TypeError, ValueError):
+        return res("Latitude and longitude are required (use 'Use my location' at the site)", [], 400)
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return res("Latitude / longitude out of range", [], 400)
+    try:
+        radius = int(float(data.get("radius_m") or 0))
+    except (TypeError, ValueError):
+        radius = 0
+    if not name:
+        return res("Site name is required", [], 400)
+    if radius < 20 or radius > 5000:
+        return res("Boundary radius must be between 20 m and 5,000 m", [], 400)
+    x = HrAttendanceSite.query.get(site_id) if site_id else HrAttendanceSite(created_by=uid())
+    if site_id and not x:
+        return res("Site not found", [], 404)
+    x.name, x.latitude, x.longitude, x.radius_m = name, lat, lng, radius
+    x.address = (data.get("address") or "").strip() or None
+    if "is_active" in data:
+        x.is_active = bool(data["is_active"])
+    db.session.add(x)
+    db.session.commit()
+    return res("Site saved", x.to_dict())
+
+
+# ─── employee setup: login link + sites ──────────────────────────
+
+def setup(args):
+    if not is_hr(PAGE):
+        return _deny()
+    emps = Employee.query.filter(Employee.employee_status != "Inactive").order_by(Employee.full_name).all()
+    members = {}
+    for m in HrSiteMember.query.all():
+        members.setdefault(m.employee_id, []).append(m.site_id)
+    users = {u.id: u for u in User.query.all()}
+    rows = []
+    for e in emps:
+        linked = user_of_employee(e)
+        mgr = users.get(e.reporting_manager_id)
+        rows.append({**emp_brief(e), "site_ids": members.get(e.id, []),
+                     "login": {"id": linked.id, "username": linked.username} if linked else None,
+                     "login_by": "link" if e.user_id else ("code" if linked else None),
+                     "manager": mgr.username if mgr else None})
+    return res("ok", {"rows": rows, "sites": [x.to_dict() for x in HrAttendanceSite.query.filter_by(is_active=True)
+                                              .order_by(HrAttendanceSite.name).all()]})
+
+
+def save_setup(emp_id, data):
+    if not is_hr(PAGE):
+        return _deny()
+    e = Employee.query.get(emp_id)
+    if not e:
+        return res("Employee not found", [], 404)
+    if "user_id" in data:
+        u_id = int(data["user_id"]) if data.get("user_id") else None
+        if u_id:
+            other = Employee.query.filter(Employee.user_id == u_id, Employee.id != e.id).first()
+            if other:
+                return res(f"That login is already linked to {other.full_name} ({other.emp_code})", [], 409)
+        e.user_id = u_id
+    if "reporting_manager_id" in data:
+        e.reporting_manager_id = int(data["reporting_manager_id"]) if data.get("reporting_manager_id") else None
+    if "site_ids" in data:
+        want = {int(x) for x in data.get("site_ids") or []}
+        HrSiteMember.query.filter(HrSiteMember.employee_id == e.id, ~HrSiteMember.site_id.in_(want or {0})).delete(
+            synchronize_session=False)
+        have = {m.site_id for m in HrSiteMember.query.filter_by(employee_id=e.id).all()}
+        for sid in want - have:
+            db.session.add(HrSiteMember(site_id=sid, employee_id=e.id))
+    db.session.commit()
+    return res("Saved", {"id": e.id})
