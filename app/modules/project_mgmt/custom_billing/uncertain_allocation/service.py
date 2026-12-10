@@ -134,6 +134,14 @@ def _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type):
 
 def _line_payload(line):
     og = line.og_sale_order
+    # Certified values are read live from the bill: lines saved before the
+    # certified-bill fix stored 0 (the id was looked up as a claim bill).
+    cert_amt, cert_qty = Decimal(str(line.certified_amount or 0)), Decimal(str(line.certified_qty or 0))
+    if line.billing_id and line.item_code:
+        cert_amt, cert_qty = _resolve_certified(
+            line.billing_id, line.item_code, line.item_type,
+            Decimal(str(line.unit_rate or 0)), {"certifiedAmount": cert_amt})
+    claim_amt = Decimal(str(line.claim_amount or 0))
     return {
         "id":                              line.id,
         "slNo":                            line.sl_no,
@@ -156,12 +164,12 @@ def _line_payload(line):
         "unit":                            line.unit,
         "ogBOQQty":                        float(line.og_boq_qty    or 0),  # original sale order qty
         "boqQty":                          float(line.boq_qty       or 0),  # claim qty
-        "certifiedQty":                    float(line.certified_qty  or 0),
+        "certifiedQty":                    float(cert_qty),
         "unitRate":                        float(line.unit_rate      or 0),
         # Stored amounts (qty × rate, for fast totals)
         "claimAmount":                     float(line.claim_amount     or 0),
-        "certifiedAmount":                 float(line.certified_amount or 0),
-        "difference":                      float(line.difference       or 0),
+        "certifiedAmount":                 float(cert_amt),
+        "difference":                      float(claim_amt - cert_amt),
         # Justification — stored as QTY
         "overBillingCalculationMistake":   float(line.over_billing_calculation_mistake    or 0),
         "certifiedHoldAmendmentPending":   float(line.certified_hold_amendment_pending    or 0),
@@ -542,6 +550,74 @@ def get_certified_bill_items_for_ua(billing_id):
 # 2. CREATE
 # ══════════════════════════════════════════════════════════════════
 
+def _resolve_certified(billing_id, item_code, item_type, unit_rate, row):
+    """
+    (certified_amount, certified_qty) for one statement line.
+
+    The line's billing_id is the bill it was picked from:
+      • a CERTIFIED bill (the usual picker) → that bill's own row for the
+        item: amount, and qty (a certified bill stores certified qty in
+        claim_qty)
+      • a CLAIM bill → the approved certified bills raised against it
+    Without a bill, the values sent by the screen are kept.
+    """
+    bill = BillingMaster.query.get(billing_id) if billing_id else None
+    if bill and item_code and bill.mode == "sale_certified_bill":
+        ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
+        amt, qty = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
+                                     func.coalesce(func.sum(ItemModel.claim_qty), 0))
+                    .filter(ItemModel.billing_id == bill.id, ItemModel.item_code == item_code)
+                    .one())
+        return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
+    if bill and item_code:
+        amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
+    else:
+        amt = Decimal(str(row.get("certifiedAmount") or 0))
+    qty = (amt / unit_rate).quantize(Decimal("0.0001")) if unit_rate else Decimal("0")
+    return amt, qty
+
+
+_JUSTIFY_FIELDS = (
+    ("overBillingCalculationMistake", "Over billing / calculation mistake"),
+    ("certifiedHoldAmendmentPending", "Certified hold – amendment pending"),
+    ("nonBoqItemsRate",               "Non-BOQ items rate"),
+    ("holdWork",                      "Hold work"),
+    ("holdForFullWorkNotCompleted",   "Hold – full work not completed"),
+)
+
+
+def _check_justification(idx, row, claim_qty, cert_qty):
+    """
+    The justification quantities explain the gap between claim and
+    certified (diff = claim qty − certified qty); they can never exceed it.
+      diff ≥ 0 : holds ≥ 0 and 0 ≤ over-billing + holds ≤ diff
+      diff < 0 : (certified more than claimed) holds must be 0 and
+                 diff ≤ over-billing ≤ 0
+    Over-billing / calculation mistake is the only field that may be negative.
+    """
+    vals = {k: Decimal(str(row.get(k) or 0)) for k, _ in _JUSTIFY_FIELDS}
+    ob = vals.pop("overBillingCalculationMistake")
+    holds = sum(vals.values(), Decimal("0"))
+    label = f"Line {idx} ({row.get('itemCode') or ''})"
+    tol = Decimal("0.0001")
+    for k, name in _JUSTIFY_FIELDS[1:]:
+        if vals[k] < 0:
+            raise ValueError(f"{label}: {name} cannot be negative")
+    diff = claim_qty - cert_qty
+    total = ob + holds
+    if diff >= 0:
+        if total > diff + tol or total < -tol:
+            raise ValueError(
+                f"{label}: justified qty {float(total):g} must be between 0 and the difference qty "
+                f"{float(diff):g} (claim {float(claim_qty):g} − certified {float(cert_qty):g})")
+    else:
+        if holds > tol:
+            raise ValueError(f"{label}: certified ({float(cert_qty):g}) is more than claimed "
+                             f"({float(claim_qty):g}) — hold quantities must be 0")
+        if ob < diff - tol or ob > tol:
+            raise ValueError(f"{label}: over-billing qty {float(ob):g} must be between {float(diff):g} and 0")
+
+
 def create_ua(data, user_id):
     try:
         project_code = data.get("projectCode")
@@ -588,12 +664,9 @@ def create_ua(data, user_id):
             claim_amt  = claim_qty * unit_rate
 
             # Re-compute certified from DB to stay fresh
-            if billing_id and item_code:
-                cert_amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
-            else:
-                cert_amt = Decimal(str(row.get("certifiedAmount") or 0))
-            cert_qty = (cert_amt / unit_rate).quantize(Decimal('0.0001')) if unit_rate else Decimal('0')
+            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row)
             diff     = claim_amt - cert_amt
+            _check_justification(idx, row, claim_qty, cert_qty)
 
             line = UncertainAllocationLine(
                 ua_id                 = ua.id,
@@ -729,6 +802,10 @@ def get_ua_details(ua_id):
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
             "lines":           [_line_payload(ln) for ln in ua.lines],
         }
+        # totals follow the (live) line values
+        data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
+        data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
+        data["totalDifference"] = round(data["totalClaim"] - data["totalCertified"], 2)
 
         return res("Uncertain allocation details fetched", data, 200)
 
@@ -789,12 +866,10 @@ def edit_ua(ua_id, data, user_id):
             og_boq_qty = Decimal(str(row.get("ogBOQQty") or 0))
             claim_amt  = claim_qty * unit_rate
 
-            if billing_id and item_code:
-                cert_amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
-            else:
-                cert_amt = Decimal(str(row.get("certifiedAmount") or 0))
-            cert_qty = (cert_amt / unit_rate).quantize(Decimal('0.0001')) if unit_rate else Decimal('0')
+            # Re-compute certified from DB to stay fresh
+            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row)
             diff     = claim_amt - cert_amt
+            _check_justification(idx, row, claim_qty, cert_qty)
 
             line = UncertainAllocationLine(
                 ua_id                 = ua.id,
@@ -1133,6 +1208,10 @@ def get_ua_by_uuid(ua_uuid):
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
             "lines":           [_line_payload(ln) for ln in ua.lines],
         }
+        # totals follow the (live) line values
+        data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
+        data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
+        data["totalDifference"] = round(data["totalClaim"] - data["totalCertified"], 2)
 
         return res("Uncertain allocation details fetched", data, 200)
 

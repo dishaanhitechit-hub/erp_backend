@@ -142,8 +142,9 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
       CRIN  certified value (approved Certified Bills)
       CRAP / UCAP / CRHL  held amounts justified on approved Uncertified
             Statements (amendment pending / non-BOQ / hold & incomplete)
-      WIPS  claimed but neither certified nor justified on a statement
-    Totals to the amount claimed. Revenue (Actual) comes only from invoices.
+      WIPS  claimed but neither certified, held nor marked as over-billing
+    Totals to the amount claimed less over-billing. Revenue (Actual) comes
+    only from invoices.
     """
     from app.models.billingMaster import BillingMaster
     from app.models.uncertainAllocation import UncertainAllocationMaster
@@ -175,8 +176,15 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
             for key, fields in _UA_HOLD_FIELDS.items():
                 holds[key] += sum(float(getattr(line, f, 0) or 0) for f in fields) * rate
 
+    # Over-billing / calculation mistakes on the statement are claimed amounts
+    # that were wrong — not work done, so they are not work in progress.
+    overbilled = 0.0
+    for ua in uq.all():
+        for line in ua.lines:
+            overbilled += float(line.over_billing_calculation_mistake or 0) * float(line.unit_rate or 0)
+
     out = {"CRIN": certified, **holds}
-    out["WIPS"] = max(claimed - certified - sum(holds.values()), 0.0)
+    out["WIPS"] = max(claimed - certified - sum(holds.values()) - overbilled, 0.0)
     return {k: v for k, v in out.items() if v}
 
 
