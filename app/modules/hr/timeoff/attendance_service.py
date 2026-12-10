@@ -118,12 +118,13 @@ def _day_code(a, dt, lv, today):
             return "A"
         if a.status == "On Leave":
             return lv or "L"
-    if lv:
-        return lv
+    # a weekly off / holiday inside a leave is not a leave day (leave_days() skips it too)
     if dt == "Sunday":
         return "WO"
     if dt in ("National", "Holiday"):
         return "H"
+    if lv:
+        return lv
     return ""
 
 
