@@ -81,7 +81,9 @@ def _budget_maps(project_code):
                 .filter(BudgetItem.budget_id.in_(ids))
                 .group_by(BudgetItemCCCode.cc_code).all())
         for code, amt in rows:
-            if code:
+            # DRCW (Composite Work Charges) is the budget screen's read-only sum
+            # of the other direct CCs — adding it would count them twice.
+            if code and code.strip().upper() != "DRCW":
                 out[code.strip().upper()] += _d(amt)
         for b in chosen:
             od = b.overhead_data or {}
