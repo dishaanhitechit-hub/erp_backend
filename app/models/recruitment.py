@@ -1,5 +1,74 @@
+import json
+
 from app.utils.date_utils import created_ts_db
 from app.extensions import db
+
+
+# ─── Candidate flow ──────────────────────────────────────────────
+# A candidate moves forward through PIPELINE_STAGES. Before Joined they can be
+# parked (On Hold / Waitlisted — can resume) or closed (Rejected / Withdrawn /
+# Offer Declined — can be reopened with remarks). Parking or closing needs a
+# reason from REASONS, and stage_before_exit keeps the pipeline stage they were
+# at, so "Rejected at Interview — Failed technical round" is always known.
+PIPELINE_STAGES = ["Applied", "Screening", "Shortlisted", "Interview", "Selected", "Offer", "Joined"]
+PARKED_STAGES = ["On Hold", "Waitlisted"]
+CLOSED_STAGES = ["Rejected", "Withdrawn", "Offer Declined"]
+ALL_STAGES = PIPELINE_STAGES + PARKED_STAGES + CLOSED_STAGES
+
+REASONS = {
+    "Rejected": [
+        "Skills / experience mismatch",
+        "Failed technical round",
+        "Failed HR round",
+        "Salary expectation too high",
+        "Notice period too long",
+        "Location / relocation issue",
+        "Communication skills",
+        "Background / reference check failed",
+        "Position filled by another candidate",
+        "Duplicate application",
+        "Other",
+    ],
+    "On Hold": [
+        "Position on hold",
+        "Awaiting management approval",
+        "Budget not approved",
+        "Candidate asked for time",
+        "Awaiting documents",
+        "Other",
+    ],
+    "Waitlisted": [
+        "Good fit — no open position now",
+        "Backup for current offer",
+        "Suitable for another role / project",
+        "Other",
+    ],
+    "Withdrawn": [
+        "Accepted another offer",
+        "Not interested any more",
+        "Salary not acceptable",
+        "Location not acceptable",
+        "Not reachable",
+        "Other",
+    ],
+    "Offer Declined": [
+        "Accepted another offer",
+        "Counter offer from current employer",
+        "Salary not acceptable",
+        "Location not acceptable",
+        "Personal reasons",
+        "Did not join on date (no-show)",
+        "Other",
+    ],
+}
+
+
+def stage_group(stage):
+    if stage in PARKED_STAGES:
+        return "parked"
+    if stage in CLOSED_STAGES:
+        return "closed"
+    return "pipeline"
 
 
 class JobOpening(db.Model):
@@ -21,6 +90,7 @@ class JobOpening(db.Model):
     candidates = db.relationship("Candidate", backref="job_opening", lazy=True)
 
     def to_dict(self):
+        joined = sum(1 for c in self.candidates if c.stage == "Joined")
         return {
             "id": self.id,
             "title": self.title,
@@ -32,7 +102,11 @@ class JobOpening(db.Model):
             "status": self.status,
             "description": self.description,
             "applied_count": len(self.candidates),
-            "in_progress_count": sum(1 for c in self.candidates if c.stage not in ("Joined", "Rejected")),
+            "in_progress_count": sum(
+                1 for c in self.candidates if c.stage in PIPELINE_STAGES and c.stage != "Joined"
+            ),
+            "joined_count": joined,
+            "remaining_count": max((self.openings_count or 0) - joined, 0),
             "salary_band": self.salary_band,
             "deadline": str(self.deadline) if self.deadline else None,
             "created_at": str(self.created_at) if self.created_at else None,
@@ -49,8 +123,7 @@ class Candidate(db.Model):
     email = db.Column(db.String(120))
     mobile = db.Column(db.String(20))
     resume_url = db.Column(db.String(500))
-    stage = db.Column(db.String(30), default="Applied")
-    # Applied | Screening | Interview | Offer | Joined | Rejected
+    stage = db.Column(db.String(30), default="Applied")  # one of ALL_STAGES
     applied_date = db.Column(db.Date)
     notes = db.Column(db.Text)
     current_ctc = db.Column(db.String(50))
@@ -61,18 +134,56 @@ class Candidate(db.Model):
     appointment_letter_generated = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
+    # parked / closed: where they were, why, and when to look again
+    stage_before_exit = db.Column(db.String(30))
+    status_reason = db.Column(db.String(150))
+    status_remarks = db.Column(db.Text)
+    follow_up_date = db.Column(db.Date)
+    stage_changed_at = db.Column(db.DateTime)
+
+    # profile (typed by hand or read from the CV)
+    current_location = db.Column(db.String(120))
+    current_company = db.Column(db.String(150))
+    current_designation = db.Column(db.String(150))
+    total_experience = db.Column(db.String(30))
+    skills = db.Column(db.Text)            # comma separated
+    education = db.Column(db.Text)
+    cv_summary = db.Column(db.Text)
+    cv_parsed = db.Column(db.Text)         # JSON of what the CV reader returned
+    match_score = db.Column(db.Integer)    # 0-100 fit against the vacancy, from the CV reader
+    match_notes = db.Column(db.Text)
+    created_by = db.Column(db.String(100))
+
     def to_dict(self):
+        job = self.job_opening
         return {
             "id": self.id,
             "job_opening_id": self.job_opening_id,
-            "job_title": self.job_opening.title if self.job_opening else None,
-            "department": self.job_opening.department if self.job_opening else None,
-            "location": self.job_opening.location if self.job_opening else None,
+            "job_title": job.title if job else None,
+            "department": job.department if job else None,
+            "location": job.location if job else None,
             "name": self.name,
             "email": self.email,
             "mobile": self.mobile,
             "resume_url": self.resume_url,
             "stage": self.stage,
+            "stage_group": stage_group(self.stage),
+            "stage_before_exit": self.stage_before_exit,
+            "status_reason": self.status_reason,
+            "status_remarks": self.status_remarks,
+            "follow_up_date": str(self.follow_up_date) if self.follow_up_date else None,
+            "stage_changed_at": created_ts_db(self.stage_changed_at),
+            "current_location": self.current_location,
+            "current_company": self.current_company,
+            "current_designation": self.current_designation,
+            "total_experience": self.total_experience,
+            "skills": self.skills,
+            "education": self.education,
+            "cv_summary": self.cv_summary,
+            "match_score": self.match_score,
+            "match_notes": self.match_notes,
+            "created_by": self.created_by,
+            "interview_count": len(self.interviews or []),
             "applied_date": str(self.applied_date) if self.applied_date else None,
             "notes": self.notes,
             "current_ctc": self.current_ctc,
@@ -96,20 +207,22 @@ class Interview(db.Model):
     round_name = db.Column(db.String(100))
     mode = db.Column(db.String(30), default="Video Call")  # Video Call, In-Person, Phone
     interviewer = db.Column(db.String(200))
-    status = db.Column(db.String(20), default="Scheduled")  # Scheduled, Completed, Cancelled
+    status = db.Column(db.String(20), default="Scheduled")  # Scheduled, Completed, Cancelled, No Show
     score = db.Column(db.Integer)
     feedback = db.Column(db.Text)
-    decision = db.Column(db.String(20))  # Advance, Reject, Hold
+    decision = db.Column(db.String(20))  # Advance, Select, Hold, Reject
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
     candidate = db.relationship("Candidate", backref="interviews", lazy=True)
 
     def to_dict(self):
+        c = self.candidate
         return {
             "id": self.id,
             "candidate_id": self.candidate_id,
-            "candidate_name": self.candidate.name if self.candidate else None,
-            "job_title": self.candidate.job_opening.title if self.candidate and self.candidate.job_opening else None,
+            "candidate_name": c.name if c else None,
+            "candidate_stage": c.stage if c else None,
+            "job_title": c.job_opening.title if c and c.job_opening else None,
             "scheduled_date": str(self.scheduled_date) if self.scheduled_date else None,
             "scheduled_time": self.scheduled_time,
             "round_name": self.round_name,
@@ -122,3 +235,45 @@ class Interview(db.Model):
             "created_at": str(self.created_at) if self.created_at else None,
             "createdTs": created_ts_db(self.created_at),
         }
+
+
+class CandidateStageHistory(db.Model):
+    __tablename__ = "candidate_stage_history"
+
+    id = db.Column(db.Integer, primary_key=True)
+    candidate_id = db.Column(
+        db.Integer, db.ForeignKey("candidates.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    from_stage = db.Column(db.String(30))
+    to_stage = db.Column(db.String(30), nullable=False)
+    reason = db.Column(db.String(150))
+    remarks = db.Column(db.Text)
+    changed_by = db.Column(db.String(100))
+    changed_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    candidate = db.relationship(
+        "Candidate",
+        backref=db.backref(
+            "stage_history", lazy=True, cascade="all, delete-orphan",
+            order_by="CandidateStageHistory.id",
+        ),
+    )
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "candidate_id": self.candidate_id,
+            "from_stage": self.from_stage,
+            "to_stage": self.to_stage,
+            "reason": self.reason,
+            "remarks": self.remarks,
+            "changed_by": self.changed_by,
+            "changed_at": created_ts_db(self.changed_at),
+        }
+
+
+def parsed_json(text):
+    try:
+        return json.loads(text) if text else None
+    except (TypeError, ValueError):
+        return None

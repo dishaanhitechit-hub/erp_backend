@@ -1,10 +1,77 @@
+import json
+import random
+import re
+import string
+import time
+from datetime import date, timedelta
+
+from flask_jwt_extended import get_jwt_identity
+from sqlalchemy import func
+
 from app.extensions import db
 from app.response import res
-from app.models.recruitment import JobOpening, Candidate, Interview
+from app.models.recruitment import (
+    JobOpening, Candidate, Interview, CandidateStageHistory,
+    PIPELINE_STAGES, PARKED_STAGES, CLOSED_STAGES, ALL_STAGES, REASONS,
+    parsed_json,
+)
 from app.models.employee import Employee
-import random
-import string
 
+SOURCES = ["LinkedIn", "Naukri", "Indeed", "Referral", "Job Portal", "Walk-in", "Campus", "Consultant", "Company Website", "Other"]
+ROUNDS = ["Screening Call", "Technical R1", "Technical R2", "HR Round", "Panel Interview", "Final Round"]
+# Stages a new candidate may be added at — later stages are reached through the flow.
+ENTRY_STAGES = ["Applied", "Screening", "Shortlisted"]
+
+PROFILE_FIELDS = [
+    "name", "email", "mobile", "resume_url", "notes", "current_ctc", "expected_ctc",
+    "notice_period", "source", "applied_date", "current_location", "current_company",
+    "current_designation", "total_experience", "skills", "education", "cv_summary",
+    "match_score", "match_notes", "job_opening_id",
+]
+
+
+def _user_name():
+    from app.models.user import User
+
+    try:
+        uid = get_jwt_identity()
+        user = User.query.get(int(uid)) if uid else None
+        return user.username if user else None
+    except Exception:
+        return None
+
+
+def _blank(v):
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def _clean(v):
+    if isinstance(v, str):
+        v = v.strip()
+        return v or None
+    return v
+
+
+def _mobile_key(m):
+    digits = re.sub(r"\D", "", m or "")
+    return digits[-10:] if len(digits) >= 10 else None
+
+
+# ─── Meta ────────────────────────────────────────────────────────
+
+def get_meta():
+    return res("ok", {
+        "pipeline_stages": PIPELINE_STAGES,
+        "parked_stages": PARKED_STAGES,
+        "closed_stages": CLOSED_STAGES,
+        "entry_stages": ENTRY_STAGES,
+        "reasons": REASONS,
+        "sources": SOURCES,
+        "rounds": ROUNDS,
+    })
+
+
+# ─── Vacancies ───────────────────────────────────────────────────
 
 def get_job_openings(data):
     q = JobOpening.query
@@ -42,7 +109,7 @@ def create_job_opening(data):
         status=data.get("status", "Open"),
         description=data.get("description"),
         salary_band=data.get("salary_band"),
-        deadline=data.get("deadline"),
+        deadline=data.get("deadline") or None,
     )
     db.session.add(job)
     db.session.commit()
@@ -58,27 +125,45 @@ def update_job_opening(job_id, data):
               "experience_required", "job_type", "status", "description",
               "salary_band", "deadline"]:
         if f in data:
-            setattr(job, f, data[f])
+            setattr(job, f, data[f] if data[f] != "" else None)
 
     db.session.commit()
     return res("Job opening updated", job.to_dict())
 
 
+# ─── Candidates ──────────────────────────────────────────────────
+
 def get_candidates(data):
     q = Candidate.query
     job_id = data.get("jobId")
-    stage = data.get("stage", "").strip()
-    search = data.get("search", "").strip()
+    stage = (data.get("stage") or "").strip()
+    group = (data.get("group") or "").strip()
+    reason = (data.get("reason") or "").strip()
+    search = (data.get("search") or "").strip()
 
     if job_id:
         q = q.filter(Candidate.job_opening_id == job_id)
     if stage:
         q = q.filter(Candidate.stage == stage)
+    if group == "pipeline":
+        q = q.filter(Candidate.stage.in_(PIPELINE_STAGES))
+    elif group == "active":
+        q = q.filter(Candidate.stage.in_([s for s in PIPELINE_STAGES if s != "Joined"]))
+    elif group == "parked":
+        q = q.filter(Candidate.stage.in_(PARKED_STAGES))
+    elif group == "closed":
+        q = q.filter(Candidate.stage.in_(CLOSED_STAGES))
+    if reason:
+        q = q.filter(Candidate.status_reason == reason)
     if search:
+        like = f"%{search}%"
         q = q.filter(
             db.or_(
-                Candidate.name.ilike(f"%{search}%"),
-                Candidate.email.ilike(f"%{search}%"),
+                Candidate.name.ilike(like),
+                Candidate.email.ilike(like),
+                Candidate.mobile.ilike(like),
+                Candidate.skills.ilike(like),
+                Candidate.current_company.ilike(like),
             )
         )
 
@@ -86,58 +171,324 @@ def get_candidates(data):
     return res("ok", [c.to_dict() for c in candidates])
 
 
-def create_candidate(data):
-    if not data.get("name") or not data.get("job_opening_id"):
-        return res("name and job_opening_id are required", {}, 400)
+def get_candidate_detail(candidate_id):
+    c = Candidate.query.get(candidate_id)
+    if not c:
+        return res("Candidate not found", {}, 404)
+    d = c.to_dict()
+    d["history"] = [h.to_dict() for h in c.stage_history]
+    d["interviews"] = [
+        i.to_dict() for i in sorted(c.interviews, key=lambda i: (str(i.scheduled_date or ""), i.scheduled_time or ""))
+    ]
+    parsed = parsed_json(c.cv_parsed) or {}
+    d["work_history"] = parsed.get("work_history") or []
+    d["education_list"] = parsed.get("education") or []
+    return res("ok", d)
 
+
+def find_duplicates(email=None, mobile=None, exclude_id=None):
+    """Earlier applications with the same email or the same last 10 mobile digits."""
+    conds = []
+    if email and email.strip():
+        conds.append(func.lower(Candidate.email) == email.strip().lower())
+    key = _mobile_key(mobile)
+    if key:
+        conds.append(func.regexp_replace(Candidate.mobile, r"\D", "", "g").like(f"%{key}"))
+    if not conds:
+        return []
+    q = Candidate.query.filter(db.or_(*conds))
+    if exclude_id:
+        q = q.filter(Candidate.id != exclude_id)
+    return [
+        {
+            "id": c.id, "name": c.name, "email": c.email, "mobile": c.mobile,
+            "job_title": c.job_opening.title if c.job_opening else None,
+            "job_opening_id": c.job_opening_id, "stage": c.stage,
+            "status_reason": c.status_reason, "stage_before_exit": c.stage_before_exit,
+            "applied_date": str(c.applied_date) if c.applied_date else None,
+        }
+        for c in q.order_by(Candidate.created_at.desc()).limit(20).all()
+    ]
+
+
+def create_candidate(data):
+    name = _clean(data.get("name"))
+    job_id = data.get("job_opening_id")
+    if not name or not job_id:
+        return res("Name and vacancy are required", {}, 400)
+    job = JobOpening.query.get(job_id)
+    if not job:
+        return res("Vacancy not found", {}, 404)
+    if job.status == "Closed":
+        return res("This vacancy is closed — reopen it to add candidates.", {}, 400)
+
+    stage = data.get("stage") or "Applied"
+    if stage not in ENTRY_STAGES:
+        return res(f"A new candidate can start at {', '.join(ENTRY_STAGES)} only.", {}, 400)
+
+    dups = find_duplicates(data.get("email"), data.get("mobile"))
+    same_job = [d for d in dups if d["job_opening_id"] == int(job_id)]
+    if same_job and not data.get("allow_duplicate"):
+        return res(
+            f"{same_job[0]['name']} has already applied for this vacancy (stage: {same_job[0]['stage']}).",
+            {"duplicates": dups}, 409,
+        )
+
+    skills = data.get("skills")
+    if isinstance(skills, list):
+        skills = ", ".join(s for s in skills if s)
+    education = data.get("education")
+    if isinstance(education, list):
+        education = "; ".join(
+            ", ".join(x for x in (e.get("degree"), e.get("institute"), e.get("year")) if x)
+            for e in education if isinstance(e, dict)
+        )
+    cv_parsed = data.get("cv_parsed")
+
+    user = _user_name()
     candidate = Candidate(
-        job_opening_id=data["job_opening_id"],
-        name=data["name"],
-        email=data.get("email"),
-        mobile=data.get("mobile"),
-        resume_url=data.get("resume_url"),
-        stage=data.get("stage", "Applied"),
-        applied_date=data.get("applied_date"),
-        notes=data.get("notes"),
-        current_ctc=data.get("current_ctc"),
-        expected_ctc=data.get("expected_ctc"),
-        notice_period=data.get("notice_period"),
-        source=data.get("source"),
+        job_opening_id=job.id,
+        name=name,
+        email=_clean(data.get("email")),
+        mobile=_clean(data.get("mobile")),
+        resume_url=_clean(data.get("resume_url")),
+        stage=stage,
+        applied_date=data.get("applied_date") or date.today(),
+        notes=_clean(data.get("notes")),
+        current_ctc=_clean(data.get("current_ctc")),
+        expected_ctc=_clean(data.get("expected_ctc")),
+        notice_period=_clean(data.get("notice_period")),
+        source=_clean(data.get("source")),
+        current_location=_clean(data.get("current_location")),
+        current_company=_clean(data.get("current_company")),
+        current_designation=_clean(data.get("current_designation")),
+        total_experience=_clean(data.get("total_experience")),
+        skills=_clean(skills),
+        education=_clean(education),
+        cv_summary=_clean(data.get("cv_summary")),
+        cv_parsed=json.dumps(cv_parsed) if isinstance(cv_parsed, dict) else None,
+        match_score=data.get("match_score") if isinstance(data.get("match_score"), int) else None,
+        match_notes=_clean(data.get("match_notes")),
+        created_by=user,
+        stage_changed_at=func.now(),
     )
     db.session.add(candidate)
+    db.session.flush()
+    remark = "Added from CV" if candidate.resume_url else "Added"
+    if dups:
+        remark += f" — {len(dups)} earlier application(s) with the same email / mobile"
+    db.session.add(CandidateStageHistory(
+        candidate_id=candidate.id, from_stage=None, to_stage=stage, remarks=remark, changed_by=user,
+    ))
     db.session.commit()
-    return res("Candidate created", candidate.to_dict(), 201)
+    return res("Candidate added", candidate.to_dict(), 201)
 
 
-def update_candidate_stage(candidate_id, data):
+def update_candidate(candidate_id, data):
+    """Edit profile fields. A 'stage' in the body is passed to move_stage (old callers)."""
     candidate = Candidate.query.get(candidate_id)
     if not candidate:
         return res("Candidate not found", {}, 404)
 
-    new_stage = data.get("stage")
+    if data.get("stage") and data["stage"] != candidate.stage:
+        return move_stage(candidate_id, data)
 
-    # Lock: cannot reject a candidate who has already joined
-    if candidate.stage == "Joined" and new_stage == "Rejected":
-        return res("Cannot reject a candidate who has already Joined.", {}, 400)
+    if "job_opening_id" in data and data["job_opening_id"] != candidate.job_opening_id:
+        if candidate.stage in ("Offer", "Joined"):
+            return res("Vacancy can't be changed after an offer.", {}, 400)
+        if not JobOpening.query.get(data["job_opening_id"]):
+            return res("Vacancy not found", {}, 404)
+    if "name" in data and _blank(data["name"]):
+        return res("Name is required", {}, 400)
 
-    # Lock: cannot move to Joined without both letters generated
-    if new_stage == "Joined":
-        if not candidate.offer_letter_generated:
-            return res("Cannot mark as Joined — Offer Letter has not been generated yet.", {}, 400)
-        if not candidate.appointment_letter_generated:
-            return res("Cannot mark as Joined — Appointment Letter has not been generated yet.", {}, 400)
-
-    for f in ["stage", "notes", "current_ctc", "expected_ctc", "notice_period"]:
+    for f in PROFILE_FIELDS:
         if f in data:
-            setattr(candidate, f, data[f])
+            v = data[f]
+            if f == "skills" and isinstance(v, list):
+                v = ", ".join(s for s in v if s)
+            setattr(candidate, f, _clean(v) if f != "match_score" else v)
+
+    db.session.commit()
+    return res("Candidate updated", candidate.to_dict())
+
+
+def _check_move(candidate, to_stage, reason, remarks):
+    """Return an error message, or None when the move is allowed."""
+    cur = candidate.stage
+    if to_stage not in ALL_STAGES:
+        return f"Unknown stage '{to_stage}'."
+    if to_stage == cur:
+        return f"Candidate is already at {cur}."
+    if cur == "Joined":
+        return "Candidate has already joined — the record is closed."
+
+    if to_stage in PARKED_STAGES or to_stage in CLOSED_STAGES:
+        if not reason:
+            return f"Select the reason for {to_stage}."
+        if reason not in REASONS.get(to_stage, []):
+            return f"'{reason}' is not a valid reason for {to_stage}."
+        if reason == "Other" and _blank(remarks):
+            return "Write the remarks when the reason is 'Other'."
+        at = cur if cur in PIPELINE_STAGES else candidate.stage_before_exit
+        if to_stage == "Offer Declined" and at not in ("Selected", "Offer"):
+            return "Offer Declined is only for candidates who were Selected or given an Offer."
+        if to_stage in CLOSED_STAGES and cur in CLOSED_STAGES:
+            return f"Candidate is already closed ({cur}). Reopen them first."
+        return None
+
+    # moving into the pipeline
+    if cur in CLOSED_STAGES and _blank(remarks):
+        return f"Write remarks on why this {cur.lower()} candidate is being reopened."
+    if to_stage == "Joined":
+        at = cur if cur in PIPELINE_STAGES else candidate.stage_before_exit
+        if at != "Offer":
+            return "Only a candidate at Offer can be marked as Joined."
+        if not candidate.offer_letter_generated:
+            return "Cannot mark as Joined — Offer Letter has not been generated yet."
+        if not candidate.appointment_letter_generated:
+            return "Cannot mark as Joined — Appointment Letter has not been generated yet."
+    if to_stage == "Offer":
+        at = cur if cur in PIPELINE_STAGES else candidate.stage_before_exit
+        if PIPELINE_STAGES.index(at or "Applied") < PIPELINE_STAGES.index("Selected"):
+            return "Mark the candidate as Selected before making an offer."
+    if cur in PIPELINE_STAGES and PIPELINE_STAGES.index(to_stage) < PIPELINE_STAGES.index(cur) and _blank(remarks):
+        return f"Write remarks for moving back from {cur} to {to_stage}."
+    return None
+
+
+def _apply_move(candidate, to_stage, reason=None, remarks=None, follow_up_date=None, user=None):
+    cur = candidate.stage
+    if to_stage in PARKED_STAGES or to_stage in CLOSED_STAGES:
+        if cur in PIPELINE_STAGES:
+            candidate.stage_before_exit = cur
+        candidate.status_reason = reason
+        candidate.status_remarks = _clean(remarks)
+        candidate.follow_up_date = (follow_up_date or None) if to_stage in PARKED_STAGES else None
+    else:
+        candidate.stage_before_exit = None
+        candidate.status_reason = None
+        candidate.status_remarks = None
+        candidate.follow_up_date = None
+    candidate.stage = to_stage
+    candidate.stage_changed_at = func.now()
+    db.session.add(CandidateStageHistory(
+        candidate_id=candidate.id, from_stage=cur, to_stage=to_stage,
+        reason=reason if (to_stage in PARKED_STAGES or to_stage in CLOSED_STAGES) else None,
+        remarks=_clean(remarks), changed_by=user,
+    ))
+
+
+def move_stage(candidate_id, data):
+    candidate = Candidate.query.get(candidate_id)
+    if not candidate:
+        return res("Candidate not found", {}, 404)
+
+    to_stage = (data.get("stage") or "").strip()
+    reason = _clean(data.get("reason"))
+    remarks = data.get("remarks") if "remarks" in data else data.get("notes")
+    err = _check_move(candidate, to_stage, reason, remarks)
+    if err:
+        return res(err, {}, 400)
+
+    _apply_move(candidate, to_stage, reason, remarks, data.get("follow_up_date"), _user_name())
+
+    # Rejecting / withdrawing cancels interviews still scheduled.
+    if to_stage in CLOSED_STAGES:
+        for iv in candidate.interviews:
+            if iv.status == "Scheduled":
+                iv.status = "Cancelled"
 
     db.session.commit()
 
-    # Auto-init onboarding when candidate joins
-    if new_stage == "Joined":
+    if to_stage == "Joined":
         _auto_init_onboarding(candidate)
 
-    return res("Candidate updated", candidate.to_dict())
+    return res(f"Moved to {to_stage}", candidate.to_dict())
+
+
+def update_candidate_cv(candidate_id, file):
+    """Attach / replace the CV of a candidate and fill profile fields that are still blank."""
+    from app.cloudinary_uploader import upload_file_to_bunny
+    from .cv_reader import read_cv, CvError
+
+    candidate = Candidate.query.get(candidate_id)
+    if not candidate:
+        return res("Candidate not found", {}, 404)
+    if not file:
+        return res("No file provided", {}, 400)
+    data = file.read()
+    try:
+        parsed = read_cv(data, file.filename, candidate.job_opening)
+    except CvError as e:
+        return res(str(e), {}, 400)
+    file.stream.seek(0)
+    url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{candidate.id}_{int(time.time())}")
+    if not url:
+        return res("Upload failed", {}, 500)
+
+    candidate.resume_url = url
+    f = parsed["fields"]
+    filled = []
+    for key in ("email", "mobile", "current_location", "current_company", "current_designation",
+                "total_experience", "current_ctc", "expected_ctc", "notice_period"):
+        if _blank(getattr(candidate, key)) and f.get(key):
+            setattr(candidate, key, f[key])
+            filled.append(key)
+    if _blank(candidate.skills) and f.get("skills"):
+        candidate.skills = ", ".join(f["skills"])
+        filled.append("skills")
+    if _blank(candidate.education) and f.get("education"):
+        candidate.education = "; ".join(
+            ", ".join(x for x in (e.get("degree"), e.get("institute"), e.get("year")) if x) for e in f["education"]
+        )
+        filled.append("education")
+    if f.get("summary"):
+        candidate.cv_summary = f["summary"]
+    if f.get("match_score") is not None:
+        candidate.match_score = f["match_score"]
+        candidate.match_notes = f.get("match_notes")
+    if parsed["method"] == "ai":
+        candidate.cv_parsed = json.dumps(f)
+    db.session.commit()
+    return res("CV updated", {"candidate": candidate.to_dict(), "filled": filled,
+                              "method": parsed["method"], "warning": parsed["warning"]})
+
+
+def parse_cv_upload(file, job_opening_id=None):
+    """Upload a CV for a new candidate: store it and read the form fields from it."""
+    from app.cloudinary_uploader import upload_file_to_bunny
+    from .cv_reader import read_cv, CvError
+
+    if not file:
+        return res("No file provided", {}, 400)
+    data = file.read()
+    job = JobOpening.query.get(job_opening_id) if job_opening_id else None
+    try:
+        parsed = read_cv(data, file.filename, job)
+    except CvError as e:
+        return res(str(e), {}, 400)
+
+    file.stream.seek(0)
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+    url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{int(time.time())}_{suffix}")
+    warning = parsed["warning"]
+    if not url:
+        # still give the read fields back — the CV can be attached later from the candidate
+        warning = " ".join(x for x in ["The CV file could not be stored — attach it again from the candidate later.", warning] if x)
+
+    f = parsed["fields"]
+    return res("CV read", {
+        "resume_url": url,
+        "file_name": file.filename,
+        "fields": f,
+        "method": parsed["method"],
+        "warning": warning,
+        "duplicates": find_duplicates(f.get("email"), f.get("mobile")),
+    })
+
+
+def check_duplicates(data):
+    return res("ok", find_duplicates(data.get("email"), data.get("mobile"), data.get("exclude_id")))
 
 
 def _auto_init_onboarding(candidate):
@@ -217,13 +568,85 @@ def get_offer_letter_data(candidate_id):
     return res("ok", data)
 
 
-def get_pipeline_stats():
-    stages = ["Applied", "Screening", "Interview", "Offer", "Joined", "Rejected"]
-    stats = {}
-    for stage in stages:
-        stats[stage] = Candidate.query.filter_by(stage=stage).count()
-    total_open = JobOpening.query.filter_by(status="Open").count()
-    return res("ok", {"pipeline": stats, "open_positions": total_open})
+def get_pipeline_stats(data=None):
+    data = data or {}
+    job_id = data.get("jobId")
+
+    base = Candidate.query
+    if job_id:
+        base = base.filter(Candidate.job_opening_id == job_id)
+
+    counts = dict(
+        base.with_entities(Candidate.stage, func.count(Candidate.id)).group_by(Candidate.stage).all()
+    )
+    stats = {s: counts.get(s, 0) for s in ALL_STAGES}
+
+    # "Reached" funnel: how many candidates ever got to each pipeline stage
+    # (current pipeline position, or the stage they were parked / closed at).
+    reached = {s: 0 for s in PIPELINE_STAGES}
+    rows = base.with_entities(Candidate.stage, Candidate.stage_before_exit).all()
+    for stage, before in rows:
+        at = stage if stage in PIPELINE_STAGES else before
+        if at in PIPELINE_STAGES:
+            for s in PIPELINE_STAGES[: PIPELINE_STAGES.index(at) + 1]:
+                reached[s] += 1
+        else:
+            reached["Applied"] += 1
+
+    exit_q = base.filter(Candidate.stage.in_(PARKED_STAGES + CLOSED_STAGES))
+    reasons = [
+        {"stage": s, "reason": r or "—", "count": n}
+        for s, r, n in exit_q.with_entities(Candidate.stage, Candidate.status_reason, func.count(Candidate.id))
+        .group_by(Candidate.stage, Candidate.status_reason)
+        .order_by(func.count(Candidate.id).desc())
+        .all()
+    ]
+    exit_at = [
+        {"stage": s, "at_stage": a or "—", "count": n}
+        for s, a, n in exit_q.with_entities(Candidate.stage, Candidate.stage_before_exit, func.count(Candidate.id))
+        .group_by(Candidate.stage, Candidate.stage_before_exit)
+        .all()
+    ]
+
+    soon = date.today() + timedelta(days=7)
+    follow_ups = [
+        c.to_dict() for c in base.filter(
+            Candidate.stage.in_(PARKED_STAGES),
+            Candidate.follow_up_date.isnot(None),
+            Candidate.follow_up_date <= soon,
+        ).order_by(Candidate.follow_up_date.asc()).limit(10).all()
+    ]
+
+    iv_q = Interview.query.join(Candidate).filter(
+        Interview.status == "Scheduled",
+        Interview.scheduled_date >= date.today(),
+        Interview.scheduled_date <= date.today() + timedelta(days=7),
+    )
+    pending_fb_q = Interview.query.join(Candidate).filter(
+        Interview.status == "Scheduled", Interview.scheduled_date < date.today(),
+    )
+    if job_id:
+        iv_q = iv_q.filter(Candidate.job_opening_id == job_id)
+        pending_fb_q = pending_fb_q.filter(Candidate.job_opening_id == job_id)
+    upcoming = [i.to_dict() for i in iv_q.order_by(Interview.scheduled_date, Interview.scheduled_time).limit(10).all()]
+
+    jobs_q = JobOpening.query.filter_by(status="Open")
+    open_jobs = jobs_q.all()
+    return res("ok", {
+        "pipeline": stats,
+        "reached": reached,
+        "total": sum(stats.values()),
+        "active": sum(stats[s] for s in PIPELINE_STAGES if s != "Joined"),
+        "parked": sum(stats[s] for s in PARKED_STAGES),
+        "closed": sum(stats[s] for s in CLOSED_STAGES),
+        "open_positions": len(open_jobs),
+        "open_seats": sum(max((j.openings_count or 0) - sum(1 for c in j.candidates if c.stage == "Joined"), 0) for j in open_jobs),
+        "reasons": reasons,
+        "exit_at": exit_at,
+        "follow_ups": follow_ups,
+        "upcoming_interviews": upcoming,
+        "pending_feedback": pending_fb_q.count(),
+    })
 
 
 # ─── Interviews ────────────────────────────────────────────────
@@ -238,51 +661,95 @@ def get_interviews(data):
     if status:
         q = q.filter(Interview.status == status)
 
-    interviews = q.order_by(Interview.scheduled_date.asc(), Interview.scheduled_time.asc()).all()
+    interviews = q.order_by(Interview.scheduled_date.desc(), Interview.scheduled_time.desc()).all()
     return res("ok", [i.to_dict() for i in interviews])
 
 
 def create_interview(data):
     if not data.get("candidate_id"):
         return res("candidate_id is required", {}, 400)
+    if not data.get("scheduled_date"):
+        return res("Interview date is required", {}, 400)
 
-    # Block interview scheduling for already-joined or rejected candidates
-    cand_check = Candidate.query.get(data["candidate_id"])
-    if cand_check and cand_check.stage in ("Joined", "Rejected"):
-        return res(f"Cannot schedule interview — candidate is already in '{cand_check.stage}' stage.", {}, 400)
+    candidate = Candidate.query.get(data["candidate_id"])
+    if not candidate:
+        return res("Candidate not found", {}, 404)
+    if candidate.stage in ["Joined", "Offer"] + CLOSED_STAGES:
+        return res(f"Cannot schedule interview — candidate is at '{candidate.stage}'.", {}, 400)
+    if candidate.stage in PARKED_STAGES:
+        return res(f"Candidate is {candidate.stage} — move them back into the pipeline first.", {}, 400)
 
     iv = Interview(
-        candidate_id=data["candidate_id"],
+        candidate_id=candidate.id,
         scheduled_date=data.get("scheduled_date"),
-        scheduled_time=data.get("scheduled_time"),
+        scheduled_time=data.get("scheduled_time") or None,
         round_name=data.get("round_name"),
         mode=data.get("mode", "Video Call"),
         interviewer=data.get("interviewer"),
-        status=data.get("status", "Scheduled"),
-        feedback=data.get("feedback"),
-        score=data.get("score"),
-        decision=data.get("decision"),
+        status="Scheduled",
     )
     db.session.add(iv)
 
-    # Move candidate to Interview stage if still in Screening/Applied
-    candidate = Candidate.query.get(data["candidate_id"])
-    if candidate and candidate.stage in ("Applied", "Screening"):
-        candidate.stage = "Interview"
+    if candidate.stage in ("Applied", "Screening", "Shortlisted"):
+        _apply_move(candidate, "Interview", remarks=f"{iv.round_name or 'Interview'} scheduled for {iv.scheduled_date}",
+                    user=_user_name())
 
     db.session.commit()
     return res("Interview scheduled", iv.to_dict(), 201)
 
 
+DECISION_TO_STAGE = {"Select": "Selected", "Hold": "On Hold", "Reject": "Rejected"}
+
+
 def update_interview(iv_id, data):
+    """
+    Edit / reschedule an interview, or record its result. Recording a decision
+    moves the candidate: Select → Selected, Hold → On Hold, Reject → Rejected
+    (Hold / Reject need a reason). Advance keeps them at Interview for the next round.
+    """
     iv = Interview.query.get(iv_id)
     if not iv:
         return res("Interview not found", {}, 404)
+    candidate = iv.candidate
+
+    decision = data.get("decision")
+    if decision and decision not in ("Advance", "Select", "Hold", "Reject"):
+        return res("Decision must be Advance, Select, Hold or Reject.", {}, 400)
+    score = data.get("score")
+    if score not in (None, ""):
+        try:
+            score = int(score)
+        except (TypeError, ValueError):
+            return res("Score must be a number from 0 to 100.", {}, 400)
+        if not 0 <= score <= 100:
+            return res("Score must be a number from 0 to 100.", {}, 400)
+        data["score"] = score
+    elif "score" in data:
+        data["score"] = None
+
+    to_stage = DECISION_TO_STAGE.get(decision) if decision != iv.decision else None
+    if to_stage and candidate and candidate.stage != to_stage:
+        remarks = data.get("remarks") or data.get("feedback")
+        err = _check_move(candidate, to_stage, data.get("reason"), remarks)
+        if err:
+            return res(err, {}, 400)
 
     for f in ["scheduled_date", "scheduled_time", "round_name", "mode",
               "interviewer", "status", "feedback", "score", "decision"]:
         if f in data:
-            setattr(iv, f, data[f])
+            setattr(iv, f, data[f] if data[f] != "" else None)
+    if decision and iv.status == "Scheduled":
+        iv.status = "Completed"
+
+    if to_stage and candidate and candidate.stage != to_stage:
+        label = f"{iv.round_name or 'Interview'}: {decision}"
+        remark = data.get("remarks") or data.get("feedback") or ""
+        _apply_move(candidate, to_stage, data.get("reason"),
+                    f"{label}{' — ' + remark if remark else ''}", data.get("follow_up_date"), _user_name())
+        if to_stage == "Rejected":
+            for other in candidate.interviews:
+                if other.id != iv.id and other.status == "Scheduled":
+                    other.status = "Cancelled"
 
     db.session.commit()
-    return res("Interview updated", iv.to_dict())
+    return res("Interview updated", {**iv.to_dict(), "candidate": candidate.to_dict() if candidate else None})

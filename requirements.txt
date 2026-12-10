@@ -31,6 +31,7 @@ qrcode[pil]
 pillow
 itsdangerous
 python-docx
+pypdf
 lxml
 APScheduler>=3.10.4
 anthropic==0.40.0
