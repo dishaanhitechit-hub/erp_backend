@@ -654,6 +654,29 @@ def _claim_posted_for_certified(cert_bill_id, cache):
     return cache[cert_bill_id]
 
 
+def _revenue_booked_before_invoice(cert_bill_id, cache):
+    """
+    True when this certified bill's value is already revenue (so the invoice
+    must clear UWIP, not book revenue again):
+      • revenue at certification — the certified bill is approved (its own
+        posting books Dr UWIP / Cr revenue, whenever that happens; checking
+        "already posted" would depend on posting order)
+      • or its claim was recognised under the old claim-bill policy
+    """
+    if not cert_bill_id:
+        return False
+    key = ("cert", cert_bill_id)
+    if key not in cache:
+        from app.models.billingMaster import BillingMaster
+        from .revenue_policy import revenue_at_certification
+        cert = BillingMaster.query.get(cert_bill_id)
+        cache[key] = bool(
+            revenue_at_certification() and cert and cert.mode == "sale_certified_bill"
+            and cert.workflow_status == "Approved"
+        ) or _claim_posted_for_certified(cert_bill_id, cache)
+    return cache[key]
+
+
 def _sale_bill_credit_rows(item_rows, legacy_source_ids, at_invoice=True):
     """
     item_rows: [(cc_code, basic_amount, item_id, source_key)]
@@ -713,25 +736,27 @@ def _post_sale_bill(source_id):
             narration=f"Customer receivable: SB {sb.sale_bill_no}",
         ))
 
-    # Basic side: revenue on the invoice rows, or UWIP for rows whose claim
-    # already booked the revenue (old claim-bill policy)
-    from .revenue_policy import revenue_at_invoice
+    # Basic side: rows whose revenue was already recognised — at certification
+    # (current policy) or at the claim (old) — clear UWIP; any other row (no
+    # certified bill behind it) books its revenue here.
     cache = {}
     src_cert = {s.id: s.certified_bill_id for s in (sb.sources or [])}
     item_rows, legacy = [], set()
     for item in sb.items:
         src_key = item.source_id if item.source_id in src_cert else None
         cert_id = src_cert.get(item.source_id) if src_key else sb.certified_bill_id
-        if _claim_posted_for_certified(cert_id, cache):
+        if _revenue_booked_before_invoice(cert_id, cache):
             legacy.add(src_key)
         item_rows.append((item.cc_code, _d(item.basic_amount), item.id, src_key))
 
-    uwip_amt, revenue_rows = _sale_bill_credit_rows(item_rows, legacy, revenue_at_invoice())
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT
+    uwip_amt, revenue_rows = _sale_bill_credit_rows(
+        item_rows, legacy, REVENUE_RECOGNITION_EVENT != "claim_bill")
     if uwip_amt > 0:
         lines.append(_cc_line(
             "UWIP", "Cr", uwip_amt,
             project_code=sb.project_code,
-            narration=f"SB clears WIP (revenue booked at claim): {sb.sale_bill_no}",
+            narration=f"SB invoices certified work (clears unbilled revenue): {sb.sale_bill_no}",
         ))
     for cc, amt, item_id in revenue_rows:
         if not cc:
@@ -1166,8 +1191,8 @@ def _post_petty_cash_docket(source_id):
 # ---------------------------------------------------------------------------
 
 def _post_sale_claim_bill(source_id):
-    from .revenue_policy import revenue_at_invoice
-    if revenue_at_invoice():
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT
+    if REVENUE_RECOGNITION_EVENT != "claim_bill":
         return None, []
     from app.models.billingMaster import BillingMaster, BillingBoqItem
 
@@ -1233,19 +1258,134 @@ def _post_sale_claim_bill(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 14. Sale Certified Bill — no GL posting
-#     Certification is an approval step; it does not create accounting entries.
-#     The debtor receivable and UWIP clearing happen when the Sale Invoice is
-#     raised from this certified bill (Dr Customer / Cr UWIP + Cr GST).
+# 14. Sale Certified Bill — revenue is recognised here (policy "certified_bill")
+#     Dr UWIP (unbilled revenue) / Cr revenue CC, certified value excl. GST.
+#     The Sale Invoice later moves it to the customer (Dr Customer / Cr UWIP).
 # ---------------------------------------------------------------------------
 
+def _so_revenue_split(so_id):
+    """{revenue cc: share} from the sale order rows (items + BOQ items)."""
+    from app.extensions import db
+    if not so_id:
+        return {}
+    tot = {}
+    for table in ("og_sale_order_items", "og_sale_order_boq_items"):
+        for cc, amt in db.session.execute(db.text(
+                f"SELECT UPPER(TRIM(cc_code)), SUM(amount) FROM {table} "
+                f"WHERE og_sale_order_id = :so AND cc_code IS NOT NULL GROUP BY 1"), {"so": so_id}).all():
+            tot[cc] = tot.get(cc, Decimal("0")) + _d(amt)
+    total = sum(tot.values(), Decimal("0"))
+    return {cc: v / total for cc, v in tot.items() if v > 0} if total > 0 else {}
+
+
+def _certified_revenue_rows(bill):
+    """
+    [(cc, amount, source_line_id)] for a certified bill's value. A row's own
+    CC is used when it carries one; rows without a CC (most BOQ rows) take
+    the sale order's revenue CCs in proportion to the order rows.
+    """
+    from app.models.billingMaster import BillingBoqItem
+    from .posting_engine import PostingError
+    rows = [(i.cc_code, _d(i.amount), i.id) for i in bill.items]
+    rows += [(i.cc_code, _d(i.amount), i.id) for i in BillingBoqItem.query.filter_by(billing_id=bill.id).all()]
+    out, untagged = {}, Decimal("0")
+    for cc, amt, _sid in rows:
+        if amt <= 0:
+            continue
+        if cc:
+            k = cc.strip().upper()
+            out[k] = out.get(k, Decimal("0")) + amt
+        else:
+            untagged += amt
+    if untagged > 0:
+        split = _so_revenue_split(bill.og_sale_order_id)
+        if not split:
+            raise PostingError(
+                f"Certified bill {bill.erp_no}: rows without a revenue CC and sale order "
+                f"{bill.og_sale_order_erp_no or bill.og_sale_order_id} has no revenue CC on its rows")
+        parts = _split_by_weight(untagged, list(split.items()))
+        for cc, amt in parts:
+            out[cc] = out.get(cc, Decimal("0")) + amt
+    return [(cc, amt) for cc, amt in out.items() if amt > 0]
+
+
 def _post_sale_certified_bill(source_id):
-    return None, []
+    from app.models.billingMaster import BillingMaster
+    from .revenue_policy import revenue_at_certification
+    if not revenue_at_certification():
+        return None, []
+    bill = BillingMaster.query.get(source_id)
+    if not bill:
+        from .posting_engine import PostingError
+        raise PostingError(f"Certified bill {source_id} not found")
+
+    revenue = _certified_revenue_rows(bill)
+    total = sum((a for _, a in revenue), Decimal("0"))
+    if total <= 0:
+        return None, []
+    lines = [_cc_line(
+        "UWIP", "Dr", total, project_code=bill.project_code,
+        narration=f"Certified work, not yet invoiced: {bill.erp_no}",
+    )]
+    for cc, amt in revenue:
+        lines.append(_cc_line(
+            cc, "Cr", amt, project_code=bill.project_code,
+            narration=f"Revenue on certification: {bill.erp_no}",
+        ))
+    header = {
+        "posting_date": bill.billing_date,
+        "voucher_no": bill.erp_no,
+        "project_code": bill.project_code,
+        "remarks": bill.note,
+    }
+    return header, lines
 
 
 # ---------------------------------------------------------------------------
 # 15. Uncertified Statement — reclassify UWIP → hold CCs
 # ---------------------------------------------------------------------------
+
+def _post_uncertified_holds(source_id, income_cc, hold_fields):
+    """
+    Revenue-at-certification: the statement explains the uncertified part of
+    each certified bill line. Amounts held (qty × rate per field) are
+    recognised as uncertified work:
+        Dr SAMD / SNBQ / SUSW / SFWN (held amounts, asset)
+        Cr income_cc ("Uncertified Sale" income)
+    Over-billing / calculation mistakes are not revenue — not posted.
+    Posts nothing until income_cc exists in the CC master.
+    """
+    from app.models.uncertainAllocation import UncertainAllocationMaster
+    ua = UncertainAllocationMaster.query.get(source_id)
+    if not ua:
+        from .posting_engine import PostingError
+        raise PostingError(f"UncertifiedStatement {source_id} not found")
+    if _resolve_cc_id(income_cc)[0] is None:
+        return None, []
+
+    totals = {cc: Decimal("0") for cc in hold_fields.values()}
+    for line in ua.lines:
+        rate = _d(line.unit_rate)
+        for field, cc in hold_fields.items():
+            qty = _d(getattr(line, field, 0))
+            if qty > 0 and rate > 0:
+                totals[cc] += (qty * rate).quantize(Decimal("0.01"))
+    total = sum(totals.values(), Decimal("0"))
+    if total <= 0:
+        return None, []
+    lines = [_cc_line(cc, "Dr", amt, project_code=ua.project_code,
+                      narration=f"Uncertified work held: {ua.ua_no}")
+             for cc, amt in totals.items() if amt > 0]
+    lines.append(_cc_line(income_cc, "Cr", total, project_code=ua.project_code,
+                          narration=f"Uncertified sale recognised: {ua.ua_no}"))
+    header = {
+        "posting_date": ua.ua_date,
+        "voucher_no": ua.ua_no,
+        "project_code": ua.project_code,
+        "remarks": ua.remarks,
+    }
+    return header, lines
+
 
 _UA_FIELD_TO_CC = {
     "certified_hold_amendment_pending":  "SAMD",
@@ -1255,10 +1395,12 @@ _UA_FIELD_TO_CC = {
 }
 
 def _post_uncertified_statement(source_id):
-    # Revenue is recognised at the invoice, so the uncertified part of a claim
-    # was never booked and there is no UWIP to reclassify.
-    from .revenue_policy import revenue_at_invoice
-    if revenue_at_invoice():
+    from .revenue_policy import (
+        REVENUE_RECOGNITION_EVENT, revenue_at_certification, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS,
+    )
+    if revenue_at_certification():
+        return _post_uncertified_holds(source_id, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS)
+    if REVENUE_RECOGNITION_EVENT != "claim_bill":
         return None, []
     from app.models.uncertainAllocation import (
         UncertainAllocationMaster, UncertainAllocationLine,

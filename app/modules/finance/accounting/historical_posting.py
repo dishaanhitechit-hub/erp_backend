@@ -54,9 +54,16 @@ _POSTING_ORDER = [
 
 
 def _NO_GL_SOURCE_TYPES():
-    from .revenue_policy import revenue_at_invoice
-    if revenue_at_invoice():
+    """Source types that post nothing by policy (never 'pending')."""
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT, UNCERTIFIED_REVENUE_CC
+    if REVENUE_RECOGNITION_EVENT == "sale_invoice":
         return ("sale_certified_bill", "sale_claim_bill", "uncertified_statement")
+    if REVENUE_RECOGNITION_EVENT == "certified_bill":
+        from app.models.cc_code import CCCode
+        if not CCCode.query.filter_by(cc_code=UNCERTIFIED_REVENUE_CC).first():
+            # statements post once the Uncertified Sale income CC exists
+            return ("sale_claim_bill", "uncertified_statement")
+        return ("sale_claim_bill",)
     return ("sale_certified_bill",)
 
 

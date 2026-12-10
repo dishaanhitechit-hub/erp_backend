@@ -182,13 +182,52 @@ def get_posting_audit(params):
                               "dockets only through Bulk Docket → its journal; a normal journal for the same "
                               "expense books it twice."))
 
-    from .revenue_policy import revenue_at_invoice
+    from .revenue_policy import (
+        revenue_at_invoice, revenue_at_certification, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS,
+    )
     if revenue_at_invoice():
         wip = {c: round(cc_bal(c), 2) for c in _CONTRACT_ASSET_CCS}
         wip = {k: v for k, v in wip.items() if v}
         checks.append(_check("uwip", "Unbilled-revenue / hold accounts are clear (revenue is at invoice)",
                              "warn" if wip else "ok", wip, [{"cc": k, "balance": v} for k, v in wip.items()],
                              "Left over from claim-stage postings — they clear when the ledger is re-posted."))
+    if revenue_at_certification():
+        # UWIP = certified value − invoiced value of certified work
+        certified = _f(_one(f"""
+            SELECT COALESCE((SELECT SUM(i.amount) FROM billing_items i JOIN billing_master b ON b.id=i.billing_id
+                             WHERE b.mode='sale_certified_bill' AND b.workflow_status='Approved'{_proj('b', project_code)}),0)
+                 + COALESCE((SELECT SUM(i.amount) FROM billing_boq_items i JOIN billing_master b ON b.id=i.billing_id
+                             WHERE b.mode='sale_certified_bill' AND b.workflow_status='Approved'{_proj('b', project_code)}),0)""",
+                            **p))
+        invoiced = _f(_one(f"""
+            SELECT COALESCE(SUM(i.basic_amount),0) FROM sale_bill_items i
+            JOIN sale_bill_master m ON m.id=i.sale_bill_id AND m.workflow_status='Approved'
+                 AND m.mode NOT ILIKE '%proforma%'
+            LEFT JOIN sale_bill_sources src ON src.id=i.source_id
+            JOIN billing_master c ON c.id=COALESCE(src.certified_bill_id, m.certified_bill_id)
+                 AND c.mode='sale_certified_bill' AND c.workflow_status='Approved'
+            WHERE 1=1{_proj('m', project_code)}""", **p))
+        uwip = round(cc_bal("UWIP"), 2)
+        gap = round(uwip - (certified - invoiced), 2)
+        checks.append(_check("uwip", "Unbilled revenue (UWIP) = certified − invoiced",
+                             "ok" if abs(gap) < 1 else "warn",
+                             {"ledgerUWIP": uwip, "certified": round(certified, 2), "invoiced": round(invoiced, 2),
+                              "difference": gap},
+                             hint="A gap means a certified bill or invoice missing from the ledger, or an invoice "
+                                  "for more than was certified."))
+        holds_doc = _f(_one(f"""
+            SELECT COALESCE(SUM((COALESCE(l.certified_hold_amendment_pending,0) + COALESCE(l.non_boq_items_rate,0)
+                                + COALESCE(l.hold_work,0) + COALESCE(l.hold_for_full_work_not_completed,0)) * l.unit_rate),0)
+            FROM uncertain_allocation_lines l JOIN uncertain_allocation_master m ON m.id=l.ua_id
+            WHERE m.workflow_status='Approved'{_proj('m', project_code)}""", **p))
+        holds_led = round(sum(cc_bal(c) for c in UA_HOLD_FIELDS.values()), 2)
+        has_income = bool(_one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=UNCERTIFIED_REVENUE_CC))
+        checks.append(_check("holds", "Held amounts (SAMD / SNBQ / SUSW / SFWN) = approved uncertified statements",
+                             ("ok" if abs(holds_led - holds_doc) < 1 else "warn") if has_income else "warn",
+                             {"ledgerHolds": holds_led, "statements": round(holds_doc, 2),
+                              "incomeAccount": UNCERTIFIED_REVENUE_CC if has_income else f"{UNCERTIFIED_REVENUE_CC} missing"},
+                             hint=(f"Create CC {UNCERTIFIED_REVENUE_CC} (Uncertified Sale income) so statements post."
+                                   if not has_income else "A gap means a statement missing from the ledger.")))
 
     stih = round(cc_bal("STIH"), 2)
     sl_val = _f(_one(f"""
@@ -250,23 +289,42 @@ def get_posting_audit(params):
                          "Link these CCs to a P&L expense group (cc master: P&L linked + P&L group) "
                          "or the cost never reaches the P&L."))
 
-    # Unbilled-revenue / hold CCs are P&L-linked to Revenue > Uncertified Sale
-    # by design (management view). Under revenue-at-invoice nothing posts to
-    # them, so this only matters if one carries a balance (e.g. a manual JE).
-    misnatured = _rows(f"""
-        SELECT c.cc_code, c.cc_name, pg.group_name pl_group,
-               ROUND(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),2) balance
-        FROM cc_codes c LEFT JOIN group_master pg ON pg.id=c.pl_group_id
-        JOIN accounting_ledger_lines l ON l.cc_id=c.id
-        JOIN accounting_ledger a ON a.id=l.posting_id
-        WHERE {_ACTIVE} AND c.pl_linked AND c.cc_code = ANY(:codes){_proj('a', project_code)}
-        GROUP BY c.cc_code, c.cc_name, pg.group_name
-        HAVING SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END) <> 0""",
-                       codes=list(_CONTRACT_ASSET_CCS), **p)
-    checks.append(_check("misnatured", "Unbilled-revenue / hold accounts carry no balance",
-                         "warn" if misnatured else "ok", len(misnatured), misnatured,
-                         "Revenue is booked at the Sale Invoice; a balance here changes P&L revenue. "
-                         "Old claim / statement postings clear on re-post."))
+    from .revenue_policy import revenue_at_certification as _rac, UNCERTIFIED_REVENUE_CC as _USRV
+    if _rac():
+        # Revenue at certification: UWIP and the hold CCs are ASSETS (unbilled /
+        # held revenue) — linked to P&L they would cancel the revenue they carry.
+        misnatured = _rows("""
+            SELECT c.cc_code, c.cc_name, pg.group_name pl_group FROM cc_codes c
+            LEFT JOIN group_master pg ON pg.id=c.pl_group_id
+            WHERE c.pl_linked AND c.cc_code = ANY(:codes)""", codes=list(_CONTRACT_ASSET_CCS))
+        checks.append(_check("misnatured", "UWIP and hold CCs are Balance-Sheet accounts (not P&L-linked)",
+                             "error" if misnatured else "ok", len(misnatured), misnatured,
+                             "CC master: turn OFF 'Also in Profit & Loss' on these. Keep them under "
+                             "Asset → Unbilled Revenue / Work-in-Progress."))
+        usrv = _rows("""SELECT c.cc_code, c.pl_linked, pg.pl_section FROM cc_codes c
+                        LEFT JOIN group_master pg ON pg.id=c.pl_group_id WHERE c.cc_code=:c""", c=_USRV)
+        ok_usrv = bool(usrv) and usrv[0]["pl_linked"] and usrv[0]["pl_section"] == "Income"
+        checks.append(_check("usrv", f"Uncertified Sale income CC ({_USRV}) exists and is P&L income",
+                             "ok" if ok_usrv else "warn", usrv[0] if usrv else "missing",
+                             hint=f"Create {_USRV}: P&L linked ON, P&L group Revenue › Uncertified Sale."))
+    else:
+        # Unbilled-revenue / hold CCs are P&L-linked to Revenue > Uncertified Sale
+        # by design (management view). Under revenue-at-invoice nothing posts to
+        # them, so this only matters if one carries a balance (e.g. a manual JE).
+        misnatured = _rows(f"""
+            SELECT c.cc_code, c.cc_name, pg.group_name pl_group,
+                   ROUND(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),2) balance
+            FROM cc_codes c LEFT JOIN group_master pg ON pg.id=c.pl_group_id
+            JOIN accounting_ledger_lines l ON l.cc_id=c.id
+            JOIN accounting_ledger a ON a.id=l.posting_id
+            WHERE {_ACTIVE} AND c.pl_linked AND c.cc_code = ANY(:codes){_proj('a', project_code)}
+            GROUP BY c.cc_code, c.cc_name, pg.group_name
+            HAVING SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END) <> 0""",
+                           codes=list(_CONTRACT_ASSET_CCS), **p)
+        checks.append(_check("misnatured", "Unbilled-revenue / hold accounts carry no balance",
+                             "warn" if misnatured else "ok", len(misnatured), misnatured,
+                             "Revenue is booked at the Sale Invoice; a balance here changes P&L revenue. "
+                             "Old claim / statement postings clear on re-post."))
 
     rev_cc = _rows(f"""
         SELECT DISTINCT i.cc_code FROM sale_bill_items i
@@ -297,7 +355,10 @@ def get_posting_audit(params):
                      JOIN cc_codes c ON c.id=l.cc_id JOIN group_master pg ON pg.id=c.pl_group_id
                      WHERE {_ACTIVE} AND c.pl_linked AND pg.pl_section='Income'
                        AND c.cc_code <> ALL(:wip)
-                       AND c.cc_code IN (SELECT DISTINCT cc_code FROM sale_bill_items WHERE cc_code IS NOT NULL)
+                       AND UPPER(c.cc_code) IN (
+                           SELECT UPPER(cc_code) FROM sale_bill_items WHERE cc_code IS NOT NULL
+                           UNION SELECT UPPER(cc_code) FROM og_sale_order_items WHERE cc_code IS NOT NULL
+                           UNION SELECT UPPER(cc_code) FROM og_sale_order_boq_items WHERE cc_code IS NOT NULL)
                      GROUP BY 1)
         SELECT p.project_code,
                COALESCE(so.v,0) sale_order, COALESCE(bm.claimed,0) claimed, COALESCE(bm.certified,0) certified,
@@ -316,13 +377,19 @@ def get_posting_audit(params):
         r["certified_not_invoiced"] = round(r["certified"] - r["invoiced_basic"], 2)
         r["claimed_not_certified"] = round(r["claimed"] - r["certified"], 2)
         r["receivable"] = round(r["invoiced_total"] - r["received"], 2)
-        r["revenue_vs_invoiced"] = round(r["revenue_in_ledger"] - r["invoiced_basic"], 2)
-    rev_gap = [r for r in sales if abs(r["revenue_vs_invoiced"]) > 1]
-    checks.append(_check("revenue_tie", "Revenue in the ledger equals invoiced value (per project)",
+    # Revenue basis follows the policy: certified value (revenue at
+    # certification) or invoiced value (revenue at invoice)
+    from .revenue_policy import revenue_at_certification as _rac2
+    basis_key, basis_label = ("certified", "certified value") if _rac2() else ("invoiced_basic", "invoiced value")
+    for r in sales:
+        r["revenue_vs_basis"] = round(r["revenue_in_ledger"] - r[basis_key], 2)
+    rev_gap = [r for r in sales if abs(r["revenue_vs_basis"]) > 1]
+    checks.append(_check("revenue_tie", f"Revenue in the ledger equals {basis_label} (per project)",
                          "warn" if rev_gap else "ok", len(rev_gap),
                          [{"project": r["project_code"], "revenue": r["revenue_in_ledger"],
-                           "invoiced": r["invoiced_basic"], "gap": r["revenue_vs_invoiced"]} for r in rev_gap],
-                         "Gaps come from claim-stage postings, unposted invoices, credit notes or JEs to revenue."))
+                           basis_label: r[basis_key], "gap": r["revenue_vs_basis"]} for r in rev_gap],
+                         "Gaps come from bills missing from the ledger, invoices without a certified bill, "
+                         "credit notes or journals to revenue."))
 
     purchase = _rows(f"""
         WITH grn AS (SELECT g.project_code, SUM(gi.current_received_qty*COALESCE(oi.rate,0)) v

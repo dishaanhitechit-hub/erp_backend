@@ -618,6 +618,32 @@ def _check_justification(idx, row, claim_qty, cert_qty):
             raise ValueError(f"{label}: over-billing qty {float(ob):g} must be between {float(diff):g} and 0")
 
 
+def _check_lines_not_in_other_statement(lines_data, ua_id=None):
+    """
+    A certified-bill line (bill + item) may be explained by ONE active
+    uncertified statement only — its holds post to the ledger, so a second
+    statement for the same line would count them twice. To change it, reback
+    the existing statement and edit it.
+    """
+    keys = {(row.get("billingId"), row.get("itemType") or "item", row.get("itemCode"))
+            for row in lines_data if row.get("billingId") and row.get("itemCode")}
+    if not keys:
+        return
+    q = (db.session.query(UncertainAllocationLine.billing_id, UncertainAllocationLine.item_type,
+                          UncertainAllocationLine.item_code, UncertainAllocationMaster.ua_no)
+         .join(UncertainAllocationMaster, UncertainAllocationMaster.id == UncertainAllocationLine.ua_id)
+         .filter(UncertainAllocationLine.billing_id.in_([k[0] for k in keys]),
+                 UncertainAllocationMaster.workflow_status.notin_(("Rejected", "Cancelled", "Deleted"))))
+    if ua_id:
+        q = q.filter(UncertainAllocationMaster.id != ua_id)
+    clashes = sorted({f"{code} (in {ua_no})" for bid, typ, code, ua_no in q.all()
+                      if (bid, typ or "item", code) in keys})
+    if clashes:
+        raise ValueError("Already in another uncertified statement: " + ", ".join(clashes[:10])
+                         + (" …" if len(clashes) > 10 else "")
+                         + ". Reback and edit that statement instead.")
+
+
 def create_ua(data, user_id):
     try:
         project_code = data.get("projectCode")
@@ -630,6 +656,7 @@ def create_ua(data, user_id):
         lines_data = data.get("lines", [])
         if not lines_data:
             return res("At least one line is required", [], 400)
+        _check_lines_not_in_other_statement(lines_data)
 
         ua = UncertainAllocationMaster(
             ua_no        = _generate_ua_no(),
@@ -838,6 +865,7 @@ def edit_ua(ua_id, data, user_id):
         lines_data = data.get("lines", [])
         if not lines_data:
             return res("At least one line is required", [], 400)
+        _check_lines_not_in_other_statement(lines_data, ua.id)
 
         if data.get("uaDate") is not None:
             ua.ua_date = parse_date(data.get("uaDate"), "uaDate")
