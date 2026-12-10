@@ -202,6 +202,20 @@ def historical_posting():
         return {"message": f"Historical posting failed: {str(e)}"}, 500
 
 
+@accounting_bp.route("/posting-audit", methods=["GET"])
+@jwt_required()
+def posting_audit():
+    """Read-only accounting health check & reconciliation."""
+    try:
+        from .audit_service import get_posting_audit
+        return get_posting_audit(request.args)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        db.session.rollback()
+        return {"message": f"Posting audit failed: {str(e)}"}, 500
+
+
 @accounting_bp.route("/posting-status", methods=["GET"])
 @jwt_required()
 def posting_status():

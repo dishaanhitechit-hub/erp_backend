@@ -133,23 +133,120 @@ def _bank_line(bank_cash_id, dr_cr, amount, project_code=None, source_line_id=No
 # 1. Purchase Bill
 # ---------------------------------------------------------------------------
 
+def _is_proforma(mode):
+    return "proforma" in (mode or "").lower()
+
+
+def _split_by_weight(total, rows):
+    """Split `total` over [(key, weight)] in proportion to weight, to the
+    paisa; the last row takes the rounding so the parts add up exactly."""
+    rows = [(k, w) for k, w in rows if w > 0]
+    weight = sum((w for _, w in rows), Decimal("0"))
+    if not rows or weight <= 0 or total == 0:
+        return []
+    parts, used = [], Decimal("0")
+    for i, (k, w) in enumerate(rows):
+        amt = total - used if i == len(rows) - 1 else (total * w / weight).quantize(Decimal("0.01"))
+        used += amt
+        if amt != 0:
+            parts.append((k, amt))
+    return parts
+
+
+def _pb_material_split(item_rows, grn_value):
+    """
+    Material bill under perpetual inventory.
+
+    item_rows : [(cc_code, basic_amount, source_line_id)] of the bill
+    grn_value : what the billed GRNs put on GRN Clearing (billing_qty x PO
+                rate), or None when no posted GRN could be traced
+
+    Returns (grnc_amount, [(cc_code, signed_variance, source_line_id)]).
+    The bill clears GRN Clearing by the GRN value; any price difference is a
+    purchase price variance on the bill's own CCs (positive = extra cost,
+    negative = saving). Untraceable bills clear GRN Clearing in full, as
+    before, so the unmatched amount stays visible on GRNC.
+    """
+    basic_total = sum((a for _, a, _ in item_rows if a > 0), Decimal("0"))
+    if grn_value is None or grn_value <= 0:
+        return basic_total, []
+    variance = basic_total - grn_value
+    by_line = {sid: cc for cc, _, sid in item_rows}
+    parts = _split_by_weight(variance, [(sid, a) for _, a, sid in item_rows])
+    return grn_value, [(by_line[sid], amt, sid) for sid, amt in parts]
+
+
+def _billed_grn_value(brr):
+    """
+    GRN Clearing value of the GRN quantities this BRR bills:
+    sum(billing_qty x order rate) over the approved BRBs' GRN lines whose GRN
+    accrues its cost (posted, or an approved purchase receipt). None if
+    nothing traceable.
+    """
+    from app.models.brbMaster import BrbMaster, BrbItem
+    from app.models.grnMaster import GrnItem
+    from app.models.orderMaster import OrderItem
+    from .posting_engine import active_posting
+
+    brb_ids = [b.id for b in BrbMaster.query.filter(
+        BrbMaster.brr_id == brr.id, BrbMaster.workflow_status == "Approved").all()]
+    if not brb_ids:
+        return None
+    rows = BrbItem.query.filter(BrbItem.brb_id.in_(brb_ids), BrbItem.grn_item_id.isnot(None)).all()
+    if not rows:
+        return None
+    grn_items = {g.id: g for g in GrnItem.query.filter(
+        GrnItem.id.in_([r.grn_item_id for r in rows])).all()}
+    oi_ids = [g.order_item_id for g in grn_items.values() if g.order_item_id]
+    rates = {o.id: _d(o.rate) for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
+
+    # A GRN "accrues" its cost when it is in the ledger OR when it is an
+    # approved purchase receipt (its own posting books Dr cost / Cr GRNC,
+    # whenever that happens). Checking only "already posted" made the result
+    # depend on posting order: a bill posted before its GRN charged the cost
+    # itself and the GRN charged it again — a double count.
+    from app.models.grnMaster import GrnMaster
+    from .perpetual_inventory_config import normalise_category, GRN_PURCHASE_CATEGORIES
+    accrues = {}
+    total, traced = Decimal("0"), False
+    for r in rows:
+        gi = grn_items.get(r.grn_item_id)
+        if not gi or not gi.order_item_id:
+            continue
+        grn_id = r.grn_id or gi.grn_id
+        if grn_id not in accrues:
+            g = GrnMaster.query.get(grn_id)
+            accrues[grn_id] = active_posting("grn", grn_id) is not None or bool(
+                g and g.workflow_status == "Approved"
+                and normalise_category(g.received_category) in GRN_PURCHASE_CATEGORIES)
+        if not accrues[grn_id]:
+            continue
+        traced = True
+        total += (_d(r.billing_qty) * rates.get(gi.order_item_id, Decimal("0"))).quantize(Decimal("0.01"))
+    return total if traced else None
+
+
 def _post_purchase_bill(source_id):
     """
-    Purchase Bill posting — category-aware with perpetual inventory support.
+    Purchase Bill posting — what the bill buys decides where its cost goes.
 
-    Legacy mode (perpetual OFF or before cutoff):
-      Dr item.cc_code / Cr Vendor (direct expense — existing behavior)
+    Services (BRR order_type SRN: Work / Hire / Job Contract orders):
+      Dr item CC (service expense, per bill row) / Cr Vendor.
+      A service is consumed when rendered — there is no stock and the SRN
+      posts nothing, so the bill is where the expense is recognised.
 
-    Perpetual mode (perpetual ON and on/after cutoff):
-      Purchases_Order / With_Out_Purchases_Order / Returnable / Loan_Return:
-        Dr GRNC (GRN Clearing) / Cr Vendor — settles the GRN clearing account
-      Site_Transfer_Order / Customer_Supply_Order:
-        No posting — these have no vendor payable
+    Materials, perpetual mode (GRN already did Dr STIH / Cr GRNC):
+      Dr GRNC (the billed GRN value) [+/- price variance on the row CCs]
+      / Cr Vendor. Expense is recognised later, on consumption (GIN).
 
-    GST, discount, and round-off lines are posted in both modes (they go to
-    their own CC codes regardless of perpetual/legacy).
+    Materials, legacy mode (before the perpetual cutoff):
+      Dr item CC / Cr Vendor (direct expense).
+
+    Site_Transfer_Order / Customer_Supply_Order: no posting (no payable).
+    GST, discount and round-off post in every case.
     """
     from app.models.purchaseBill import PurchaseBillMaster
+    from app.modules.billing.constants import SRN_CATEGORIES
     from .perpetual_inventory_config import (
         is_perpetual_active,
         GRNC_CC_CODE,
@@ -170,12 +267,21 @@ def _post_purchase_bill(source_id):
     if order_category in PB_NO_VENDOR_PAYABLE_CATEGORIES:
         return None, []
 
-    perpetual = is_perpetual_active(bill.processing_date)
+    # A proforma invoice is not a tax invoice: no liability, no GST credit.
+    # Money paid against it is a vendor advance (the payment posts that).
+    if _is_proforma(bill.mode):
+        return None, []
+
+    from .perpetual_inventory_config import material_cost_on_receipt
+    is_service = order_category in SRN_CATEGORIES or (
+        bill.brr is not None and (bill.brr.order_type or "").upper() == "SRN")
+    on_receipt = material_cost_on_receipt()
+    # Material bills clear the GRN accrual (GRNC) in both material models
+    perpetual = (on_receipt or is_perpetual_active(bill.processing_date)) and not is_service
 
     lines = []
 
     if perpetual:
-        # Perpetual: Dr GRNC (total basic) / Cr Vendor (total invoice)
         grnc_cc_id, grnc_cc_code = _resolve_cc_id(GRNC_CC_CODE)
         if grnc_cc_id is None:
             from .posting_engine import PostingError
@@ -184,20 +290,36 @@ def _post_purchase_bill(source_id):
                 "Create it before enabling perpetual inventory."
             )
 
-        basic_total = Decimal("0")
-        for item in bill.items:
-            amt = _d(item.basic_amount)
-            if amt > 0:
-                basic_total += amt
+        item_rows = [(item.cc_code, _d(item.basic_amount), item.id)
+                     for item in bill.items if _d(item.basic_amount) > 0]
+        grn_value = _billed_grn_value(bill.brr) if bill.brr else None
+        if grn_value is None and on_receipt:
+            # No posted GRN behind this bill: its cost was never accrued, so
+            # the bill itself charges the row CCs (nothing to clear on GRNC).
+            grn_value = Decimal("0")
+            grnc_amt = Decimal("0")
+            variances = [(cc, amt, sid) for cc, amt, sid in item_rows]
+        else:
+            grnc_amt, variances = _pb_material_split(item_rows, grn_value)
 
-        if basic_total > 0:
+        if grnc_amt > 0:
             lines.append(_cc_line(
-                grnc_cc_code, "Dr", basic_total,
+                grnc_cc_code, "Dr", grnc_amt,
                 project_code=bill.project_code,
                 narration=f"GRN Clearing settled: PB {bill.purchase_bill_no}",
             ))
+        for cc, amt, sid in variances:
+            lines.append(_cc_line(
+                cc, "Dr" if amt > 0 else "Cr", abs(amt),
+                project_code=bill.project_code,
+                source_line_id=sid,
+                narration=(f"PB cost (no GRN accrual traced): {cc}" if grnc_amt == 0
+                           else f"Purchase price variance vs GRN: PB {bill.purchase_bill_no}"),
+            ))
     else:
-        # Legacy: Dr item.cc_code for each item (direct expense)
+        # Service bill, or legacy direct-expense material bill:
+        # Dr item.cc_code for each row
+        label = "PB service expense" if is_service else "PB expense"
         for item in bill.items:
             amt = _d(item.basic_amount)
             if amt > 0:
@@ -205,7 +327,7 @@ def _post_purchase_bill(source_id):
                     item.cc_code, "Dr", amt,
                     project_code=bill.project_code,
                     source_line_id=item.id,
-                    narration=f"PB expense: {item.cc_code}",
+                    narration=f"{label}: {item.cc_code}",
                 ))
 
     # GST lines (both modes)
@@ -511,11 +633,44 @@ def _post_advance_adjustment(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 6. Sale Bill (Sale Invoice / Tax Invoice)
-#    Dr Customer / Cr UWIP (clear WIP) + Cr GST Output
-#    Revenue was already recognised at Claim Bill stage (Dr UWIP / Cr Revenue CCs).
-#    The Sale Invoice converts UWIP into a debtor receivable and adds GST.
+# 6. Sale Bill (Sale Invoice / Tax Invoice) — the revenue event
+#    Dr Customer / Cr revenue CCs (invoice rows) + Cr GST Output
+#    Rows whose claim was already recognised under the old claim-bill policy
+#    clear UWIP instead, so that revenue is not counted twice
+#    (see revenue_policy.py).
 # ---------------------------------------------------------------------------
+
+def _claim_posted_for_certified(cert_bill_id, cache):
+    """True when the claim behind this certified bill has an active revenue
+    posting (it was recognised at claim stage under the old policy)."""
+    if not cert_bill_id:
+        return False
+    if cert_bill_id not in cache:
+        from app.models.billingMaster import BillingMaster
+        from .posting_engine import active_posting
+        cert = BillingMaster.query.get(cert_bill_id)
+        claim_id = cert.claim_bill_id if cert else None
+        cache[cert_bill_id] = bool(claim_id) and active_posting("sale_claim_bill", claim_id) is not None
+    return cache[cert_bill_id]
+
+
+def _sale_bill_credit_rows(item_rows, legacy_source_ids, at_invoice=True):
+    """
+    item_rows: [(cc_code, basic_amount, item_id, source_key)]
+    legacy_source_ids: source keys whose claim was recognised at claim stage
+    Returns (uwip_amount, [(cc_code, amount, item_id)]) — the basic-side credits.
+    """
+    uwip = Decimal("0")
+    revenue = []
+    for cc, amt, item_id, src in item_rows:
+        if amt <= 0:
+            continue
+        if not at_invoice or src in legacy_source_ids:
+            uwip += amt
+        else:
+            revenue.append((cc, amt, item_id))
+    return uwip, revenue
+
 
 def _post_sale_bill(source_id):
     from app.models.saleBill import SaleBillMaster
@@ -525,6 +680,12 @@ def _post_sale_bill(source_id):
     if not sb:
         from .posting_engine import PostingError
         raise PostingError(f"SaleBill {source_id} not found")
+
+    # A proforma is a request for payment, not a tax invoice: no receivable,
+    # no revenue, no GST output. Money received against it is a customer
+    # advance until the tax invoice is raised.
+    if _is_proforma(sb.mode):
+        return None, []
 
     from .posting_engine import PostingError
 
@@ -552,13 +713,35 @@ def _post_sale_bill(source_id):
             narration=f"Customer receivable: SB {sb.sale_bill_no}",
         ))
 
-    # Cr UWIP — clear the WIP that was created at Claim Bill stage
-    basic_total = sum((_d(item.basic_amount) for item in sb.items), Decimal("0"))
-    if basic_total > 0:
+    # Basic side: revenue on the invoice rows, or UWIP for rows whose claim
+    # already booked the revenue (old claim-bill policy)
+    from .revenue_policy import revenue_at_invoice
+    cache = {}
+    src_cert = {s.id: s.certified_bill_id for s in (sb.sources or [])}
+    item_rows, legacy = [], set()
+    for item in sb.items:
+        src_key = item.source_id if item.source_id in src_cert else None
+        cert_id = src_cert.get(item.source_id) if src_key else sb.certified_bill_id
+        if _claim_posted_for_certified(cert_id, cache):
+            legacy.add(src_key)
+        item_rows.append((item.cc_code, _d(item.basic_amount), item.id, src_key))
+
+    uwip_amt, revenue_rows = _sale_bill_credit_rows(item_rows, legacy, revenue_at_invoice())
+    if uwip_amt > 0:
         lines.append(_cc_line(
-            "UWIP", "Cr", basic_total,
+            "UWIP", "Cr", uwip_amt,
             project_code=sb.project_code,
-            narration=f"SB clears WIP: {sb.sale_bill_no}",
+            narration=f"SB clears WIP (revenue booked at claim): {sb.sale_bill_no}",
+        ))
+    for cc, amt, item_id in revenue_rows:
+        if not cc:
+            raise PostingError(
+                f"Sale bill {sb.sale_bill_no}: row {item_id} has no revenue CC code")
+        lines.append(_cc_line(
+            cc, "Cr", amt,
+            project_code=sb.project_code,
+            source_line_id=item_id,
+            narration=f"Sales revenue: SB {sb.sale_bill_no}",
         ))
 
     # Cr GST Output
@@ -582,11 +765,13 @@ def _post_sale_bill(source_id):
             narration=f"SB discount: {sb.sale_bill_no}",
         ))
 
+    # total = basic + GST - discount + round_off, so on a sale a positive
+    # round-off is extra income (Cr ROFI) and a negative one a cost (Dr ROFE)
     round_off = _d(sb.round_off)
     if round_off != 0:
         lines.append(_cc_line(
-            "ROFE" if round_off > 0 else "ROFI",
-            "Dr" if round_off > 0 else "Cr", abs(round_off),
+            "ROFI" if round_off > 0 else "ROFE",
+            "Cr" if round_off > 0 else "Dr", abs(round_off),
             project_code=sb.project_code,
             narration=f"SB round off: {sb.sale_bill_no}",
         ))
@@ -975,12 +1160,15 @@ def _post_petty_cash_docket(source_id):
 
 
 # ---------------------------------------------------------------------------
-# 13. Sale Claim Bill — recognise WIP on approval
-#     Dr UWIP (asset) / Cr Revenue CCs (per item)
-#     The debtor receivable is created later by the Sale Invoice.
+# 13. Sale Claim Bill
+#     Policy "sale_invoice" (current): no posting — a claim is not revenue.
+#     Policy "claim_bill" (old): Dr UWIP / Cr Revenue CCs (per item).
 # ---------------------------------------------------------------------------
 
 def _post_sale_claim_bill(source_id):
+    from .revenue_policy import revenue_at_invoice
+    if revenue_at_invoice():
+        return None, []
     from app.models.billingMaster import BillingMaster, BillingBoqItem
 
     bill = BillingMaster.query.get(source_id)
@@ -1067,6 +1255,11 @@ _UA_FIELD_TO_CC = {
 }
 
 def _post_uncertified_statement(source_id):
+    # Revenue is recognised at the invoice, so the uncertified part of a claim
+    # was never booked and there is no UWIP to reclassify.
+    from .revenue_policy import revenue_at_invoice
+    if revenue_at_invoice():
+        return None, []
     from app.models.uncertainAllocation import (
         UncertainAllocationMaster, UncertainAllocationLine,
     )
