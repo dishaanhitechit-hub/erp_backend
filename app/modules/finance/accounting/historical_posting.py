@@ -32,6 +32,10 @@ _POSTING_ORDER = [
     # Dockets first — their DCLR Cr must exist before bulk_docket JEs debit it
     ("petty_cash_docket", "PettyCashDocketVoucher", "petty_cash_docket_voucher", "workflow_status", "voucher_date", "voucher_no"),
     ("journal_entry", "JournalEntryMaster", "journal_entry_master", "workflow_status", "entry_date", "voucher_no"),
+    # GRN / GIN before purchase bills: a material bill clears the GRN accrual
+    # (GRNC) that the GRN posts — the GRN must be costed first, never twice.
+    ("grn", "GrnMaster", "grn_master", "workflow_status", "grn_date", "grn_no"),
+    ("gin", "GinMaster", "gin_master", "workflow_status", "gin_date", "gin_no"),
     ("purchase_bill", "PurchaseBillMaster", "purchase_bill_master", "workflow_status", "processing_date", "purchase_bill_no"),
     ("sale_bill", "SaleBillMaster", "sale_bill_master", "workflow_status", "invoice_date", "sale_bill_no"),
     ("payment_voucher", "PaymentVoucherMaster", "payment_voucher_master", "workflow_status", "payment_date", "payment_vouch_no"),
@@ -41,8 +45,6 @@ _POSTING_ORDER = [
     ("debit_note", "DebitNoteMaster", "debit_note_master", "workflow_status", "entry_date", "debit_note_no"),
     ("credit_note", "CreditNoteMaster", "credit_note_master", "workflow_status", "entry_date", "credit_note_no"),
     ("contra_entry", "ContraEntryMaster", "contra_entry_master", "workflow_status", "entry_date", "contra_entry_no"),
-    ("grn", "GrnMaster", "grn_master", "workflow_status", "grn_date", "grn_no"),
-    ("gin", "GinMaster", "gin_master", "workflow_status", "gin_date", "gin_no"),
     # Billing module: same BillingMaster table, different mode values
     ("sale_claim_bill", "BillingMaster", "billing_master", "workflow_status", "billing_date", "erp_no"),
     ("sale_certified_bill", "BillingMaster", "billing_master", "workflow_status", "billing_date", "erp_no"),
@@ -323,6 +325,18 @@ def get_posting_status():
             if source_type in _NO_GL_SOURCE_TYPES():
                 # nothing to post for these by policy — never "pending"
                 pending_count = 0
+            elif source_type == "grn":
+                # only purchase receipts carry a cost; transfers / customer
+                # supply / returnable / loan returns post nothing by design
+                from .perpetual_inventory_config import normalise_category, GRN_PURCHASE_CATEGORIES
+                pending_count = sum(
+                    1 for g in approved_q.filter(~Model.id.in_(posted_ids_q)).all()
+                    if normalise_category(g.received_category) in GRN_PURCHASE_CATEGORIES
+                    and any((i.current_received_qty or 0) > 0 for i in g.items))
+            elif source_type == "gin":
+                from .perpetual_inventory_config import material_cost_on_receipt
+                if material_cost_on_receipt():
+                    pending_count = 0    # issues only move quantity (stock ledger)
 
             status[source_type] = {
                 "totalApproved": total_approved,

@@ -1189,6 +1189,8 @@ def get_balance_sheet_report(params):
             "debit": float(amount) if amount > 0 else 0.0,
             "credit": float(-amount) if amount < 0 else 0.0,
             "net": float(-amount),            # profit positive on the equity side
+            # reconciles as the total of every income / expense posting
+            "_reconType": "PL",
         }
         total_liabilities += -amount
         if equity_group_id and sg_id:
@@ -1296,7 +1298,18 @@ def get_reconciliation(params):
     if not account_type or not account_id:
         return {"message": "account_type and account_id required", "data": []}, 400
 
-    account_id = int(account_id)
+    # Profit & Loss A/c (Balance Sheet equity row): every income / expense
+    # posting behind it. pl_bf = before from_date, pl_cur = from from_date.
+    pl_part = None
+    if account_type == "PL":
+        pl_part = str(account_id)
+        if pl_part not in ("pl_bf", "pl_cur", "all"):
+            return {"message": f"Unknown P&L account: {account_id}", "data": []}, 400
+    else:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return {"message": f"Invalid account id: {account_id}", "data": []}, 400
 
     # Build query
     q = db.session.query(
@@ -1317,6 +1330,13 @@ def get_reconciliation(params):
         q = q.filter(AccountingLedgerLine.account_type == "Vendor", AccountingLedgerLine.vendor_id == account_id)
     elif account_type == "BankCash":
         q = q.filter(AccountingLedgerLine.account_type == "BankCash", AccountingLedgerLine.bank_cash_id == account_id)
+    elif account_type == "PL":
+        pl_ids = [cc.id for cc in CCCode.query.outerjoin(GroupMaster, GroupMaster.id == CCCode.group_id).filter(
+            or_(CCCode.pl_linked.is_(True), GroupMaster.head_under == "Profit & Loss")).all()]
+        q = q.filter(AccountingLedgerLine.account_type == "CC", or_(
+            AccountingLedgerLine.cc_id.in_(pl_ids or [-1]), AccountingLedgerLine.cc_id.is_(None)))
+        if pl_part == "pl_bf" and from_date:
+            to_date, from_date = from_date - __import__("datetime").timedelta(days=1), None
     else:
         return {"message": f"Unknown account_type: {account_type}", "data": []}, 400
 
@@ -1361,7 +1381,9 @@ def get_reconciliation(params):
         label = SOURCE_TYPE_LABELS.get(src_type, src_type or "Other")
         by_source.setdefault(label, []).append(entry)
 
-    account_name = _get_account_name(account_type, account_id)
+    account_name = ("Profit & Loss A/c" + (" — brought forward" if pl_part == "pl_bf" else
+                    " — current period" if pl_part == "pl_cur" else "")
+                    if account_type == "PL" else _get_account_name(account_type, account_id))
 
     # Build grouped response
     groups = []

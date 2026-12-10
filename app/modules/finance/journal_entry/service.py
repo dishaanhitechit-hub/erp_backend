@@ -182,6 +182,18 @@ def create_journal_entry(data, user_id):
         if entry_mode not in _MODE_PREFIX:
             entry_mode = "new_voucher"
 
+        # A Bulk Docket is reimbursed by ONE journal. Linking it to a second
+        # journal would book the staff payable (and the payment) twice.
+        if entry_mode == "bulk_docket" and data.get("docketIds"):
+            taken = (PettyCashJournalVoucher.query
+                     .join(JournalEntryMaster, JournalEntryMaster.id == PettyCashJournalVoucher.linked_journal_id)
+                     .filter(PettyCashJournalVoucher.id.in_([int(d) for d in data["docketIds"]]),
+                             JournalEntryMaster.workflow_status.notin_(("Rejected", "Cancelled", "Deleted")))
+                     .all())
+            if taken:
+                return res("Bulk docket already journalised: "
+                           + ", ".join(t.voucher_no or str(t.id) for t in taken), [], 400)
+
         ref_type = data.get("refBillType") or None
         ref_id   = int(data["refBillId"]) if data.get("refBillId") else None
 

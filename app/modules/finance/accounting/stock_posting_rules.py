@@ -259,6 +259,13 @@ def post_gin_accounting(source_id):
     if category in GIN_STOCK_TRANSFER_CATEGORIES or category in GIN_CUSTOMER_RETURN_CATEGORIES:
         return None, []
 
+    # Cost on receipt: an issue only moves quantity. A return / chargeable
+    # issue to a vendor is settled in money by the vendor's Debit Note
+    # (Dr Vendor / Cr cost + GST input reversal); posting the GIN as well
+    # would reduce the payable and the cost twice.
+    if not perpetual:
+        return None, []
+
     # Batch-load OrderItems for PO-based lines
     oi_ids = [item.order_item_id for item in gin.items if item.order_item_id]
     oi_map = {}

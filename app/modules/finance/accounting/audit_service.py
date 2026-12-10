@@ -161,9 +161,26 @@ def get_posting_audit(params):
                          {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total, "difference": gap}, unbilled,
                          "A gap means bills that did not trace their GRN, or GRNs/bills missing from the ledger."))
 
+    # Petty cash cycle: docket (Dr expense / Cr DCLR) → Bulk Docket → its
+    # bulk_docket journal (Dr DCLR / Cr staff) → payment. DCLR must equal the
+    # approved dockets not yet reimbursed through a journalised Bulk Docket.
     dclr = round(-cc_bal("DCLR"), 2)
-    checks.append(_check("dclr", "Petty-cash dockets awaiting reimbursement (DCLR)", "info", dclr,
-                         hint="Expense already in P&L; clears when the Bulk Docket journal is posted."))
+    expected = _f(_one(f"""
+        SELECT COALESCE((SELECT SUM(dd.amount) FROM petty_cash_docket_voucher_detail dd
+                         JOIN petty_cash_docket_voucher d ON d.id=dd.voucher_id
+                         WHERE d.workflow_status='Approved'{_proj('d', project_code)}),0)
+             - COALESCE((SELECT SUM(jl.amount) FROM petty_cash_journal_line jl
+                         JOIN petty_cash_journal_voucher bv ON bv.id=jl.journal_voucher_id
+                         JOIN journal_entry_master je ON je.id=bv.linked_journal_id
+                         WHERE je.workflow_status='Approved' AND je.entry_mode='bulk_docket'{_proj('je', project_code)}),0)""",
+                         **p))
+    gap = round(dclr - expected, 2)
+    checks.append(_check("dclr", "Docket Clearing equals dockets not yet reimbursed",
+                         "ok" if abs(gap) < 1 else "warn",
+                         {"ledgerDCLR": dclr, "unreimbursedDockets": round(expected, 2), "difference": gap},
+                         hint="A gap means a docket or bulk-docket journal missing from the ledger. Reimburse "
+                              "dockets only through Bulk Docket → its journal; a normal journal for the same "
+                              "expense books it twice."))
 
     from .revenue_policy import revenue_at_invoice
     if revenue_at_invoice():
@@ -185,6 +202,31 @@ def get_posting_audit(params):
                          hint=("Cost-on-receipt: STIH holds only period-end closing-stock entries; the stock ledger "
                                "value is material not issued on a GIN." if material_cost_on_receipt()
                                else "Perpetual: STIH must equal the stock ledger value.")))
+
+    # Double count: a material bill that charged cost itself although the
+    # GRNs it bills were costed by their own posting (GRN → Dr cost / Cr GRNC)
+    double = _rows(f"""
+        WITH pb AS (
+          SELECT a.source_id pb_id, a.voucher_no,
+                 SUM(CASE WHEN l.dr_cr='Dr' AND c.cc_code NOT IN ('GRNC','ROFE')
+                           AND c.gst_account_type IS NULL THEN l.amount ELSE 0 END) cost_dr,
+                 SUM(CASE WHEN l.dr_cr='Dr' AND c.cc_code='GRNC' THEN l.amount ELSE 0 END) grnc_dr
+          FROM accounting_ledger a JOIN accounting_ledger_lines l ON l.posting_id=a.id
+          JOIN cc_codes c ON c.id=l.cc_id
+          WHERE a.source_type='purchase_bill' AND {_ACTIVE}{_proj('a', project_code)}
+          GROUP BY a.source_id, a.voucher_no)
+        SELECT pb.voucher_no, pb.cost_dr, pb.grnc_dr FROM pb
+        JOIN purchase_bill_master m ON m.id=pb.pb_id
+        JOIN brr_master b ON b.id=m.brr_id AND COALESCE(b.order_type,'GRN')='GRN'
+        WHERE pb.grnc_dr = 0 AND pb.cost_dr > 1 AND EXISTS (
+          SELECT 1 FROM brb_master bm JOIN brb_items bi ON bi.brb_id=bm.id
+          JOIN accounting_ledger g ON g.source_type='grn' AND g.source_id=bi.grn_id
+               AND NOT g.is_reversal AND NOT g.is_reversed
+          WHERE bm.brr_id=b.id AND bm.workflow_status='Approved')""", **p)
+    checks.append(_check("double_cost", "No material cost counted twice (GRN and its purchase bill)",
+                         "error" if double else "ok", len(double), double,
+                         "These bills were posted before their GRNs by an older historical posting. "
+                         "Delete the ledger and re-post."))
 
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
@@ -254,7 +296,9 @@ def get_posting_audit(params):
                      FROM accounting_ledger_lines l JOIN accounting_ledger a ON a.id=l.posting_id
                      JOIN cc_codes c ON c.id=l.cc_id JOIN group_master pg ON pg.id=c.pl_group_id
                      WHERE {_ACTIVE} AND c.pl_linked AND pg.pl_section='Income'
-                       AND c.cc_code <> ALL(:wip) GROUP BY 1)
+                       AND c.cc_code <> ALL(:wip)
+                       AND c.cc_code IN (SELECT DISTINCT cc_code FROM sale_bill_items WHERE cc_code IS NOT NULL)
+                     GROUP BY 1)
         SELECT p.project_code,
                COALESCE(so.v,0) sale_order, COALESCE(bm.claimed,0) claimed, COALESCE(bm.certified,0) certified,
                COALESCE(sb.basic,0) invoiced_basic, COALESCE(sb.total,0) invoiced_total,

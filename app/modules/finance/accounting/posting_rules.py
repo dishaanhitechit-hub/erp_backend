@@ -180,7 +180,8 @@ def _billed_grn_value(brr):
     """
     GRN Clearing value of the GRN quantities this BRR bills:
     sum(billing_qty x order rate) over the approved BRBs' GRN lines whose GRN
-    is in the books (has an active GRN posting). None if nothing traceable.
+    accrues its cost (posted, or an approved purchase receipt). None if
+    nothing traceable.
     """
     from app.models.brbMaster import BrbMaster, BrbItem
     from app.models.grnMaster import GrnItem
@@ -199,16 +200,26 @@ def _billed_grn_value(brr):
     oi_ids = [g.order_item_id for g in grn_items.values() if g.order_item_id]
     rates = {o.id: _d(o.rate) for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
 
-    posted = {}
+    # A GRN "accrues" its cost when it is in the ledger OR when it is an
+    # approved purchase receipt (its own posting books Dr cost / Cr GRNC,
+    # whenever that happens). Checking only "already posted" made the result
+    # depend on posting order: a bill posted before its GRN charged the cost
+    # itself and the GRN charged it again — a double count.
+    from app.models.grnMaster import GrnMaster
+    from .perpetual_inventory_config import normalise_category, GRN_PURCHASE_CATEGORIES
+    accrues = {}
     total, traced = Decimal("0"), False
     for r in rows:
         gi = grn_items.get(r.grn_item_id)
         if not gi or not gi.order_item_id:
             continue
         grn_id = r.grn_id or gi.grn_id
-        if grn_id not in posted:
-            posted[grn_id] = active_posting("grn", grn_id) is not None
-        if not posted[grn_id]:
+        if grn_id not in accrues:
+            g = GrnMaster.query.get(grn_id)
+            accrues[grn_id] = active_posting("grn", grn_id) is not None or bool(
+                g and g.workflow_status == "Approved"
+                and normalise_category(g.received_category) in GRN_PURCHASE_CATEGORIES)
+        if not accrues[grn_id]:
             continue
         traced = True
         total += (_d(r.billing_qty) * rates.get(gi.order_item_id, Decimal("0"))).quantize(Decimal("0.01"))
