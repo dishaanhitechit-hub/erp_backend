@@ -753,8 +753,8 @@ def create_cc_code(data, createdBy=None):
         return res("CC Code created successfully", [_cc_row(ccCode)], 201)
     except Exception as e:
         db.session.rollback()
-        print(e)
-        return res("Something went wrong", [], 500)
+        from app.error_handlers import error_message
+        return res(error_message(e), [], 500)
 
 def get_all_cc_codes(data):
 
@@ -960,9 +960,10 @@ def update_cc_code(ccId, data):
     try:
         db.session.commit()
         return res("CC Code updated successfully", [_cc_row(cc)], 200)
-    except Exception:
+    except Exception as e:
         db.session.rollback()
-        return res("Something went wrong", [], 500)
+        from app.error_handlers import error_message
+        return res(error_message(e), [], 500)
 
 def delete_cc_code(ccId):
     cc = CCCode.query.get(ccId)

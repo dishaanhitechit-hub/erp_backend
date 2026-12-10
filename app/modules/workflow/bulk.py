@@ -168,9 +168,10 @@ def run_bulk_action(data):
                                         {"comments": remarks or None})
             ok = 200 <= status < 300
             message = payload.get("message") or ("Done" if ok else f"Failed (HTTP {status})")
-        except Exception:  # pragma: no cover — full_dispatch_request handles route errors
+        except Exception as e:  # pragma: no cover — full_dispatch_request handles route errors
+            from app.error_handlers import error_message
             current_app.logger.exception("Bulk %s %s #%s crashed", action, module, record_id)
-            ok, status, message = False, 500, "Something went wrong"
+            ok, status, message = False, 500, error_message(e)
         if not ok:
             _discard_leftovers()
         results.append({"id": record_id, "ok": ok, "status": status, "message": message})

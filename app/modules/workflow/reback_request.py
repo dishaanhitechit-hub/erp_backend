@@ -252,10 +252,11 @@ def accept_request(req_id, data):
         req.decided_at = datetime.utcnow()
         req.decision_comment = comment or None
         db.session.commit()
-    except Exception:
+    except Exception as e:
         db.session.rollback()
         current_app.logger.exception("Accept reback request %s failed", req_id)
-        return res("Something went wrong", [], 500)
+        from app.error_handlers import error_message
+        return res(error_message(e), [], 500)
 
     U._send_whatsapp(U.UNAPPROVE_MODULES[req.module], record, user_id, comment or req.reason)
     return res(f"{req.record_no} sent back to the creator", _payload(req, user_id=user_id), 200)

@@ -11,7 +11,8 @@ Before this, an unhandled exception in any route returned Flask's HTML
 * the full error is logged once, with the request id, module and user;
 * the client gets the same JSON shape every endpoint already uses —
   {"message": ..., "data": []} — plus "requestId" so a user can quote it.
-  Internal error text is never sent to the client.
+  The message is the real error in one short line (error_message), so the
+  toast says what actually failed; the full traceback stays in the log.
 
 HTTP errors (404 unknown route, 405 wrong method, 413 file too large…) get
 the same JSON shape with their normal status code and headers.
@@ -32,6 +33,22 @@ from werkzeug.exceptions import HTTPException
 logger = logging.getLogger("erp.errors")
 
 GENERIC_MESSAGE = "Something went wrong. Please try again. If it keeps happening, report the reference number."
+MAX_MESSAGE_CHARS = 300
+
+
+def error_message(e):
+    """
+    The real error, short enough for a toast: "ModuleNotFoundError: No module named ...".
+    Database errors give the driver's first line (e.g. 'column x does not exist'),
+    not the whole SQL statement and parameters.
+    """
+    orig = getattr(e, "orig", None)  # SQLAlchemy DBAPIError wraps the driver error
+    text = str(orig if orig is not None else e).strip().split("\n")[0].strip()
+    name = type(orig if orig is not None else e).__name__
+    msg = f"{name}: {text}" if text else name
+    if len(msg) > MAX_MESSAGE_CHARS:
+        msg = msg[: MAX_MESSAGE_CHARS - 1] + "…"
+    return msg or GENERIC_MESSAGE
 
 
 def _rollback():
@@ -69,4 +86,4 @@ def register_error_handlers(app):
             "Unhandled error in %s %s", request.method, request.path,
             extra={"error_type": type(e).__name__},
         )
-        return jsonify(_body(GENERIC_MESSAGE, 500)), 500
+        return jsonify(_body(error_message(e), 500)), 500
