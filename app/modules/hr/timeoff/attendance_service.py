@@ -479,12 +479,20 @@ def save_setup(emp_id, data):
     if not e:
         return res("Employee not found", [], 404)
     if "user_id" in data:
+        from app.modules.hr.employee import user_link
         u_id = int(data["user_id"]) if data.get("user_id") else None
-        if u_id:
-            other = Employee.query.filter(Employee.user_id == u_id, Employee.id != e.id).first()
-            if other:
-                return res(f"That login is already linked to {other.full_name} ({other.emp_code})", [], 409)
-        e.user_id = u_id
+        if u_id != e.user_id:
+            try:
+                if e.user_id:
+                    user_link.unlink_employee(e)
+                if u_id:
+                    u = User.query.get(u_id)
+                    if not u:
+                        return res("Login not found", [], 404)
+                    user_link.link(u, e)
+            except user_link.LinkError as err:
+                db.session.rollback()
+                return res(str(err), [], 409)
     if "reporting_manager_id" in data:
         e.reporting_manager_id = int(data["reporting_manager_id"]) if data.get("reporting_manager_id") else None
     if "site_ids" in data:

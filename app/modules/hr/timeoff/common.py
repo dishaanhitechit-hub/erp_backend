@@ -46,7 +46,9 @@ def employee_of_user(user_id):
     if e:
         return e
     u = User.query.get(user_id)
-    code = (u.emp_code or "").strip() if u else ""
+    if not u or u.employee_opt_out:
+        return None
+    code = (u.emp_code or "").strip()
     if not code:
         return None
     return (Employee.query.filter(func.lower(Employee.emp_code) == code.lower())
@@ -60,7 +62,9 @@ def user_of_employee(emp):
     if emp.user_id:
         return User.query.get(emp.user_id)
     if emp.emp_code:
-        return User.query.filter(func.lower(User.emp_code) == emp.emp_code.lower()).first()
+        linked = db.session.query(Employee.user_id).filter(Employee.user_id.isnot(None))
+        return (User.query.filter(func.lower(User.emp_code) == emp.emp_code.lower())
+                .filter(User.employee_opt_out.is_(False)).filter(~User.id.in_(linked)).first())
     return None
 
 
