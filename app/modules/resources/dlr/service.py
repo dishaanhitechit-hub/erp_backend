@@ -573,11 +573,10 @@ def get_dlr_my_approval_status(dlr_id, user_id, project_code):
 
 # ── LABOUR LIST BY SUPPLIER ──────────────────────────────────────
 
-def get_labour_by_supplier(supplier_id):
+def _supplier_workers(supplier_id):
     maps = SupplierLedgerMap.query.filter_by(supplier_id=supplier_id).all()
     if not maps:
-        return res("No vendors linked to this supplier", [], 200)
-
+        return None
     vendor_ids = [m.ledger_id for m in maps]
     workers = (
         ManpowerWorker.query
@@ -585,7 +584,7 @@ def get_labour_by_supplier(supplier_id):
         .order_by(ManpowerWorker.id.asc())
         .all()
     )
-    data = [
+    return [
         {
             "id": w.id,
             "manId": w.id,
@@ -595,7 +594,45 @@ def get_labour_by_supplier(supplier_id):
         }
         for w in workers
     ]
+
+
+def get_labour_by_supplier(supplier_id):
+    data = _supplier_workers(supplier_id)
+    if data is None:
+        return res("No vendors linked to this supplier", [], 200)
     return res("Labour list fetched", data, 200)
+
+
+# ── MATCH WORKERS FROM AN UPLOADED LABOUR SHEET ──────────────────
+
+def match_labour_sheet(supplier_id, file):
+    """Read worker names from a labour sheet (PDF / photo) and match them to
+    the supplier's workers. Nothing is saved."""
+    from app.modules.resources.dlr.sheet_reader import SheetError, match_names, read_sheet_names
+
+    if not file or not file.filename:
+        return res("Upload the labour sheet", None, 400)
+
+    workers = _supplier_workers(supplier_id) or []
+    if not workers:
+        return res("No workers found for this supplier", None, 400)
+
+    try:
+        read = read_sheet_names(file.read(), file.filename,
+                                designations={w.get("category") for w in workers})
+    except SheetError as exc:
+        return res(str(exc), None, 400)
+
+    result = match_names(read["names"], workers, read["text"])
+    data = {
+        **result,
+        "totalNames": len(result["matched"]) + len(result["unmatched"]),
+        "matchedCount": len(result["matched"]),
+        "unmatchedCount": len(result["unmatched"]),
+        "method": read["method"],
+        "warning": read["warning"],
+    }
+    return res("Labour sheet read", data, 200)
 
 
 # ── PW ORDERS BY SUPPLIER FOR CURRENT PROJECT ────────────────────
