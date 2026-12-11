@@ -1309,6 +1309,59 @@ def _certified_revenue_rows(bill):
     return [(cc, amt) for cc, amt in out.items() if amt > 0]
 
 
+_RELEASE_TABLE_READY = None
+
+
+def _release_table_ready():
+    """The release table comes with migration c5e1a9d3b7f2; until it runs,
+    no certified bill can carry released holds."""
+    global _RELEASE_TABLE_READY
+    if _RELEASE_TABLE_READY is None:
+        from sqlalchemy import inspect
+        from app.extensions import db
+        try:
+            _RELEASE_TABLE_READY = inspect(db.engine).has_table("uncertified_hold_release")
+        except Exception:
+            return False
+    return _RELEASE_TABLE_READY
+
+
+def _hold_releases_for_bill(bill):
+    """
+    {hold cc: amount} released by this certified bill. Each release row is
+    scaled by the bill row's LIVE qty (so editing the bill keeps it in step):
+    scale = min(1, bill qty for the item ÷ released qty recorded for it).
+    """
+    if not _release_table_ready():
+        return {}
+    from app.models.uncertainAllocation import UncertifiedHoldRelease
+    from app.models.billingMaster import BillingBoqItem
+    from .revenue_policy import UA_HOLD_FIELDS
+    rels = UncertifiedHoldRelease.query.filter_by(certified_bill_id=bill.id).all()
+    if not rels:
+        return {}
+    live = {}
+    for i in bill.items:
+        k = ("item", i.item_code)
+        live[k] = live.get(k, Decimal("0")) + _d(i.claim_qty)
+    for i in BillingBoqItem.query.filter_by(billing_id=bill.id).all():
+        k = ("boq_item", i.item_code)
+        live[k] = live.get(k, Decimal("0")) + _d(i.claim_qty)
+    recorded = {}
+    for r in rels:
+        k = (r.item_type or "item", r.item_code)
+        recorded[k] = recorded.get(k, Decimal("0")) + _d(r.qty)
+    out = {}
+    for r in rels:
+        k = (r.item_type or "item", r.item_code)
+        scale = min(Decimal("1"), live.get(k, Decimal("0")) / recorded[k]) if recorded[k] else Decimal("0")
+        amt = (_d(r.qty) * scale * _d(r.rate)).quantize(Decimal("0.01"))
+        cc = UA_HOLD_FIELDS.get(r.hold_field)
+        if cc and amt > 0:
+            out[cc] = out.get(cc, Decimal("0")) + amt
+    return out
+
+
 def _post_sale_certified_bill(source_id):
     from app.models.billingMaster import BillingMaster
     from .revenue_policy import revenue_at_certification
@@ -1332,6 +1385,24 @@ def _post_sale_certified_bill(source_id):
             cc, "Cr", amt, project_code=bill.project_code,
             narration=f"Revenue on certification: {bill.erp_no}",
         ))
+
+    # Raised from an uncertified statement: the held amounts were already
+    # revenue (Uncertified Sale). Release them so the revenue MOVES to
+    # certified sale instead of being booked twice:  Dr hold CC / Cr UHLD
+    released = _hold_releases_for_bill(bill)
+    if released:
+        from .revenue_policy import UNCERTIFIED_HELD_CC
+        rel_total = Decimal("0")
+        for cc, amt in released.items():
+            lines.append(_cc_line(
+                cc, "Dr", amt, project_code=bill.project_code,
+                narration=f"Hold certified (moves to certified sale): {bill.erp_no}",
+            ))
+            rel_total += amt
+        lines.append(_cc_line(
+            UNCERTIFIED_HELD_CC, "Cr", rel_total, project_code=bill.project_code,
+            narration=f"Uncertified hold released on certification: {bill.erp_no}",
+        ))
     header = {
         "posting_date": bill.billing_date,
         "voucher_no": bill.erp_no,
@@ -1350,7 +1421,7 @@ def _post_uncertified_holds(source_id, hold_fields):
     Revenue-at-certification: the statement explains the uncertified part of
     each certified bill line. Amounts held (qty × rate per field) are
     recognised as uncertified sale, each on its own CC:
-        Dr UWIP (unbilled revenue, asset)
+        Dr UHLD (uncertified work held, asset)
         Cr SAMD / SNBQ / SUSW / SFWN (P&L: Revenue › Uncertified Sale)
     Over-billing / calculation mistakes are not revenue — not posted.
     """
@@ -1370,8 +1441,9 @@ def _post_uncertified_holds(source_id, hold_fields):
     total = sum(totals.values(), Decimal("0"))
     if total <= 0:
         return None, []
-    lines = [_cc_line("UWIP", "Dr", total, project_code=ua.project_code,
-                      narration=f"Uncertified work held, not yet billed: {ua.ua_no}")]
+    from .revenue_policy import UNCERTIFIED_HELD_CC
+    lines = [_cc_line(UNCERTIFIED_HELD_CC, "Dr", total, project_code=ua.project_code,
+                      narration=f"Uncertified work held: {ua.ua_no}")]
     lines += [_cc_line(cc, "Cr", amt, project_code=ua.project_code,
                        narration=f"Uncertified sale: {ua.ua_no}")
               for cc, amt in totals.items() if amt > 0]

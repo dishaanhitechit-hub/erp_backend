@@ -829,6 +829,8 @@ def get_ua_details(ua_id):
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
             "lines":           [_line_payload(ln) for ln in ua.lines],
         }
+        from .hold_certification import certified_bills_for
+        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
         # totals follow the (live) line values
         data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
         data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
@@ -866,6 +868,12 @@ def edit_ua(ua_id, data, user_id):
         if not lines_data:
             return res("At least one line is required", [], 400)
         _check_lines_not_in_other_statement(lines_data, ua.id)
+        from .hold_certification import certified_bills_for
+        active = [b["erpNo"] for b in certified_bills_for(ua.id)
+                  if b["workflowStatus"] not in ("Rejected", "Cancelled", "Deleted")]
+        if active:
+            return res("Holds of this statement are already certified in " + ", ".join(active)
+                       + " — reject / cancel those certified bills before editing it", [], 400)
 
         if data.get("uaDate") is not None:
             ua.ua_date = parse_date(data.get("uaDate"), "uaDate")
@@ -1236,6 +1244,8 @@ def get_ua_by_uuid(ua_uuid):
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
             "lines":           [_line_payload(ln) for ln in ua.lines],
         }
+        from .hold_certification import certified_bills_for
+        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
         # totals follow the (live) line values
         data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
         data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)

@@ -173,3 +173,18 @@ def api_get_by_uuid(ua_uuid):
 def api_delete_uncertain_allocation(ua_id):
     from .service import delete_uncertain_allocation
     return delete_uncertain_allocation(ua_id)
+
+
+# ── Certify held quantities → Certified Bill (draft) ─────────────
+@ua_bp.route("/<int:ua_id>/certifiable", methods=["GET"])
+@login_required
+def api_certifiable_holds(ua_id):
+    from .hold_certification import get_certifiable_holds
+    return get_certifiable_holds(ua_id)
+
+
+@ua_bp.route("/<int:ua_id>/certify", methods=["POST"])
+@login_required
+def api_certify_holds(ua_id):
+    from .hold_certification import create_certified_from_holds
+    return create_certified_from_holds(ua_id, request.get_json() or {}, _uid())

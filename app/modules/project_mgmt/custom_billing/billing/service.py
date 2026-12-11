@@ -498,7 +498,21 @@ def _build_detail_payload(bill):
         boq_items_serialized = _serialize_rows(boq_items)
     _tag_amendment_rows(bill.og_sale_order_id, items_serialized, boq_items_serialized)
 
+    # certified bill raised from an uncertified statement's holds
+    from_statements = []
+    if mode == "sale_certified_bill":
+        from app.modules.finance.accounting.posting_rules import _release_table_ready
+        if _release_table_ready():
+            from app.models.uncertainAllocation import UncertifiedHoldRelease, UncertainAllocationMaster
+            from_statements = [
+                {"id": u.id, "uaNo": u.ua_no}
+                for u in UncertainAllocationMaster.query.join(
+                    UncertifiedHoldRelease, UncertifiedHoldRelease.ua_id == UncertainAllocationMaster.id
+                ).filter(UncertifiedHoldRelease.certified_bill_id == bill.id).distinct().all()
+            ]
+
     return {
+        "fromUncertifiedStatements": from_statements,
         "id":                   bill.id,
         "erpNo":                bill.erp_no,
         "billingNo":            bill.billing_no,

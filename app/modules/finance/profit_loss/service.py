@@ -198,6 +198,20 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
         for line in ua.lines:
             overbilled += float(line.over_billing_calculation_mistake or 0) * float(line.unit_rate or 0)
 
+    # holds since certified through a bill raised from the statement are in
+    # "certified" now — take them off the hold rows so they are not shown twice
+    from app.modules.finance.accounting.posting_rules import _release_table_ready
+    if _release_table_ready():
+        field_row = {f: row for row, fields in _UA_HOLD_FIELDS.items() for f in fields}
+        rq = db.session.execute(db.text(
+            "SELECT r.hold_field, SUM(r.qty * r.rate) FROM uncertified_hold_release r "
+            "JOIN billing_master b ON b.id = r.certified_bill_id AND b.workflow_status = 'Approved' "
+            "WHERE (:p IS NULL OR b.project_code = :p) GROUP BY 1"), {"p": project_code}).all()
+        for field, amt in rq:
+            row = field_row.get(field)
+            if row:
+                holds[row] = max(holds[row] - float(amt or 0), 0.0)
+
     out = {"CRIN": certified, **holds}
     out["WIPS"] = max(claimed - certified - sum(holds.values()) - overbilled, 0.0)
     return {k: v for k, v in out.items() if v}
