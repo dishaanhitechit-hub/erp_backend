@@ -283,6 +283,17 @@ def find_blockers(key, record):
             label = b["label"].split(" — ")[0].split(" (")[0]
             found.append(f"{label} {b['doc_no']}")
 
+    if key == "uncertain_allocation":
+        # holds of this statement certified in a certified bill: sending the
+        # statement back would leave that bill releasing holds that no longer
+        # exist (hold revenue negative)
+        from app.modules.project_mgmt.custom_billing.uncertain_allocation.hold_certification import (
+            certified_bills_for,
+        )
+        for b in certified_bills_for(record.id):
+            if b["workflowStatus"] not in ("Rejected", "Cancelled", "Deleted"):
+                found.append(f"Certified Bill {b['erpNo']}")
+
     for path, fk, doc_field, label in entry.get("extra", []):
         model = _load(path)
         rows = model.query.filter(getattr(model, fk) == record.id).all()

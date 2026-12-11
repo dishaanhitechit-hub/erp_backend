@@ -332,11 +332,22 @@ def get_posting_status():
             if source_type in _NO_GL_SOURCE_TYPES():
                 pending_count = 0
             elif source_type == "grn":
-                from .perpetual_inventory_config import normalise_category, GRN_PURCHASE_CATEGORIES
-                pending_count = sum(
-                    1 for g in not_posted.all()
-                    if normalise_category(g.received_category) in GRN_PURCHASE_CATEGORIES
-                    and any((i.current_received_qty or 0) > 0 for i in g.items))
+                # only purchase receipts with a received qty carry a cost — one
+                # SQL count (no per-GRN item loading)
+                from app.models.grnMaster import GrnItem
+                from .perpetual_inventory_config import GRN_PURCHASE_CATEGORIES, GRN_TRANSFER_CATEGORIES
+                from app.models.cc_code import CCCode
+                cats = [c.lower() for c in GRN_PURCHASE_CATEGORIES]
+                if CCCode.query.filter_by(cc_code="ITRC").first():
+                    cats += [c.lower() for c in GRN_TRANSFER_CATEGORIES]   # site transfers post too
+                pending_count = (
+                    not_posted.filter(
+                        db.func.lower(db.func.replace(db.func.trim(db.func.coalesce(Model.received_category, "")),
+                                                      " ", "_")).in_(cats),
+                        db.exists().where(db.and_(GrnItem.grn_id == Model.id,
+                                                  GrnItem.current_received_qty > 0)),
+                    ).count()
+                )
             elif source_type == "gin":
                 from .perpetual_inventory_config import material_cost_on_receipt
                 pending_count = 0 if material_cost_on_receipt() else not_posted.count()

@@ -154,16 +154,40 @@ def get_posting_audit(params):
         GROUP BY g.id HAVING SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)) > 0.5
         ORDER BY g.grn_date""", **p)
     unbilled_total = round(sum(_f(r["unbilled_value"]) for r in unbilled), 2)
+    # goods sent back to the vendor before billing (GIN return: Dr GRNC)
+    returned = _f(_one(f"""
+        SELECT COALESCE(SUM(l.amount),0) FROM accounting_ledger_lines l
+        JOIN accounting_ledger a ON a.id=l.posting_id JOIN cc_codes c ON c.id=l.cc_id AND c.cc_code='GRNC'
+        WHERE {_ACTIVE} AND a.source_type='gin' AND l.dr_cr='Dr'{_proj('a', project_code)}""", **p))
     grnc = round(-cc_bal("GRNC"), 2)
-    gap = round(grnc - unbilled_total, 2)
-    checks.append(_check("grnc", "GRN Clearing equals goods received but not yet billed",
+    expected_grnc = round(unbilled_total - returned, 2)
+    gap = round(grnc - expected_grnc, 2)
+    checks.append(_check("grnc", "GRN Clearing equals goods received but not yet billed (less returns)",
                          "ok" if abs(gap) < 1 else "warn",
-                         {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total, "difference": gap}, unbilled,
+                         {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total,
+                          "returnedBeforeBilling": round(returned, 2), "difference": gap}, unbilled,
                          "A gap means bills that did not trace their GRN, or GRNs/bills missing from the ledger."))
 
     # Petty cash cycle: docket (Dr expense / Cr DCLR) → Bulk Docket → its
     # bulk_docket journal (Dr DCLR / Cr staff) → payment. DCLR must equal the
     # approved dockets not yet reimbursed through a journalised Bulk Docket.
+    # Site transfers: ITRC = sent by one project, not yet received by the other
+    itrc = round(cc_bal("ITRC"), 2)
+    has_itrc = bool(_one("SELECT 1 FROM cc_codes WHERE cc_code='ITRC'"))
+    in_transit = _rows(f"""
+        SELECT a.project_code, a.source_type, a.voucher_no, a.posting_date,
+               SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END) itrc
+        FROM accounting_ledger a JOIN accounting_ledger_lines l ON l.posting_id=a.id
+        JOIN cc_codes c ON c.id=l.cc_id AND c.cc_code='ITRC'
+        WHERE {_ACTIVE}{_proj('a', project_code)}
+        GROUP BY a.project_code, a.source_type, a.voucher_no, a.posting_date ORDER BY a.posting_date""", **p)
+    checks.append(_check("itrc", "Site transfers: material in transit between projects (ITRC)",
+                         ("ok" if abs(itrc) < 1 else "info") if has_itrc else "warn", itrc, in_transit,
+                         ("Create system CC ITRC (Inter-project Transfer Clearing) so site transfers move "
+                          "cost between projects." if not has_itrc else
+                          "Balance = sent by a project but not yet received (GRN) by the other. "
+                          "Company-wide it should clear to 0 once every transfer is received.")))
+
     dclr = round(-cc_bal("DCLR"), 2)
     expected = _f(_one(f"""
         SELECT COALESCE((SELECT SUM(dd.amount) FROM petty_cash_docket_voucher_detail dd
@@ -210,22 +234,34 @@ def get_posting_audit(params):
                                 + COALESCE(l.hold_work,0) + COALESCE(l.hold_for_full_work_not_completed,0)) * l.unit_rate),0)
             FROM uncertain_allocation_lines l JOIN uncertain_allocation_master m ON m.id=l.ua_id
             WHERE m.workflow_status='Approved'{_proj('m', project_code)}""", **p))
-        # UWIP = unbilled revenue = certified − invoiced + uncertified holds
+        # holds already certified through bills raised from statements
+        from .posting_rules import _release_table_ready
+        released = _f(_one(f"""
+            SELECT COALESCE(SUM(r.qty * r.rate),0) FROM uncertified_hold_release r
+            JOIN billing_master b ON b.id=r.certified_bill_id AND b.workflow_status='Approved'
+            WHERE 1=1{_proj('b', project_code)}""", **p)) if _release_table_ready() else 0.0
+        open_holds = holds_doc - released
+
+        # UWIP = certified − invoiced
         uwip = round(cc_bal("UWIP"), 2)
-        expected = certified - invoiced + holds_doc
-        gap = round(uwip - expected, 2)
-        checks.append(_check("uwip", "Unbilled revenue (UWIP) = certified − invoiced + uncertified holds",
+        gap = round(uwip - (certified - invoiced), 2)
+        checks.append(_check("uwip", "Unbilled revenue (UWIP) = certified − invoiced",
                              "ok" if abs(gap) < 1 else "warn",
                              {"ledgerUWIP": uwip, "certified": round(certified, 2), "invoiced": round(invoiced, 2),
-                              "uncertifiedHolds": round(holds_doc, 2), "difference": gap},
-                             hint="A gap means a certified bill, statement or invoice missing from the ledger, "
-                                  "or an invoice for more than was certified."))
-        # hold CCs are income: credit balance = recognised uncertified sale
+                              "difference": gap},
+                             hint="A gap means a certified bill or invoice missing from the ledger, or an invoice "
+                                  "for more than was certified."))
+        # UHLD (asset) and hold CCs (revenue) = holds not yet certified
+        from .revenue_policy import UNCERTIFIED_HELD_CC
+        uhld = round(cc_bal(UNCERTIFIED_HELD_CC), 2)
         holds_led = round(-sum(cc_bal(c) for c in UA_HOLD_FIELDS.values()), 2)
-        checks.append(_check("holds", "Uncertified sale (SAMD / SNBQ / SUSW / SFWN) = approved uncertified statements",
-                             "ok" if abs(holds_led - holds_doc) < 1 else "warn",
-                             {"ledgerUncertifiedSale": holds_led, "statements": round(holds_doc, 2)},
-                             hint="A gap means a statement missing from the ledger."))
+        ok = abs(uhld - open_holds) < 1 and abs(holds_led - open_holds) < 1
+        checks.append(_check("holds", "Uncertified holds: UHLD = SAMD+SNBQ+SUSW+SFWN = statements − certified",
+                             "ok" if ok else "warn",
+                             {"ledgerUHLD": uhld, "ledgerUncertifiedSale": holds_led,
+                              "statementHolds": round(holds_doc, 2), "certifiedSince": round(released, 2),
+                              "openHolds": round(open_holds, 2)},
+                             hint="A gap means a statement or a certified bill raised from it missing from the ledger."))
 
     stih = round(cc_bal("STIH"), 2)
     sl_val = _f(_one(f"""
@@ -265,6 +301,31 @@ def get_posting_audit(params):
                          "These bills were posted before their GRNs by an older historical posting. "
                          "Delete the ledger and re-post."))
 
+    # Claim → certified: a claim line can never be certified beyond its qty
+    # (otherwise the uncertified-statement difference goes negative)
+    over_cert = _rows(f"""
+        WITH c AS (SELECT b.id claim_id, b.erp_no claim_no, b.project_code, t.typ, t.sl_no, t.item_code, t.qty
+                   FROM billing_master b
+                   JOIN (SELECT billing_id, 'item' typ, sl_no, item_code, claim_qty qty FROM billing_items
+                         UNION ALL SELECT billing_id, 'boq', sl_no, item_code, claim_qty FROM billing_boq_items) t
+                     ON t.billing_id=b.id
+                   WHERE b.mode='sale_claim_bill' AND b.workflow_status='Approved'{_proj('b', project_code)}),
+             z AS (SELECT b.claim_bill_id claim_id, t.typ, t.sl_no, SUM(t.qty) qty,
+                          string_agg(DISTINCT b.erp_no, ', ') bills
+                   FROM billing_master b
+                   JOIN (SELECT billing_id, 'item' typ, sl_no, claim_qty qty FROM billing_items
+                         UNION ALL SELECT billing_id, 'boq', sl_no, claim_qty FROM billing_boq_items) t
+                     ON t.billing_id=b.id
+                   WHERE b.mode='sale_certified_bill' AND b.workflow_status NOT IN ('Rejected','Cancelled')
+                   GROUP BY 1,2,3)
+        SELECT c.project_code, c.claim_no, c.item_code, c.qty claim_qty, z.qty certified_qty, z.bills
+        FROM c JOIN z ON z.claim_id=c.claim_id AND z.typ=c.typ AND z.sl_no=c.sl_no
+        WHERE z.qty > c.qty + 0.0001 ORDER BY 1, 2""", **p)
+    checks.append(_check("over_certified", "No claim line certified beyond its claimed qty",
+                         "warn" if over_cert else "ok", len(over_cert), over_cert,
+                         "Entered before the limit existed. Reback the certified bill and reduce the qty, "
+                         "or amend the claim. New bills are blocked from exceeding the claim."))
+
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
                if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]
@@ -298,11 +359,13 @@ def get_posting_audit(params):
             LEFT JOIN group_master pg ON pg.id=c.pl_group_id
             WHERE c.cc_code = ANY(:codes) AND (NOT COALESCE(c.pl_linked,false) OR COALESCE(pg.pl_section,'') <> 'Income')""",
                           codes=list(_HOLDS.values()))
-        bad = uwip_pl + holds_bad
-        checks.append(_check("misnatured", "UWIP is a Balance-Sheet asset; hold CCs are P&L income",
+        uhld_bad = _rows("""SELECT 'UHLD' cc_code, 'missing or P&L-linked' problem
+                            WHERE NOT EXISTS (SELECT 1 FROM cc_codes WHERE cc_code='UHLD' AND NOT COALESCE(pl_linked,false))""")
+        bad = uwip_pl + holds_bad + uhld_bad
+        checks.append(_check("misnatured", "UWIP and UHLD are Balance-Sheet assets; hold CCs are P&L income",
                              "error" if bad else "ok", len(bad), bad,
-                             "CC master: UWIP → 'Also in Profit & Loss' OFF. SAMD / SNBQ / SUSW / SFWN → ON, "
-                             "P&L group Revenue › Uncertified Sale."))
+                             "CC master: UWIP and UHLD → 'Also in Profit & Loss' OFF (UHLD must exist). "
+                             "SAMD / SNBQ / SUSW / SFWN → ON, P&L group Revenue › Uncertified Sale."))
     else:
         # Unbilled-revenue / hold CCs are P&L-linked to Revenue > Uncertified Sale
         # by design (management view). Under revenue-at-invoice nothing posts to

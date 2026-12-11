@@ -132,7 +132,7 @@ def _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type):
     return Decimal(str(result or 0))
 
 
-def _line_payload(line):
+def _line_payload(line, cache=None):
     og = line.og_sale_order
     # Certified values are read live from the bill: lines saved before the
     # certified-bill fix stored 0 (the id was looked up as a claim bill).
@@ -140,7 +140,7 @@ def _line_payload(line):
     if line.billing_id and line.item_code:
         cert_amt, cert_qty = _resolve_certified(
             line.billing_id, line.item_code, line.item_type,
-            Decimal(str(line.unit_rate or 0)), {"certifiedAmount": cert_amt})
+            Decimal(str(line.unit_rate or 0)), {"certifiedAmount": cert_amt}, cache)
     claim_amt = Decimal(str(line.claim_amount or 0))
     return {
         "id":                              line.id,
@@ -472,6 +472,7 @@ def get_certified_bill_items_for_ua(billing_id):
 
         og_so = bill.og_so
 
+        pick_cache = _ClaimCertified()          # all certified totals of the claim, 2 queries
         # Build claim qty lookup from the parent claim bill so Claim Qty ≠ Certified Qty
         claim_qty_map = {}  # (item_type, item_code) -> claim_qty
         if bill.claim_bill_id:
@@ -486,8 +487,10 @@ def get_certified_bill_items_for_ua(billing_id):
 
         for item in bill.items:
             # claim_qty in a cert bill's BillingItem stores the CERTIFIED qty
-            cert_qty   = float(item.claim_qty or 0)
-            cert_amt_f = float(item.amount    or 0)
+            cert_amt_d, cert_qty_d = (pick_cache.get(bill.claim_bill_id, item.item_code, "item")
+                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
+            cert_qty   = float(cert_qty_d)
+            cert_amt_f = float(cert_amt_d)
             claim_qty  = claim_qty_map.get(("item", item.item_code), cert_qty)
             rate       = float(item.rate      or 0)
             claim_amt  = round(claim_qty * rate, 2)
@@ -510,8 +513,10 @@ def get_certified_bill_items_for_ua(billing_id):
 
         boq_items = BillingBoqItem.query.filter_by(billing_id=billing_id).order_by(BillingBoqItem.sl_no).all()
         for item in boq_items:
-            cert_qty   = float(item.claim_qty or 0)
-            cert_amt_f = float(item.amount    or 0)
+            cert_amt_d, cert_qty_d = (pick_cache.get(bill.claim_bill_id, item.item_code, "boq_item")
+                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
+            cert_qty   = float(cert_qty_d)
+            cert_amt_f = float(cert_amt_d)
             claim_qty  = claim_qty_map.get(("boq_item", item.item_code), cert_qty)
             rate       = float(item.rate      or 0)
             claim_amt  = round(claim_qty * rate, 2)
@@ -550,25 +555,89 @@ def get_certified_bill_items_for_ua(billing_id):
 # 2. CREATE
 # ══════════════════════════════════════════════════════════════════
 
-def _resolve_certified(billing_id, item_code, item_type, unit_rate, row):
+class _ClaimCertified:
+    """
+    Per-request cache of "total certified on a claim item": the first lookup
+    for a claim loads ALL its items in 2 queries, so a statement with
+    hundreds of lines costs 2 queries per claim, not one per line.
+    """
+    def __init__(self):
+        self._data = {}          # claim_id → {(item_type, item_code): (amt, qty)}
+
+    def get(self, claim_bill_id, item_code, item_type):
+        if claim_bill_id not in self._data:
+            self._data[claim_bill_id] = _claim_certified_all(claim_bill_id)
+        return self._data[claim_bill_id].get((item_type or "item", item_code),
+                                              (Decimal("0"), Decimal("0")))
+
+
+def _claim_certified_all(claim_bill_id):
+    """{(item_type, item_code): (amount, qty)} certified on a claim — see _claim_certified."""
+    from app.modules.finance.accounting.posting_rules import _release_table_ready
+    out = {}
+    for typ, ItemModel in (("item", BillingItem), ("boq_item", BillingBoqItem)):
+        q = (db.session.query(ItemModel.item_code, func.coalesce(func.sum(ItemModel.amount), 0),
+                              func.coalesce(func.sum(ItemModel.claim_qty), 0))
+             .join(BillingMaster, BillingMaster.id == ItemModel.billing_id)
+             .filter(BillingMaster.claim_bill_id == claim_bill_id,
+                     BillingMaster.mode == "sale_certified_bill",
+                     BillingMaster.workflow_status == "Approved"))
+        if _release_table_ready():
+            from app.models.uncertainAllocation import UncertifiedHoldRelease
+            q = q.filter(~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.certified_bill_id)))
+        for code, amt, qty in q.group_by(ItemModel.item_code).all():
+            out[(typ, code)] = (Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001")))
+    return out
+
+
+def _claim_certified(claim_bill_id, item_code, item_type):
+    """
+    (amount, qty) certified on a CLAIM item across all its APPROVED certified
+    bills — one claim is often certified in several bills, so the statement's
+    difference must be claim − TOTAL certified. Bills raised from statement
+    holds are left out: they certify holds, not the open part of the claim.
+    """
+    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
+    q = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
+                          func.coalesce(func.sum(ItemModel.claim_qty), 0))
+         .join(BillingMaster, BillingMaster.id == ItemModel.billing_id)
+         .filter(BillingMaster.claim_bill_id == claim_bill_id,
+                 BillingMaster.mode == "sale_certified_bill",
+                 BillingMaster.workflow_status == "Approved",
+                 ItemModel.item_code == item_code))
+    from app.modules.finance.accounting.posting_rules import _release_table_ready
+    if _release_table_ready():
+        from app.models.uncertainAllocation import UncertifiedHoldRelease
+        q = q.filter(~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.certified_bill_id)))
+    amt, qty = q.one()
+    return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
+
+
+def _claim_of(billing_id):
+    """Claim bill id behind a statement line's bill (certified → its claim)."""
+    bill = BillingMaster.query.get(billing_id) if billing_id else None
+    if not bill:
+        return None
+    return bill.claim_bill_id if bill.mode == "sale_certified_bill" else bill.id
+
+
+def _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cache=None):
     """
     (certified_amount, certified_qty) for one statement line.
 
     The line's billing_id is the bill it was picked from:
-      • a CERTIFIED bill (the usual picker) → that bill's own row for the
-        item: amount, and qty (a certified bill stores certified qty in
-        claim_qty)
+      • a CERTIFIED bill (the usual picker) → the TOTAL certified on that
+        bill's claim item, across all approved certified bills of the claim
+        (a certified bill stores certified qty in claim_qty)
       • a CLAIM bill → the approved certified bills raised against it
     Without a bill, the values sent by the screen are kept.
     """
     bill = BillingMaster.query.get(billing_id) if billing_id else None
-    if bill and item_code and bill.mode == "sale_certified_bill":
-        ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-        amt, qty = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
-                                     func.coalesce(func.sum(ItemModel.claim_qty), 0))
-                    .filter(ItemModel.billing_id == bill.id, ItemModel.item_code == item_code)
-                    .one())
-        return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
+    if bill and item_code and bill.mode == "sale_certified_bill" and bill.claim_bill_id:
+        # total certified on the claim item (all its approved certified bills)
+        if cache is not None:
+            return cache.get(bill.claim_bill_id, item_code, item_type)
+        return _claim_certified(bill.claim_bill_id, item_code, item_type)
     if bill and item_code:
         amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
     else:
@@ -620,24 +689,31 @@ def _check_justification(idx, row, claim_qty, cert_qty):
 
 def _check_lines_not_in_other_statement(lines_data, ua_id=None):
     """
-    A certified-bill line (bill + item) may be explained by ONE active
+    A claim line (claim + item) may be explained by ONE active
     uncertified statement only — its holds post to the ledger, so a second
     statement for the same line would count them twice. To change it, reback
     the existing statement and edit it.
     """
-    keys = {(row.get("billingId"), row.get("itemType") or "item", row.get("itemCode"))
+    # keyed by the CLAIM line: the statement explains claim − total certified,
+    # so two statements on bills of the same claim would explain it twice
+    keys = {(_claim_of(row.get("billingId")), row.get("itemType") or "item", row.get("itemCode"))
             for row in lines_data if row.get("billingId") and row.get("itemCode")}
+    keys = {k for k in keys if k[0]}
     if not keys:
         return
+    claim_ids = {k[0] for k in keys}
+    bill_claim = {claim_id: claim_id for claim_id in claim_ids}          # the claims themselves
+    for b in BillingMaster.query.filter(BillingMaster.claim_bill_id.in_(list(claim_ids))).all():
+        bill_claim[b.id] = b.claim_bill_id                                # their certified bills
     q = (db.session.query(UncertainAllocationLine.billing_id, UncertainAllocationLine.item_type,
                           UncertainAllocationLine.item_code, UncertainAllocationMaster.ua_no)
          .join(UncertainAllocationMaster, UncertainAllocationMaster.id == UncertainAllocationLine.ua_id)
-         .filter(UncertainAllocationLine.billing_id.in_([k[0] for k in keys]),
+         .filter(UncertainAllocationLine.billing_id.in_(list(bill_claim)),
                  UncertainAllocationMaster.workflow_status.notin_(("Rejected", "Cancelled", "Deleted"))))
     if ua_id:
         q = q.filter(UncertainAllocationMaster.id != ua_id)
     clashes = sorted({f"{code} (in {ua_no})" for bid, typ, code, ua_no in q.all()
-                      if (bid, typ or "item", code) in keys})
+                      if (bill_claim.get(bid), typ or "item", code) in keys})
     if clashes:
         raise ValueError("Already in another uncertified statement: " + ", ".join(clashes[:10])
                          + (" …" if len(clashes) > 10 else "")
@@ -674,6 +750,7 @@ def create_ua(data, user_id):
 
         total_claim = Decimal('0')
         total_cert  = Decimal('0')
+        cert_cache  = _ClaimCertified()     # 2 queries per claim, not per line
 
         for idx, row in enumerate(lines_data, start=1):
             og_so_id   = row.get("ogSaleOrderId")
@@ -691,7 +768,7 @@ def create_ua(data, user_id):
             claim_amt  = claim_qty * unit_rate
 
             # Re-compute certified from DB to stay fresh
-            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row)
+            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cert_cache)
             diff     = claim_amt - cert_amt
             _check_justification(idx, row, claim_qty, cert_qty)
 
@@ -827,8 +904,10 @@ def get_ua_details(ua_id):
             "submittedAt":     _fmt_date(ua.submitted_at),
             "approvedBy":      ua.approver.username  if ua.approver  else None,
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
-            "lines":           [_line_payload(ln) for ln in ua.lines],
+            "lines":           [_line_payload(ln, _cc) for _cc in [_ClaimCertified()] for ln in ua.lines],
         }
+        from .hold_certification import certified_bills_for
+        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
         # totals follow the (live) line values
         data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
         data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
@@ -866,6 +945,12 @@ def edit_ua(ua_id, data, user_id):
         if not lines_data:
             return res("At least one line is required", [], 400)
         _check_lines_not_in_other_statement(lines_data, ua.id)
+        from .hold_certification import certified_bills_for
+        active = [b["erpNo"] for b in certified_bills_for(ua.id)
+                  if b["workflowStatus"] not in ("Rejected", "Cancelled", "Deleted")]
+        if active:
+            return res("Holds of this statement are already certified in " + ", ".join(active)
+                       + " — reject / cancel those certified bills before editing it", [], 400)
 
         if data.get("uaDate") is not None:
             ua.ua_date = parse_date(data.get("uaDate"), "uaDate")
@@ -878,6 +963,7 @@ def edit_ua(ua_id, data, user_id):
 
         total_claim = Decimal('0')
         total_cert  = Decimal('0')
+        cert_cache  = _ClaimCertified()     # 2 queries per claim, not per line
 
         for idx, row in enumerate(lines_data, start=1):
             og_so_id   = row.get("ogSaleOrderId")
@@ -895,7 +981,7 @@ def edit_ua(ua_id, data, user_id):
             claim_amt  = claim_qty * unit_rate
 
             # Re-compute certified from DB to stay fresh
-            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row)
+            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cert_cache)
             diff     = claim_amt - cert_amt
             _check_justification(idx, row, claim_qty, cert_qty)
 
@@ -1234,8 +1320,10 @@ def get_ua_by_uuid(ua_uuid):
             "submittedAt":     _fmt_date(ua.submitted_at),
             "approvedBy":      ua.approver.username  if ua.approver  else None,
             "finalApprovedAt": _fmt_date(ua.final_approved_at),
-            "lines":           [_line_payload(ln) for ln in ua.lines],
+            "lines":           [_line_payload(ln, _cc) for _cc in [_ClaimCertified()] for ln in ua.lines],
         }
+        from .hold_certification import certified_bills_for
+        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
         # totals follow the (live) line values
         data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
         data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
