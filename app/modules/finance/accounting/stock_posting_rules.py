@@ -119,6 +119,9 @@ def post_grn_accounting(source_id):
         raise PostingError(f"GRN {source_id} not found")
 
     category = normalise_category(grn.received_category)
+    if category in GRN_TRANSFER_CATEGORIES:
+        from .perpetual_inventory_config import material_cost_on_receipt as _mcr
+        return _grn_site_transfer_in(grn) if _mcr() else (None, [])
     if category not in GRN_PURCHASE_CATEGORIES:
         return None, []
 
@@ -255,15 +258,19 @@ def post_gin_accounting(source_id):
     # changes money: it reverses that cost (handled by the legacy branch).
     perpetual = is_perpetual_active(gin.gin_date) and not material_cost_on_receipt()
 
-    # Site transfers and customer returns have no GL impact in either mode
-    if category in GIN_STOCK_TRANSFER_CATEGORIES or category in GIN_CUSTOMER_RETURN_CATEGORIES:
+    if not perpetual:
+        # Cost on receipt — an issue only moves quantity, except:
+        if category == "Return_to_Vendor":
+            return _gin_return_before_billing(gin)
+        if category in GIN_STOCK_TRANSFER_CATEGORIES:
+            return _gin_site_transfer_out(gin)
+        # Chargeable to vendor (recovered through a Debit Note / bill
+        # deduction), consumption, returnable / loan, customer return:
+        # no GL — the cost was booked at receipt.
         return None, []
 
-    # Cost on receipt: an issue only moves quantity. A return / chargeable
-    # issue to a vendor is settled in money by the vendor's Debit Note
-    # (Dr Vendor / Cr cost + GST input reversal); posting the GIN as well
-    # would reduce the payable and the cost twice.
-    if not perpetual:
+    # Perpetual: site transfers and customer returns have no GL impact
+    if category in GIN_STOCK_TRANSFER_CATEGORIES or category in GIN_CUSTOMER_RETURN_CATEGORIES:
         return None, []
 
     # Batch-load OrderItems for PO-based lines
@@ -457,6 +464,195 @@ def post_gin_accounting(source_id):
         "remarks": None,
     }
     return header, lines
+
+
+# ─────────────────────────────────────────────────────────────────
+# Cost-on-receipt adjustments: vendor returns before billing and
+# inter-project site transfers
+# ─────────────────────────────────────────────────────────────────
+
+ITRC_CC_CODE = "ITRC"   # Inter-project Transfer Clearing (system, BS)
+
+
+def _cc(code):
+    cc_id, cc_code = _resolve_cc_id(code)
+    return cc_id, cc_code
+
+
+def _line(cc_id, cc_code, dr_cr, amount, project_code, narration, source_line_id=None):
+    return {"account_type": "CC", "cc_id": cc_id, "dr_cr": dr_cr, "amount": amount,
+            "project_code": project_code, "cost_centre_code": cc_code,
+            "source_line_id": source_line_id, "narration": narration}
+
+
+def _header(doc_date, doc_no, project_code):
+    return {"posting_date": doc_date, "voucher_no": doc_no, "project_code": project_code, "remarks": None}
+
+
+def _gin_return_before_billing(gin):
+    """
+    Return to Vendor. The GRN already booked the cost (Dr cost / Cr GRNC).
+    For the qty the vendor has NOT billed — received − billed − earlier
+    returns of the same order item — reverse that accrual at the order rate:
+        Dr GRNC / Cr item cost CC
+    Qty returned after billing posts nothing: the vendor's Debit Note
+    (Dr Vendor / Cr cost + GST) reduces it, so it is never reduced twice.
+    """
+    from app.extensions import db
+    from sqlalchemy import func
+    from app.models.grnMaster import GrnMaster, GrnItem
+    from app.models.ginMaster import GinMaster, GinItem
+    from app.models.brbMaster import BrbMaster, BrbItem
+    from app.models.purchaseBill import PurchaseBillMaster
+
+    oi_ids = [i.order_item_id for i in gin.items if i.order_item_id and _d(i.issue_qty) > 0]
+    if not oi_ids:
+        return None, []
+    oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()}
+
+    received = dict(db.session.query(GrnItem.order_item_id, func.sum(GrnItem.current_received_qty))
+                    .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
+                    .filter(GrnItem.order_item_id.in_(oi_ids), GrnMaster.workflow_status == "Approved")
+                    .group_by(GrnItem.order_item_id).all())
+    billed = dict(db.session.query(GrnItem.order_item_id, func.sum(BrbItem.billing_qty))
+                  .join(BrbItem, BrbItem.grn_item_id == GrnItem.id)
+                  .join(BrbMaster, BrbMaster.id == BrbItem.brb_id)
+                  .join(PurchaseBillMaster, PurchaseBillMaster.brr_id == BrbMaster.brr_id)
+                  .filter(GrnItem.order_item_id.in_(oi_ids), BrbMaster.workflow_status == "Approved",
+                          PurchaseBillMaster.workflow_status == "Approved")
+                  .group_by(GrnItem.order_item_id).all())
+    earlier = dict(db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty))
+                   .join(GinMaster, GinMaster.id == GinItem.gin_id)
+                   .filter(GinItem.order_item_id.in_(oi_ids), GinMaster.id != gin.id,
+                           GinMaster.issue_category == "Return_to_Vendor",
+                           GinMaster.workflow_status == "Approved",
+                           (GinMaster.gin_date < gin.gin_date)
+                           | ((GinMaster.gin_date == gin.gin_date) & (GinMaster.id < gin.id)))
+                   .group_by(GinItem.order_item_id).all())
+
+    grnc_id, grnc_code = _cc(GRNC_CC_CODE)
+    if grnc_id is None:
+        return None, []
+    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values() if o.item_code})
+    lines, total = [], Decimal("0")
+    left = {oid: max(_d(received.get(oid)) - _d(billed.get(oid)) - _d(earlier.get(oid)), Decimal("0"))
+            for oid in oi_ids}
+    for it in gin.items:
+        oi = oi_map.get(it.order_item_id)
+        if not oi:
+            continue
+        qty = min(_d(it.issue_qty), left.get(oi.id, Decimal("0")))
+        if qty <= 0:
+            continue
+        left[oi.id] -= qty
+        amt = (qty * _d(oi.rate)).quantize(Decimal("0.01"))
+        if amt <= 0:
+            continue
+        cc_id, cc_code = _item_cc(oi.item_code, cc_map)
+        lines.append(_line(cc_id, cc_code, "Cr", amt, gin.project_code,
+                           f"Returned to vendor before billing: {oi.item_code} qty={qty}", it.id))
+        total += amt
+    if total <= 0:
+        return None, []
+    lines.append(_line(grnc_id, grnc_code, "Dr", total, gin.project_code,
+                       f"Unbilled receipt returned: GIN {gin.gin_no}"))
+    return _header(gin.gin_date, gin.gin_no, gin.project_code), lines
+
+
+def _gin_site_transfer_out(gin):
+    """
+    Site transfer, SENDING project (the GIN's project): the material's cost
+    leaves this project —  Dr ITRC / Cr item cost CC  — at its issued stock
+    value. The receiving GRN books the same value into its project.
+    """
+    from app.models.stockLedger import StockLedger
+    itrc_id, itrc_code = _cc(ITRC_CC_CODE)
+    if itrc_id is None:
+        return None, []
+    values = {sl.source_line_id: abs(_d(sl.amount)) for sl in StockLedger.query.filter_by(
+        source_type="gin", source_id=gin.id, is_reversal=False).all()}
+    oi_ids = [i.order_item_id for i in gin.items if i.order_item_id]
+    oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
+    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values() if o.item_code})
+    lines, total = [], Decimal("0")
+    for it in gin.items:
+        qty = _d(it.issue_qty)
+        if qty <= 0:
+            continue
+        oi = oi_map.get(it.order_item_id)
+        amt = values.get(it.id)
+        if amt is None:      # no stock-out entry yet → order rate
+            amt = (qty * _d(oi.rate if oi else it.rate)).quantize(Decimal("0.01"))
+        amt = Decimal(amt).quantize(Decimal("0.01"))
+        if amt <= 0:
+            continue
+        code = oi.item_code if oi else None
+        cc_id, cc_code = _item_cc(code, cc_map)
+        lines.append(_line(cc_id, cc_code, "Cr", amt, gin.project_code,
+                           f"Transferred out to another site: {code or ''} qty={qty}", it.id))
+        total += amt
+    if total <= 0:
+        return None, []
+    lines.append(_line(itrc_id, itrc_code, "Dr", total, gin.project_code,
+                       f"Site transfer out (in transit): GIN {gin.gin_no}"))
+    return _header(gin.gin_date, gin.gin_no, gin.project_code), lines
+
+
+def _grn_site_transfer_in(grn):
+    """
+    Site transfer, RECEIVING project (the GRN's project): the material's cost
+    arrives —  Dr item cost CC / Cr ITRC  — valued like the sending GIN
+    (actual issued value per order item ÷ issued qty), else the order rate,
+    so ITRC nets to zero once both sides are posted.
+    """
+    from app.extensions import db
+    from sqlalchemy import func
+    from app.models.ginMaster import GinMaster, GinItem
+    from app.models.stockLedger import StockLedger
+    itrc_id, itrc_code = _cc(ITRC_CC_CODE)
+    if itrc_id is None:
+        return None, []
+    oi_ids = [i.order_item_id for i in grn.items if i.order_item_id]
+    oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
+    # transfer rate per order item = Σ issued value ÷ Σ issued qty (sending GINs)
+    rates = {}
+    if oi_ids:
+        rows = (db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty),
+                                 func.sum(func.abs(StockLedger.amount)))
+                .join(GinMaster, GinMaster.id == GinItem.gin_id)
+                .outerjoin(StockLedger, (StockLedger.source_type == "gin")
+                           & (StockLedger.source_id == GinMaster.id)
+                           & (StockLedger.source_line_id == GinItem.id)
+                           & (StockLedger.is_reversal.is_(False)))
+                .filter(GinItem.order_item_id.in_(oi_ids),
+                        GinMaster.issue_category.in_(list(GIN_STOCK_TRANSFER_CATEGORIES)),
+                        GinMaster.workflow_status == "Approved")
+                .group_by(GinItem.order_item_id).all())
+        for oid, qty, val in rows:
+            if _d(qty) > 0 and _d(val) > 0:
+                rates[oid] = _d(val) / _d(qty)
+    cc_map = _build_item_cc_map({(i.item_code or (oi_map[i.order_item_id].item_code
+                                  if i.order_item_id in oi_map else None)) for i in grn.items} - {None})
+    lines, total = [], Decimal("0")
+    for it in grn.items:
+        qty = _d(it.current_received_qty)
+        if qty <= 0:
+            continue
+        oi = oi_map.get(it.order_item_id)
+        rate = rates.get(it.order_item_id) or (_d(oi.rate) if oi else Decimal("0"))
+        amt = (qty * rate).quantize(Decimal("0.01"))
+        if amt <= 0:
+            continue
+        code = it.item_code or (oi.item_code if oi else None)
+        cc_id, cc_code = _item_cc(code, cc_map)
+        lines.append(_line(cc_id, cc_code, "Dr", amt, grn.project_code,
+                           f"Received from another site: {code or ''} qty={qty}", it.id))
+        total += amt
+    if total <= 0:
+        return None, []
+    lines.append(_line(itrc_id, itrc_code, "Cr", total, grn.project_code,
+                       f"Site transfer in: GRN {grn.grn_no}"))
+    return _header(grn.grn_date, grn.grn_no, grn.project_code), lines
 
 
 # ─────────────────────────────────────────────────────────────────

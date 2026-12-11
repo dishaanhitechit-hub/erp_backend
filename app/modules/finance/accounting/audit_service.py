@@ -154,16 +154,40 @@ def get_posting_audit(params):
         GROUP BY g.id HAVING SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)) > 0.5
         ORDER BY g.grn_date""", **p)
     unbilled_total = round(sum(_f(r["unbilled_value"]) for r in unbilled), 2)
+    # goods sent back to the vendor before billing (GIN return: Dr GRNC)
+    returned = _f(_one(f"""
+        SELECT COALESCE(SUM(l.amount),0) FROM accounting_ledger_lines l
+        JOIN accounting_ledger a ON a.id=l.posting_id JOIN cc_codes c ON c.id=l.cc_id AND c.cc_code='GRNC'
+        WHERE {_ACTIVE} AND a.source_type='gin' AND l.dr_cr='Dr'{_proj('a', project_code)}""", **p))
     grnc = round(-cc_bal("GRNC"), 2)
-    gap = round(grnc - unbilled_total, 2)
-    checks.append(_check("grnc", "GRN Clearing equals goods received but not yet billed",
+    expected_grnc = round(unbilled_total - returned, 2)
+    gap = round(grnc - expected_grnc, 2)
+    checks.append(_check("grnc", "GRN Clearing equals goods received but not yet billed (less returns)",
                          "ok" if abs(gap) < 1 else "warn",
-                         {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total, "difference": gap}, unbilled,
+                         {"ledgerGRNC": grnc, "unbilledGRNs": unbilled_total,
+                          "returnedBeforeBilling": round(returned, 2), "difference": gap}, unbilled,
                          "A gap means bills that did not trace their GRN, or GRNs/bills missing from the ledger."))
 
     # Petty cash cycle: docket (Dr expense / Cr DCLR) → Bulk Docket → its
     # bulk_docket journal (Dr DCLR / Cr staff) → payment. DCLR must equal the
     # approved dockets not yet reimbursed through a journalised Bulk Docket.
+    # Site transfers: ITRC = sent by one project, not yet received by the other
+    itrc = round(cc_bal("ITRC"), 2)
+    has_itrc = bool(_one("SELECT 1 FROM cc_codes WHERE cc_code='ITRC'"))
+    in_transit = _rows(f"""
+        SELECT a.project_code, a.source_type, a.voucher_no, a.posting_date,
+               SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END) itrc
+        FROM accounting_ledger a JOIN accounting_ledger_lines l ON l.posting_id=a.id
+        JOIN cc_codes c ON c.id=l.cc_id AND c.cc_code='ITRC'
+        WHERE {_ACTIVE}{_proj('a', project_code)}
+        GROUP BY a.project_code, a.source_type, a.voucher_no, a.posting_date ORDER BY a.posting_date""", **p)
+    checks.append(_check("itrc", "Site transfers: material in transit between projects (ITRC)",
+                         ("ok" if abs(itrc) < 1 else "info") if has_itrc else "warn", itrc, in_transit,
+                         ("Create system CC ITRC (Inter-project Transfer Clearing) so site transfers move "
+                          "cost between projects." if not has_itrc else
+                          "Balance = sent by a project but not yet received (GRN) by the other. "
+                          "Company-wide it should clear to 0 once every transfer is received.")))
+
     dclr = round(-cc_bal("DCLR"), 2)
     expected = _f(_one(f"""
         SELECT COALESCE((SELECT SUM(dd.amount) FROM petty_cash_docket_voucher_detail dd

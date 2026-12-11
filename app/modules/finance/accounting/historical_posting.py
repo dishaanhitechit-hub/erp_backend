@@ -335,8 +335,11 @@ def get_posting_status():
                 # only purchase receipts with a received qty carry a cost — one
                 # SQL count (no per-GRN item loading)
                 from app.models.grnMaster import GrnItem
-                from .perpetual_inventory_config import GRN_PURCHASE_CATEGORIES
+                from .perpetual_inventory_config import GRN_PURCHASE_CATEGORIES, GRN_TRANSFER_CATEGORIES
+                from app.models.cc_code import CCCode
                 cats = [c.lower() for c in GRN_PURCHASE_CATEGORIES]
+                if CCCode.query.filter_by(cc_code="ITRC").first():
+                    cats += [c.lower() for c in GRN_TRANSFER_CATEGORIES]   # site transfers post too
                 pending_count = (
                     not_posted.filter(
                         db.func.lower(db.func.replace(db.func.trim(db.func.coalesce(Model.received_category, "")),
