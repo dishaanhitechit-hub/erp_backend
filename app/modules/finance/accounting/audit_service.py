@@ -270,10 +270,11 @@ def get_posting_audit(params):
     counted = round(sum(_f(r["value"]) for r in items), 2)
     if closing_stock_active():
         status = "ok" if abs(stih) < 1 else "warn"
-        hint = ("Cost on receipt: material still at site is valued from the stock ledger and counted as "
-                "Closing Stock in the P&L and Balance Sheet (items charged to Balance Sheet CCs excluded). "
-                "STIH must stay 0 — a balance there would count the stock twice. Stock is only as right as "
-                "the GINs: material used but never issued on a GIN still shows as stock.")
+        hint = ("Cost on receipt: material still at site is valued from the stock ledger and shown on "
+                "Stock in Hand (STIH) in the Balance Sheet, and as Opening / Closing Stock in the P&L "
+                "(fixed-asset items excluded). Nothing is posted to STIH, so its LEDGER balance must stay 0 — "
+                "a posting there would count the stock twice. Stock is only as right as the GINs: material "
+                "used but never issued on a GIN still shows as stock.")
     else:
         status, hint = "info", "Perpetual: STIH must equal the stock ledger value."
     top = sorted(items, key=lambda r: -r["value"])[:200]

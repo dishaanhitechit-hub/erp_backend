@@ -173,7 +173,14 @@ def get_balance_sheet(args):
         if closing_stock_active():
             stock = stock_total(to_date, project_code)
             if stock:
-                A["B1"].append(("STOCK", "Closing stock — material at site (stock ledger)", stock))
+                # shown on Stock in Hand (STIH), added to its ledger balance (0 normally)
+                idx = next((k for k, it in enumerate(A["B1"]) if it[0] == "STIH"), None)
+                if idx is None:
+                    stih = CCCode.query.filter_by(cc_code="STIH").first()
+                    A["B1"].append(("STIH", stih.cc_name if stih else "Stock in Hand", stock))
+                else:
+                    code, label, val = A["B1"][idx]
+                    A["B1"][idx] = (code, label, val + stock)
                 pl_net -= stock
 
         # Vendors / customers

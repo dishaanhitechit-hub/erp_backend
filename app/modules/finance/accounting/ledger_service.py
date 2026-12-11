@@ -16,6 +16,7 @@ from app.models.cc_code import CCCode
 from app.models.category_group import GroupMaster, SubGroupMaster
 from app.models.vendor import Vendor
 from app.models.bankCash import BankCash
+from .perpetual_inventory_config import SIH_CC_CODE as SIH_CC
 
 
 def _parse_date(s):
@@ -1268,22 +1269,25 @@ def get_balance_sheet_report(params):
         }
 
     if closing_stock:
-        # under the stock group (STIH's group / sub-group, else one named stock/inventory)
-        stih = next((cc for cc in bs_ccs if cc.cc_code == "STIH"), None)
-        if stih and stih.group_id in bs_groups_map:
-            st_grp, st_sg = stih.group_id, stih.sub_group_id
-        else:
-            st_sg_obj = next((sg for sg in all_sgs if any(k in (sg.sub_group_name or "").lower()
-                              for k in ("stock", "inventor"))), None)
-            st_grp = st_sg_obj.group_id if st_sg_obj else next(
+        # Stock in Hand (STIH): its ledger balance (0 under cost on receipt)
+        # plus the material still at site, valued from the stock ledger
+        stih_row = None
+        for sgs in asset_by_group.values():
+            for rows in sgs.values():
+                stih_row = next((r for r in rows if r.get("ccCode") == SIH_CC), stih_row)
+        if stih_row is None:
+            stih = CCCode.query.filter_by(cc_code=SIH_CC).first()
+            stih_row = {"type": "account", "ccId": stih.id if stih else "stock_close",
+                        "ccCode": SIH_CC, "ccName": stih.cc_name if stih else "Stock in Hand",
+                        "debit": 0.0, "credit": 0.0, "net": 0.0}
+            if not stih:
+                stih_row["_reconType"] = "STOCK"
+            grp_id = stih.group_id if stih and stih.group_id in bs_groups_map else next(
                 (g.id for g in bs_groups if "current asset" in (g.group_name or "").lower()), None)
-            st_sg = st_sg_obj.id if st_sg_obj else None
-        asset_by_group.setdefault(st_grp, {}).setdefault(st_sg, []).append({
-            "type": "account", "ccId": "stock_close", "ccCode": "STOCK",
-            "ccName": "Closing Stock — material at site (stock ledger)",
-            "debit": float(closing_stock), "credit": 0.0, "net": float(closing_stock),
-            "_reconType": "STOCK",
-        })
+            asset_by_group.setdefault(grp_id, {}).setdefault(stih.sub_group_id if stih else None, []).append(stih_row)
+        stih_row["debit"] = float(_d(stih_row["debit"]) + closing_stock)
+        stih_row["net"] = float(_d(stih_row["net"]) + closing_stock)
+        stih_row["closingStock"] = float(closing_stock)
         total_assets += closing_stock
 
     # Build group trees now that all groups, bank/cash and P&L are in the buckets
@@ -1420,6 +1424,23 @@ def get_reconciliation(params):
 
         label = SOURCE_TYPE_LABELS.get(src_type, src_type or "Other")
         by_source.setdefault(label, []).append(entry)
+
+    if account_type == "CC":
+        # STIH shows the material at site (closing stock) on top of its ledger
+        from .closing_stock import closing_stock_active, stock_items
+        cc_obj = CCCode.query.get(account_id)
+        if cc_obj and cc_obj.cc_code == SIH_CC and closing_stock_active():
+            st = []
+            for it in stock_items(to_date, project_code):
+                v = float(it["value"])
+                total_dr += _d(v)
+                st.append({"date": _fmt_date(to_date), "voucherNo": it["itemCode"], "sourceId": None,
+                           "projectCode": it["projectCode"], "drCr": "Dr", "debit": v, "credit": 0.0,
+                           "narration": f'Closing stock: {it["description"] or ""} — qty {it["qty"]:g} at site'
+                                        + (f' (location {it["locationId"]})' if it.get("locationId") else ""),
+                           "link": None, "isCancelled": False, "cancelLabel": None})
+            if st:
+                by_source["Closing stock (material at site)"] = st
 
     if account_type == "PL":
         # the stock adjustment inside the P&L A/c (see closing_stock.py)
