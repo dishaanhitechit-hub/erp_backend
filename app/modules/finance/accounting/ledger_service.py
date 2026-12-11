@@ -1427,7 +1427,7 @@ def get_reconciliation(params):
 
     if account_type == "CC":
         # STIH shows the material at site (closing stock) on top of its ledger
-        from .closing_stock import closing_stock_active, stock_items
+        from .closing_stock import closing_stock_active, stock_items, stock_narration
         cc_obj = CCCode.query.get(account_id)
         if cc_obj and cc_obj.cc_code == SIH_CC and closing_stock_active():
             st = []
@@ -1436,8 +1436,7 @@ def get_reconciliation(params):
                 total_dr += _d(v)
                 st.append({"date": _fmt_date(to_date), "voucherNo": it["itemCode"], "sourceId": None,
                            "projectCode": it["projectCode"], "drCr": "Dr", "debit": v, "credit": 0.0,
-                           "narration": f'Closing stock: {it["description"] or ""} — qty {it["qty"]:g} at site'
-                                        + (f' (location {it["locationId"]})' if it.get("locationId") else ""),
+                           "narration": stock_narration("Closing stock", it),
                            "link": None, "isCancelled": False, "cancelLabel": None})
             if st:
                 by_source["Closing stock (material at site)"] = st
@@ -1503,7 +1502,7 @@ def get_reconciliation(params):
 
 def _stock_reconciliation(part, from_date, to_date, project_code):
     """Item-wise make-up of the Opening / Closing Stock rows."""
-    from .closing_stock import stock_items, opening_date
+    from .closing_stock import stock_items, opening_date, stock_narration
     if part not in ("open", "close", "stock_open", "stock_close"):
         return {"message": f"Unknown stock row: {part}", "data": []}, 400
     is_open = part.endswith("open")
@@ -1518,7 +1517,7 @@ def _stock_reconciliation(part, from_date, to_date, project_code):
             "date": _fmt_date(as_of), "voucherNo": it["itemCode"], "sourceId": None,
             "projectCode": it["projectCode"], "drCr": side,
             "debit": v if side == "Dr" else 0.0, "credit": v if side == "Cr" else 0.0,
-            "narration": f'{it["description"] or ""} — qty {it["qty"]:g} on hand',
+            "narration": stock_narration("Opening stock" if is_open else "Closing stock", it),
             "link": None, "isCancelled": False, "cancelLabel": None,
         })
     groups = [{"sourceType": k, "entries": e, "count": len(e),

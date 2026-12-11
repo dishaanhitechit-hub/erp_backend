@@ -56,14 +56,22 @@ def _on_hand(as_of, project_code):
 
 
 def _item_cost_cc(item_codes):
-    """{item_code: (cc_id, cc_code, cc_name, is_pl)}; items with no CC → DRMC."""
+    """
+    One query for the items + one for their CCs:
+    ({item_code: (cc_id, cc_code, cc_name, is_pl)}, drmc, {item_code: (item_name, unit)}).
+    Items with no CC → DRMC.
+    """
     from app.models.item import Item
+    from app.models.unit import Unit
     from app.models.cc_code import CCCode
     from app.models.category_group import GroupMaster
-    pairs = {}
+    pairs, names = {}, {}
     if item_codes:
-        pairs = dict(db.session.query(Item.item_code, Item.cc_code_id)
-                     .filter(Item.item_code.in_(list(item_codes))).all())
+        for code, cc_id, name, unit in (db.session.query(Item.item_code, Item.cc_code_id, Item.item_name, Unit.unit_name)
+                                        .outerjoin(Unit, Unit.id == Item.unit_id)
+                                        .filter(Item.item_code.in_(list(item_codes))).all()):
+            pairs[code] = cc_id
+            names[code] = (name, unit)
     cc_ids = {v for v in pairs.values() if v}
     ccs = (db.session.query(CCCode, GroupMaster.head_under)
            .outerjoin(GroupMaster, GroupMaster.id == CCCode.group_id)
@@ -71,7 +79,7 @@ def _item_cost_cc(item_codes):
     info = {cc.id: (cc.id, cc.cc_code, cc.cc_name,
                     bool(cc.pl_linked) or head == "Profit & Loss") for cc, head in ccs}
     drmc = next((v for v in info.values() if v[1] == "DRMC"), (None, "DRMC", "Material", True))
-    return {code: info.get(pairs.get(code), drmc) for code in item_codes}, drmc
+    return {code: info.get(pairs.get(code), drmc) for code in item_codes}, drmc, names
 
 
 def stock_items(as_of, project_code=None):
@@ -82,18 +90,27 @@ def stock_items(as_of, project_code=None):
     are fixed assets, tracked in P&M Inventory.
     """
     rows = _on_hand(as_of, project_code)
-    cc_of, drmc = _item_cost_cc({r.item_code for r in rows if r.item_code})
+    cc_of, drmc, names = _item_cost_cc({r.item_code for r in rows if r.item_code})
     out = []
     for r in rows:
         cc = cc_of.get(r.item_code, drmc)
         val = Decimal(str(r.running_value or 0))
         if not cc[3] or val <= 0:
             continue
+        name, unit = names.get(r.item_code, (None, None))
         out.append({"itemId": getattr(r, "item_id", None), "locationId": getattr(r, "location_id", None),
-                    "itemCode": r.item_code, "description": r.item_description,
+                    "itemCode": r.item_code, "itemName": name or r.item_description, "unit": unit,
+                    "description": r.item_description,
                     "projectCode": r.project_code, "qty": float(r.running_qty or 0),
                     "value": val, "ccId": cc[0], "ccCode": cc[1], "ccName": cc[2]})
     return out
+
+
+def stock_narration(label, it):
+    """'Closing stock: CEM001 — Cement OPC 53 · 120 Bag at site (location L1)'"""
+    qty = f'{it["qty"]:g}' + (f' {it["unit"]}' if it.get("unit") else "")
+    loc = f' (location {it["locationId"]})' if it.get("locationId") else ""
+    return f'{label}: {it["itemCode"] or "—"} — {it.get("itemName") or "item"} · {qty} at site{loc}'
 
 
 def stock_by_cc(as_of, project_code=None):

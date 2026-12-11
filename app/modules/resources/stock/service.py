@@ -416,21 +416,15 @@ def get_stock_item_detail(project_code, item_code=None, is_asset=False, search=N
 def _stock_in_hand(project_code, as_of_date):
     """
     Stock in hand from the shared valuation (accounting/closing_stock.py) —
-    the same figure the Balance Sheet shows as Closing Stock. Returns
-    (groups by CC, item master map) ready for the screens.
+    the same figure the Balance Sheet shows on STIH. Item name and unit come
+    with it (one batched lookup), so no further queries are needed.
     """
     from app.modules.finance.accounting.closing_stock import stock_items
-    items = stock_items(as_of_date, project_code)
-    codes = list({r["itemCode"] for r in items if r["itemCode"]})
-    item_map = {}
-    if codes:
-        for i in db.session.query(Item).options(joinedload(Item.unit)).filter(Item.item_code.in_(codes)).all():
-            item_map[i.item_code] = i
-    return items, item_map
+    return stock_items(as_of_date, project_code)
 
 
 def get_stock_ledger_summary(project_code, as_of_date=None):
-    items, item_map = _stock_in_hand(project_code, as_of_date)
+    items = _stock_in_hand(project_code, as_of_date)
     if not items:
         return res("Stock ledger summary fetched", [], 200)
 
@@ -439,13 +433,12 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
         rq, rv = Decimal(str(r["qty"])), r["value"]
         g = groups.setdefault(r["ccCode"], {"ccCode": r["ccCode"], "ccName": r["ccName"],
                                             "totalValue": Decimal("0"), "items": []})
-        master = item_map.get(r["itemCode"])
         g["totalValue"] += rv
         g["items"].append({
             "itemId": r["itemId"],
             "itemCode": r["itemCode"],
-            "itemName": master.item_name if master else r["description"],
-            "unit": master.unit.unit_name if master and master.unit else None,
+            "itemName": r["itemName"],
+            "unit": r["unit"],
             "locationId": r["locationId"],
             "closingQty": float(rq),
             "wacRate": float((rv / rq).quantize(Decimal("0.01"))) if rq > 0 else 0.0,
@@ -654,7 +647,7 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
         )
 
     # Same valuation as the Balance Sheet's Closing Stock
-    items, item_map = _stock_in_hand(project_code, closing_date)
+    items = _stock_in_hand(project_code, closing_date)
 
     # Create master
     master = ClosingStockMaster(
@@ -675,13 +668,12 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
         rq, rv = Decimal(str(r["qty"])), r["value"]
         if rq <= 0:
             continue
-        m = item_map.get(r["itemCode"])
         db.session.add(ClosingStockItem(
             closing_stock_id=master.id,
             item_id=r["itemId"],
             item_code=r["itemCode"],
-            item_name=m.item_name if m else r["description"],
-            unit=m.unit.unit_name if m and m.unit else None,
+            item_name=r["itemName"],
+            unit=r["unit"],
             cc_code=r["ccCode"],
             cc_name=r["ccName"],
             location_id=r["locationId"],
