@@ -277,6 +277,31 @@ def get_posting_audit(params):
                          "These bills were posted before their GRNs by an older historical posting. "
                          "Delete the ledger and re-post."))
 
+    # Claim → certified: a claim line can never be certified beyond its qty
+    # (otherwise the uncertified-statement difference goes negative)
+    over_cert = _rows(f"""
+        WITH c AS (SELECT b.id claim_id, b.erp_no claim_no, b.project_code, t.typ, t.sl_no, t.item_code, t.qty
+                   FROM billing_master b
+                   JOIN (SELECT billing_id, 'item' typ, sl_no, item_code, claim_qty qty FROM billing_items
+                         UNION ALL SELECT billing_id, 'boq', sl_no, item_code, claim_qty FROM billing_boq_items) t
+                     ON t.billing_id=b.id
+                   WHERE b.mode='sale_claim_bill' AND b.workflow_status='Approved'{_proj('b', project_code)}),
+             z AS (SELECT b.claim_bill_id claim_id, t.typ, t.sl_no, SUM(t.qty) qty,
+                          string_agg(DISTINCT b.erp_no, ', ') bills
+                   FROM billing_master b
+                   JOIN (SELECT billing_id, 'item' typ, sl_no, claim_qty qty FROM billing_items
+                         UNION ALL SELECT billing_id, 'boq', sl_no, claim_qty FROM billing_boq_items) t
+                     ON t.billing_id=b.id
+                   WHERE b.mode='sale_certified_bill' AND b.workflow_status NOT IN ('Rejected','Cancelled')
+                   GROUP BY 1,2,3)
+        SELECT c.project_code, c.claim_no, c.item_code, c.qty claim_qty, z.qty certified_qty, z.bills
+        FROM c JOIN z ON z.claim_id=c.claim_id AND z.typ=c.typ AND z.sl_no=c.sl_no
+        WHERE z.qty > c.qty + 0.0001 ORDER BY 1, 2""", **p)
+    checks.append(_check("over_certified", "No claim line certified beyond its claimed qty",
+                         "warn" if over_cert else "ok", len(over_cert), over_cert,
+                         "Entered before the limit existed. Reback the certified bill and reduce the qty, "
+                         "or amend the claim. New bills are blocked from exceeding the claim."))
+
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
                if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]

@@ -120,6 +120,7 @@ def get_certifiable_holds(ua_id):
 def create_certified_from_holds(ua_id, data, user_id):
     from app.modules.project_mgmt.custom_billing.billing.service import (
         generate_billing_no, _assert_erp_no_unique, _get_pre_certified, _module_for,
+        check_certified_within_claim,
     )
     from app.modules.work_flow import is_creator
     try:
@@ -170,6 +171,17 @@ def create_certified_from_holds(ua_id, data, user_id):
             if not claim or claim.workflow_status != "Approved":
                 return res("The claim bill behind these holds is not approved", [], 400)
             src = rows[0][3]
+            # never certify more than the claim (counts every non-rejected bill)
+            src_sl = {("item", i.item_code): i.sl_no for i in src.items}
+            src_sl.update({("boq_item", i.item_code): i.sl_no
+                           for i in BillingBoqItem.query.filter_by(billing_id=src.id).all()})
+            this_rows = defaultdict(Decimal)
+            for ln, field, qty, _s in rows:
+                typ = ln.item_type or "item"
+                sl = src_sl.get((typ, ln.item_code))
+                this_rows[("boq" if typ == "boq_item" else "item", sl)] += qty
+            check_certified_within_claim(claim.id, dict(this_rows))
+
             erp_no = generate_billing_no(mode)
             _assert_erp_no_unique(erp_no)
             pre_cert = _get_pre_certified(claim.og_sale_order_erp_no, ua.project_code, mode)

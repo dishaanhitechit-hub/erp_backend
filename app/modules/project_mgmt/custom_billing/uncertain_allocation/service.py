@@ -486,8 +486,10 @@ def get_certified_bill_items_for_ua(billing_id):
 
         for item in bill.items:
             # claim_qty in a cert bill's BillingItem stores the CERTIFIED qty
-            cert_qty   = float(item.claim_qty or 0)
-            cert_amt_f = float(item.amount    or 0)
+            cert_amt_d, cert_qty_d = (_claim_certified(bill.claim_bill_id, item.item_code, "item")
+                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
+            cert_qty   = float(cert_qty_d)
+            cert_amt_f = float(cert_amt_d)
             claim_qty  = claim_qty_map.get(("item", item.item_code), cert_qty)
             rate       = float(item.rate      or 0)
             claim_amt  = round(claim_qty * rate, 2)
@@ -510,8 +512,10 @@ def get_certified_bill_items_for_ua(billing_id):
 
         boq_items = BillingBoqItem.query.filter_by(billing_id=billing_id).order_by(BillingBoqItem.sl_no).all()
         for item in boq_items:
-            cert_qty   = float(item.claim_qty or 0)
-            cert_amt_f = float(item.amount    or 0)
+            cert_amt_d, cert_qty_d = (_claim_certified(bill.claim_bill_id, item.item_code, "boq_item")
+                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
+            cert_qty   = float(cert_qty_d)
+            cert_amt_f = float(cert_amt_d)
             claim_qty  = claim_qty_map.get(("boq_item", item.item_code), cert_qty)
             rate       = float(item.rate      or 0)
             claim_amt  = round(claim_qty * rate, 2)
@@ -550,25 +554,52 @@ def get_certified_bill_items_for_ua(billing_id):
 # 2. CREATE
 # ══════════════════════════════════════════════════════════════════
 
+def _claim_certified(claim_bill_id, item_code, item_type):
+    """
+    (amount, qty) certified on a CLAIM item across all its APPROVED certified
+    bills — one claim is often certified in several bills, so the statement's
+    difference must be claim − TOTAL certified. Bills raised from statement
+    holds are left out: they certify holds, not the open part of the claim.
+    """
+    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
+    q = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
+                          func.coalesce(func.sum(ItemModel.claim_qty), 0))
+         .join(BillingMaster, BillingMaster.id == ItemModel.billing_id)
+         .filter(BillingMaster.claim_bill_id == claim_bill_id,
+                 BillingMaster.mode == "sale_certified_bill",
+                 BillingMaster.workflow_status == "Approved",
+                 ItemModel.item_code == item_code))
+    from app.modules.finance.accounting.posting_rules import _release_table_ready
+    if _release_table_ready():
+        from app.models.uncertainAllocation import UncertifiedHoldRelease
+        q = q.filter(~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.certified_bill_id)))
+    amt, qty = q.one()
+    return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
+
+
+def _claim_of(billing_id):
+    """Claim bill id behind a statement line's bill (certified → its claim)."""
+    bill = BillingMaster.query.get(billing_id) if billing_id else None
+    if not bill:
+        return None
+    return bill.claim_bill_id if bill.mode == "sale_certified_bill" else bill.id
+
+
 def _resolve_certified(billing_id, item_code, item_type, unit_rate, row):
     """
     (certified_amount, certified_qty) for one statement line.
 
     The line's billing_id is the bill it was picked from:
-      • a CERTIFIED bill (the usual picker) → that bill's own row for the
-        item: amount, and qty (a certified bill stores certified qty in
-        claim_qty)
+      • a CERTIFIED bill (the usual picker) → the TOTAL certified on that
+        bill's claim item, across all approved certified bills of the claim
+        (a certified bill stores certified qty in claim_qty)
       • a CLAIM bill → the approved certified bills raised against it
     Without a bill, the values sent by the screen are kept.
     """
     bill = BillingMaster.query.get(billing_id) if billing_id else None
-    if bill and item_code and bill.mode == "sale_certified_bill":
-        ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-        amt, qty = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
-                                     func.coalesce(func.sum(ItemModel.claim_qty), 0))
-                    .filter(ItemModel.billing_id == bill.id, ItemModel.item_code == item_code)
-                    .one())
-        return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
+    if bill and item_code and bill.mode == "sale_certified_bill" and bill.claim_bill_id:
+        # total certified on the claim item (all its approved certified bills)
+        return _claim_certified(bill.claim_bill_id, item_code, item_type)
     if bill and item_code:
         amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
     else:
@@ -620,24 +651,31 @@ def _check_justification(idx, row, claim_qty, cert_qty):
 
 def _check_lines_not_in_other_statement(lines_data, ua_id=None):
     """
-    A certified-bill line (bill + item) may be explained by ONE active
+    A claim line (claim + item) may be explained by ONE active
     uncertified statement only — its holds post to the ledger, so a second
     statement for the same line would count them twice. To change it, reback
     the existing statement and edit it.
     """
-    keys = {(row.get("billingId"), row.get("itemType") or "item", row.get("itemCode"))
+    # keyed by the CLAIM line: the statement explains claim − total certified,
+    # so two statements on bills of the same claim would explain it twice
+    keys = {(_claim_of(row.get("billingId")), row.get("itemType") or "item", row.get("itemCode"))
             for row in lines_data if row.get("billingId") and row.get("itemCode")}
+    keys = {k for k in keys if k[0]}
     if not keys:
         return
+    claim_ids = {k[0] for k in keys}
+    bill_claim = {claim_id: claim_id for claim_id in claim_ids}          # the claims themselves
+    for b in BillingMaster.query.filter(BillingMaster.claim_bill_id.in_(list(claim_ids))).all():
+        bill_claim[b.id] = b.claim_bill_id                                # their certified bills
     q = (db.session.query(UncertainAllocationLine.billing_id, UncertainAllocationLine.item_type,
                           UncertainAllocationLine.item_code, UncertainAllocationMaster.ua_no)
          .join(UncertainAllocationMaster, UncertainAllocationMaster.id == UncertainAllocationLine.ua_id)
-         .filter(UncertainAllocationLine.billing_id.in_([k[0] for k in keys]),
+         .filter(UncertainAllocationLine.billing_id.in_(list(bill_claim)),
                  UncertainAllocationMaster.workflow_status.notin_(("Rejected", "Cancelled", "Deleted"))))
     if ua_id:
         q = q.filter(UncertainAllocationMaster.id != ua_id)
     clashes = sorted({f"{code} (in {ua_no})" for bid, typ, code, ua_no in q.all()
-                      if (bid, typ or "item", code) in keys})
+                      if (bill_claim.get(bid), typ or "item", code) in keys})
     if clashes:
         raise ValueError("Already in another uncertified statement: " + ", ".join(clashes[:10])
                          + (" …" if len(clashes) > 10 else "")

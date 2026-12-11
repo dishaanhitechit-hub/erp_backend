@@ -153,6 +153,86 @@ def _get_pre_certified_by_item(claim_bill_id, exclude_id=None):
     return items_map, boq_map
 
 
+_INACTIVE_BILL = ("Rejected", "Cancelled", "Deleted")
+
+
+def _claim_qty_by_row(claim_bill_id):
+    """{('item'|'boq', sl_no): (qty, label)} of a claim bill."""
+    out = {}
+    for typ, model in (("item", BillingItem), ("boq", BillingBoqItem)):
+        for r in model.query.filter_by(billing_id=claim_bill_id).all():
+            q, lbl = out.get((typ, r.sl_no), (Decimal("0"), r.item_code or r.item_name or str(r.sl_no)))
+            out[(typ, r.sl_no)] = (q + Decimal(str(r.claim_qty or 0)), lbl)
+    return out
+
+
+def _certified_qty_by_row(claim_bill_id, exclude_id=None):
+    """{('item'|'boq', sl_no): qty} certified against a claim — every certified
+    bill that is not rejected / cancelled (drafts and pending included, so two
+    drafts can never together pass the claim)."""
+    out = {}
+    for typ, model in (("item", BillingItem), ("boq", BillingBoqItem)):
+        q = (db.session.query(model.sl_no, func.sum(model.claim_qty))
+             .join(BillingMaster, BillingMaster.id == model.billing_id)
+             .filter(BillingMaster.claim_bill_id == claim_bill_id,
+                     BillingMaster.mode == "sale_certified_bill",
+                     BillingMaster.workflow_status.notin_(_INACTIVE_BILL)))
+        if exclude_id:
+            q = q.filter(BillingMaster.id != exclude_id)
+        for sl, qty in q.group_by(model.sl_no).all():
+            out[(typ, sl)] = out.get((typ, sl), Decimal("0")) + Decimal(str(qty or 0))
+    return out
+
+
+def _rows_qty(items_raw, boq_raw):
+    """{('item'|'boq', sl_no): qty} from posted rows (same sl_no rule as _build_rows)."""
+    out = {}
+    for typ, rows in (("item", items_raw), ("boq", boq_raw)):
+        for idx, row in enumerate(rows or [], start=1):
+            k = (typ, row.get("slNo") or idx)
+            out[k] = out.get(k, Decimal("0")) + Decimal(str(row.get("claimQty") or 0))
+    return out
+
+
+def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
+    """
+    A client certifies part (or all) of a CLAIM — never more. Per claim row:
+    already certified (other bills) + this bill ≤ claimed qty. Otherwise the
+    Uncertified Statement difference (claim − certified) goes negative.
+    Raises ValueError listing every row that would exceed.
+    """
+    claim = _claim_qty_by_row(claim_bill_id)
+    done = _certified_qty_by_row(claim_bill_id, exclude_id)
+    errors = []
+    for k, qty in this_rows.items():
+        if qty <= 0:
+            continue
+        if k not in claim:
+            errors.append(f"row {k[1]} is not on the claim bill")
+            continue
+        claimed, lbl = claim[k]
+        prev = done.get(k, Decimal("0"))
+        if prev + qty > claimed + Decimal("0.0001"):
+            left = max(claimed - prev, Decimal("0"))
+            errors.append(f"{lbl}: certifying {qty.normalize():f} but only {left.normalize():f} of the claimed "
+                          f"{claimed.normalize():f} is left (already certified {prev.normalize():f})")
+    if errors:
+        raise ValueError("Certified qty cannot be more than the claim — " + "; ".join(errors[:8])
+                         + (" …" if len(errors) > 8 else ""))
+
+
+def check_claim_not_below_certified(claim_bill_id, claim_rows):
+    """Editing a claim: no row may drop below what is already certified on it."""
+    done = _certified_qty_by_row(claim_bill_id)
+    errors = []
+    for k, cert in done.items():
+        new = claim_rows.get(k, Decimal("0"))
+        if cert > new + Decimal("0.0001"):
+            errors.append(f"row {k[1]}: claim {new.normalize():f} is below the {cert.normalize():f} already certified")
+    if errors:
+        raise ValueError("Claim qty cannot be less than what is already certified — " + "; ".join(errors[:8]))
+
+
 def _get_pre_certified(og_sale_order_no, project_code, mode, exclude_id=None):
     q = (
         db.session.query(
@@ -409,7 +489,10 @@ def _build_detail_payload(bill):
             bill.og_sale_order_erp_no, bill.project_code, exclude_id=bill.id
         )
 
-    def _serialize_with_claim_qty(rows, pre_cert_map=None):
+    claim_cert = (_certified_qty_by_row(bill.claim_bill_id, exclude_id=bill.id)
+                  if bill.mode == "sale_certified_bill" and bill.claim_bill_id else {})
+
+    def _serialize_with_claim_qty(rows, pre_cert_map=None, typ="item"):
         cc_map = _cc_name_map([item.cc_code for item in rows])
         result = []
         for item in rows:
@@ -429,6 +512,7 @@ def _build_detail_payload(bill):
                 "gstAmount":           float(item.gst_amount   or 0),
                 "preCertifiedAmount":  float((pre_cert_map or {}).get(item.sl_no, {}).get("amount", 0)),
                 "preCertifiedQty":     float((pre_cert_map or {}).get(item.sl_no, {}).get("qty", 0)),
+                "claimCertifiedQty":   float(claim_cert.get((typ, item.sl_no), 0)),
                 "ccCode":              item.cc_code,
                 "ccName":              cc_map.get(item.cc_code) if item.cc_code else None,
             }
@@ -440,7 +524,7 @@ def _build_detail_payload(bill):
     if bill.mode == "sale_certified_bill":
         def serialize(rows, _boq=False):
             return _serialize_with_claim_qty(
-                rows, pre_cert_boq_map if _boq else pre_cert_items_map
+                rows, pre_cert_boq_map if _boq else pre_cert_items_map, "boq" if _boq else "item"
             )
         items_serialized     = serialize(bill.items)
         boq_items_serialized = serialize(boq_items, _boq=True)
@@ -492,7 +576,7 @@ def _build_detail_payload(bill):
         boq_items_serialized = _serialize_with_cert(boq_items, prev_boq_map)
     elif bill.claim_bill_id:
         items_serialized     = _serialize_with_claim_qty(bill.items)
-        boq_items_serialized = _serialize_with_claim_qty(boq_items)
+        boq_items_serialized = _serialize_with_claim_qty(boq_items, typ="boq")
     else:
         items_serialized     = _serialize_rows(bill.items)
         boq_items_serialized = _serialize_rows(boq_items)
@@ -628,6 +712,8 @@ def get_order_lookup(data):
                 claim_bill.og_sale_order_erp_no, project_code
             )
 
+            # already certified on THIS claim (any non-rejected certified bill)
+            claim_cert = _certified_qty_by_row(claim_bill.id)
             all_claim_rows = list(claim_bill.items) + list(claim_boq)
             cc_map = _cc_name_map([bi.cc_code for bi in all_claim_rows])
             claim_items = [
@@ -643,6 +729,7 @@ def get_order_lookup(data):
                     "gstPercent":          float(bi.gst_percent or 0),
                     "preCertifiedAmount":  float(pre_cert_items_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_items_map.get(bi.sl_no, {}).get("qty", 0)),
+                    "claimCertifiedQty":   float(claim_cert.get(("item", bi.sl_no), 0)),
                     "ccCode":              bi.cc_code,
                     "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
@@ -661,6 +748,7 @@ def get_order_lookup(data):
                     "gstPercent":          float(bi.gst_percent or 0),
                     "preCertifiedAmount":  float(pre_cert_boq_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_boq_map.get(bi.sl_no, {}).get("qty", 0)),
+                    "claimCertifiedQty":   float(claim_cert.get(("boq", bi.sl_no), 0)),
                     "ccCode":              bi.cc_code,
                     "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
@@ -816,6 +904,8 @@ def create_billing(req, user_id):
                 return res("Claim bill must be Approved before certifying", [], 400)
             if claim_bill.project_code != project_code:
                 return res("Claim bill does not belong to this project", [], 403)
+
+            check_certified_within_claim(claim_bill.id, _rows_qty(items_raw, boq_raw))
 
             # erp_no is auto-generated; billing_no copied from claim bill for display
             erp_no        = generate_billing_no(mode)
@@ -1090,6 +1180,11 @@ def edit_billing(bill_id, req, user_id):
                     return res("Claim bill not found", [], 400)
                 bill.claim_bill_id = new_claim_id
                 bill.billing_no    = new_cb.billing_no
+
+        if bill.mode == "sale_certified_bill" and bill.claim_bill_id:
+            check_certified_within_claim(bill.claim_bill_id, _rows_qty(items_raw, boq_raw), exclude_id=bill.id)
+        elif bill.mode == "sale_claim_bill":
+            check_claim_not_below_certified(bill.id, _rows_qty(items_raw, boq_raw))
 
         new_file = req.files.get("attachment")
         if new_file and new_file.filename:
