@@ -227,27 +227,11 @@ def _services_unbilled_by_cc(project_code, from_date, to_date):
 
 
 def _stock_by_cc(project_code, to_date):
-    from app.models.stockLedger import StockLedger as SL
-    from app.models.item import Item
-    from app.models.cc_code import CCCode
-    sq = db.session.query(func.max(SL.id).label("max_id"))
-    if project_code:
-        sq = sq.filter(SL.project_code == project_code)
-    if to_date:
-        sq = sq.filter(SL.transaction_date <= to_date)
-    sq = sq.group_by(SL.item_id, SL.project_code, SL.location_id).subquery()
-    rows = (db.session.query(SL.item_code, SL.running_value)
-            .join(sq, SL.id == sq.c.max_id).filter(SL.running_qty > 0).all())
-    codes = {r.item_code for r in rows if r.item_code}
-    item_cc = {}
-    if codes:
-        for code, cc in (db.session.query(Item.item_code, CCCode.cc_code)
-                         .join(CCCode, CCCode.id == Item.cc_code_id)
-                         .filter(Item.item_code.in_(list(codes))).all()):
-            item_cc[code] = cc.upper()
+    """Closing stock per cost CC — the same valuation the P&L / BS count."""
+    from .closing_stock import stock_by_cc
     out = defaultdict(Decimal)
-    for r in rows:
-        out[item_cc.get(r.item_code, "DRMC")] += _d(r.running_value)
+    for code, v in stock_by_cc(to_date, project_code).items():
+        out[(code or "DRMC").upper()] += v
     return out
 
 

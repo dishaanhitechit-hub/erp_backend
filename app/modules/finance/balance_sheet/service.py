@@ -167,6 +167,15 @@ def get_balance_sheet(args):
                 else:
                     L[slot].append((cc.cc_code, label, -net))
 
+        # Closing stock: material expensed at GRN but still at site, valued from
+        # the stock ledger — an asset, and the same amount less cost (more profit)
+        from app.modules.finance.accounting.closing_stock import closing_stock_active, stock_total
+        if closing_stock_active():
+            stock = stock_total(to_date, project_code)
+            if stock:
+                A["B1"].append(("STOCK", "Closing stock — material at site (stock ledger)", stock))
+                pl_net -= stock
+
         # Vendors / customers
         v_ids = [k[1] for k in bal if k[0] == "Vendor" and k[1]]
         vendors = {v.id: v for v in Vendor.query.filter(Vendor.id.in_(v_ids)).all()} if v_ids else {}

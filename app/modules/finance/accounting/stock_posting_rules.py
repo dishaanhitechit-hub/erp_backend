@@ -791,6 +791,7 @@ def post_gin_stock(gin_id, user_id=None):
             item_id=resolved_item_id,
             project_code=gin.project_code,
             location_id=item.stock_location,
+            as_of=gin.gin_date,        # average cost on the issue date
         )
 
         entry = post_stock_entry(

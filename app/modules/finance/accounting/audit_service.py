@@ -264,17 +264,40 @@ def get_posting_audit(params):
                              hint="A gap means a statement or a certified bill raised from it missing from the ledger."))
 
     stih = round(cc_bal("STIH"), 2)
-    sl_val = _f(_one(f"""
-        SELECT COALESCE(SUM(s.running_value),0) FROM stock_ledger s
-        JOIN (SELECT MAX(id) id FROM stock_ledger WHERE 1=1{' AND project_code = :p' if project_code else ''}
-              GROUP BY item_id, project_code, location_id) m ON m.id=s.id WHERE s.running_qty > 0""", **p))
-    from .perpetual_inventory_config import material_cost_on_receipt
-    checks.append(_check("stock", "Stock-in-Hand vs stock ledger", "info",
-                         {"ledgerSTIH": stih, "stockLedgerValue": round(sl_val, 2),
-                          "model": "cost on receipt" if material_cost_on_receipt() else "perpetual (cost on issue)"},
-                         hint=("Cost-on-receipt: STIH holds only period-end closing-stock entries; the stock ledger "
-                               "value is material not issued on a GIN." if material_cost_on_receipt()
-                               else "Perpetual: STIH must equal the stock ledger value.")))
+    from .closing_stock import closing_stock_active, stock_items
+    as_of = None   # stock on hand today
+    items = stock_items(as_of, project_code) if closing_stock_active() else []
+    counted = round(sum(_f(r["value"]) for r in items), 2)
+    if closing_stock_active():
+        status = "ok" if abs(stih) < 1 else "warn"
+        hint = ("Cost on receipt: material still at site is valued from the stock ledger and counted as "
+                "Closing Stock in the P&L and Balance Sheet (items charged to Balance Sheet CCs excluded). "
+                "STIH must stay 0 — a balance there would count the stock twice. Stock is only as right as "
+                "the GINs: material used but never issued on a GIN still shows as stock.")
+    else:
+        status, hint = "info", "Perpetual: STIH must equal the stock ledger value."
+    top = sorted(items, key=lambda r: -r["value"])[:200]
+    checks.append(_check("stock", "Closing stock (material at site) counted in P&L and Balance Sheet", status,
+                         {"closingStock": counted, "ledgerSTIH": stih, "items": len(items)},
+                         [{"item_code": r["itemCode"], "description": r["description"], "project_code": r["projectCode"],
+                           "cc": r["ccCode"], "qty": r["qty"], "value": round(_f(r["value"]), 2)} for r in top],
+                         hint))
+
+    # Stored running balances (used for WAC on issues) vs the movements
+    stale = _rows(f"""
+        WITH c AS (
+          SELECT id, item_code, project_code, location_id, transaction_date, running_qty, running_value,
+                 SUM(quantity) OVER w AS q, SUM(amount) OVER w AS v
+          FROM stock_ledger WHERE 1=1{' AND project_code = :p' if project_code else ''}
+          WINDOW w AS (PARTITION BY item_id, project_code, location_id ORDER BY transaction_date, id))
+        SELECT item_code, project_code, location_id, MIN(transaction_date) AS from_date, COUNT(*) AS entries
+        FROM c WHERE ABS(COALESCE(running_qty,0) - q) > 0.001 OR ABS(COALESCE(running_value,0) - v) > 0.5
+        GROUP BY item_code, project_code, location_id ORDER BY 4 LIMIT 500""", **p)
+    checks.append(_check("stock_running", "Stock ledger running balances (WAC base) match the movements",
+                         "ok" if not stale else "warn", {"positions": len(stale)}, stale,
+                         "Stale balances come from GRNs / GINs entered with an earlier date before this fix. "
+                         "Stock values in reports are summed from movements and stay right; the WAC used for "
+                         "future issues needs the balances rebuilt (recalculate_running_balances)."))
 
     # Double count: a material bill that charged cost itself although the
     # GRNs it bills were costed by their own posting (GRN → Dr cost / Cr GRNC)
