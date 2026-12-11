@@ -134,13 +134,6 @@ DEPENDENCY_MAP = {
                 "label":        "DC (Delivery Challan)",
             },
             {
-                "child_model":  DlrMaster,
-                "fk_column":    "order_id",
-                "doc_no_field": "dlr_no",
-                "module_code":  "DLR",
-                "label":        "DLR (Daily Labour Report)",
-            },
-            {
                 "child_model":  BvsMaster,
                 "fk_column":    "order_id",
                 "doc_no_field": "bvs_no",
@@ -168,6 +161,13 @@ DEPENDENCY_MAP = {
                 "doc_no_field": "srn_no",
                 "module_code":  "SRN",
                 "label":        "SRN (Service Receipt Note)",
+            },
+            {
+                "child_model":  DlrMaster,
+                "fk_column":    "order_id",
+                "doc_no_field": "dlr_no",
+                "module_code":  "DLR",
+                "label":        "DLR (Daily Labour Report)",
             },
             {
                 "child_model":  BssMaster,

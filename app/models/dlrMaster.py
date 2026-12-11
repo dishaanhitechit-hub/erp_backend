@@ -30,9 +30,11 @@ class DlrMaster(db.Model):
         nullable=True,
     )
 
+    # Service (PW) order this DLR is booked against — the DLR form only
+    # offers approved pw_order_master rows for the selected supplier.
     order_id = db.Column(
         db.Integer,
-        db.ForeignKey("order_master.id", ondelete="SET NULL"),
+        db.ForeignKey("pw_order_master.id", ondelete="SET NULL"),
         nullable=True,
     )
 
@@ -60,7 +62,7 @@ class DlrMaster(db.Model):
     project = db.relationship("Project", backref="dlrs")
     vendor = db.relationship("Vendor", foreign_keys=[vendor_id], backref="dlrs")
     supplier = db.relationship("Supplier", foreign_keys=[supplier_id], backref="dlrs")
-    order = db.relationship("OrderMaster", foreign_keys=[order_id], backref="dlrs")
+    order = db.relationship("ProjectWorkOrderMaster", foreign_keys=[order_id], backref="dlrs")
 
     items = db.relationship("DlrItem", backref="dlr", cascade="all,delete-orphan", order_by="DlrItem.sl_no")
 
