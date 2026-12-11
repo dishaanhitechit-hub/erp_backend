@@ -36,3 +36,5 @@ lxml
 APScheduler>=3.10.4
 anthropic==0.40.0
 firebase-admin>=7.0,<8
+# Redis cache (optional — off unless REDIS_ENABLED=true; see app/utils/cache.py)
+redis>=5.0,<9

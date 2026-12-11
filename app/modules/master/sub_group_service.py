@@ -308,6 +308,13 @@ def update_sub_group(subGroupId, data):
 
 def get_all_sub_groups(args):
     """?groupId=&parentId=(id | root)&level=&status="""
+    # same for every logged-in user → cached (app/utils/cache_registry.py)
+    from app.utils.cache_registry import cached_list
+    rows = cached_list("master:sub_group", args, lambda: _load_sub_group_rows(args))
+    return res("Sub Group list fetched successfully", rows, 200)
+
+
+def _load_sub_group_rows(args):
     from sqlalchemy.orm import joinedload
     q = SubGroupMaster.query.options(
         joinedload(SubGroupMaster.group),
@@ -332,7 +339,7 @@ def get_all_sub_groups(args):
         r.get("sortOrder", 0),
         r["path"].lower(),
     ))
-    return res("Sub Group list fetched successfully", rows, 200)
+    return rows
 
 
 def get_sub_group_by_id(subGroupId):

@@ -8,7 +8,7 @@ Health checks.
                          balancer or Nginx should stop sending traffic here.
     GET /health/modules  admin only: outside-service breakers, error counts
                          per module (blueprint), background pool, scheduler,
-                         runtime_store. All numbers are for THIS worker
+                         runtime_store, Redis cache (reachable, hits/misses). All numbers are for THIS worker
                          process (the response says which pid).
 
 live and ready return no data about the business, so they need no login.
@@ -88,6 +88,7 @@ def modules():
     from app import scheduler as sch
     from app.utils import background
     from app.utils.resilience import all_breakers
+    from app.utils import cache
 
     with _stats_lock:
         modules_ = [
@@ -103,6 +104,9 @@ def modules():
             "uptimeSeconds": round(time.time() - _STARTED),
             "database": database,
             "runtimeStore": _runtime_store_status(),
+            # optional cache: when it is down the app reads the database, so
+            # it does not count towards "degraded"
+            "redisCache": cache.health(),
             "scheduler": {
                 "mode": sch._scheduler_mode(),
                 "runningInThisProcess": sch._started is not None and sch._started.running,

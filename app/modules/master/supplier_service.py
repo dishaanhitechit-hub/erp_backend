@@ -9,6 +9,7 @@ from app.models.vendor import Vendor
 from app.models.project import Project
 from app.modules.work_flow import is_creator
 from app.utils.audit_utils import audit_fields as _audit
+from app.utils.cache_registry import cached_list
 
 _SUPPLIER_MODULE_CODES = [
     "contact_dairy_work_force",
@@ -240,6 +241,23 @@ def get_all_suppliers():
         if proj:
             project_id = proj.id
 
+    # Same rows for anyone asking about this project (the endpoint has never
+    # checked who asks) → cached per resolved project + filters; search is not.
+    def load():
+        return _load_supplier_rows(project_id, has_ledger, supplier_type, search)
+
+    if search:
+        rows = load()
+    else:
+        rows = cached_list("master:supplier", {
+            "projectId": project_id or "all",
+            "supplierType": supplier_type,
+            "hasLedger": "true" if has_ledger else None,
+        }, load)
+    return res("supplier list fetched successfully", rows, 200)
+
+
+def _load_supplier_rows(project_id, has_ledger, supplier_type, search):
     query = Supplier.query
     if project_id:
         query = query.join(
@@ -262,7 +280,7 @@ def get_all_suppliers():
         query = query.filter(Supplier.supplier_name.ilike(f"%{search}%"))
 
     suppliers = query.order_by(Supplier.id.desc()).all()
-    return res("supplier list fetched successfully", [_supplier_dict(s) for s in suppliers], 200)
+    return [_supplier_dict(s) for s in suppliers]
 
 
 # ─────────────────────────────────────────

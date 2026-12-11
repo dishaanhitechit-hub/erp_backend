@@ -22,6 +22,7 @@ from app.modules.master.asset_cc import fixed_asset_cc_condition
 from app.modules.master.supplier_service import sync_vendor_to_suppliers, auto_create_or_link_supplier
 from app.modules.master.sub_group_service import sub_group_path_fields
 from app.utils.audit_utils import audit_fields as _audit
+from app.utils.cache_registry import cached_list
 from sqlalchemy.orm import joinedload, noload, selectinload
 
 
@@ -517,6 +518,12 @@ def create_item(data):
 
 
 def get_all_items():
+    # same for every logged-in user → cached (app/utils/cache_registry.py)
+    data = cached_list("master:item", {}, _load_item_rows)
+    return res("Item list fetched successfully", data, 200)
+
+
+def _load_item_rows():
     items = Item.query.order_by(Item.id.desc()).all()
 
     data = []
@@ -542,7 +549,7 @@ def get_all_items():
             "itemDisplayCode": f"{item.cc_code.cc_code}{item.item_code}" if item.cc_code else None
         })
 
-    return res("Item list fetched successfully", data, 200)
+    return data
 
 
 def get_item_by_id(itemId):
@@ -757,6 +764,20 @@ def create_cc_code(data, createdBy=None):
         return res(error_message(e), [], 500)
 
 def get_all_cc_codes(data):
+    # same for every logged-in user → cached, except free-text search
+    # (one-off keys while typing would only fill the cache)
+    if (data.get("search") or "").strip():
+        rows = _load_cc_code_rows(data)
+    else:
+        rows = cached_list("master:cc_code", data, lambda: _load_cc_code_rows(data))
+    return res(
+        "CC Code list fetched successfully",
+        rows,
+        200
+    )
+
+
+def _load_cc_code_rows(data):
 
     categoryCode = data.get("categoryId")
     search = data.get("search", "").strip()
@@ -848,11 +869,7 @@ def get_all_cc_codes(data):
     ).all()
 
 
-    return res(
-        "CC Code list fetched successfully",
-        [_cc_row(cc) for cc in ccCodes],
-        200
-    )
+    return [_cc_row(cc) for cc in ccCodes]
 
 def get_cc_code_by_id(ccId):
     cc = CCCode.query.get(ccId)
@@ -1167,6 +1184,14 @@ def update_category(categoryId, data):
 
 
 def get_all_groups():
+    return res(
+        "Group list fetched successfully",
+        cached_list("master:group", {}, _load_group_rows),
+        200
+    )
+
+
+def _load_group_rows():
     groups = GroupMaster.query.order_by(
         GroupMaster.sort_order.asc(), GroupMaster.id.asc()
     ).all()
@@ -1184,11 +1209,7 @@ def get_all_groups():
             "status": group.status
         })
 
-    return res(
-        "Group list fetched successfully",
-        data,
-        200
-    )
+    return data
 
 
 def reorder_groups(data):
@@ -1221,6 +1242,14 @@ def reorder_sub_groups_service(data):
 
 
 def get_all_categories(data):
+    return res(
+        "Category list fetched successfully",
+        cached_list("master:category", {}, _load_category_rows),
+        200
+    )
+
+
+def _load_category_rows():
 
     categories = CategoryMaster.query.order_by(
         CategoryMaster.id.desc()
@@ -1237,11 +1266,7 @@ def get_all_categories(data):
             "status": category.status
         })
 
-    return res(
-        "Category list fetched successfully",
-        data,
-        200
-    )
+    return data
 
 # same code for Asset:
 # Item -> Asset
@@ -1454,6 +1479,14 @@ def create_unit(data):
 
 
 def get_all_units(filters=None):
+    return res(
+        "Unit list fetched successfully",
+        cached_list("master:unit", filters, lambda: _load_unit_rows(filters)),
+        200
+    )
+
+
+def _load_unit_rows(filters=None):
 
     query = Unit.query
 
@@ -1513,11 +1546,7 @@ def get_all_units(filters=None):
 
     } for unit in units]
 
-    return res(
-        "Unit list fetched successfully",
-        data,
-        200
-    )
+    return data
 
 
 def get_unit_by_id(unitId):
@@ -1770,15 +1799,21 @@ def term_edit(termId, data):
 
 
 def get_all_terms():
-    query = Term.query
     module = request.args.get("module")
     sub_module = request.args.get("subModule")
+    rows = cached_list("master:term", {"module": module, "subModule": sub_module},
+                       lambda: _load_term_rows(module, sub_module))
+    return res("All terms fetched successfully", rows, 200)
+
+
+def _load_term_rows(module, sub_module):
+    query = Term.query
     if module:
         query = query.filter(Term.module == module)
     if sub_module:
         query = query.filter(Term.sub_module == sub_module)
     terms = query.order_by(Term.term_id.desc()).all()
-    return res("All terms fetched successfully", [_serialize_term(t) for t in terms], 200)
+    return [_serialize_term(t) for t in terms]
 
 
 def get_term_by_id(termId):
@@ -2061,6 +2096,13 @@ def get_vendor_dropdown(ledger_type=None, project_code=None):
     ledger_type  : "debtor" | "creditor" | None (all)
     project_code : when given, only vendors linked to that project are returned
     """
+    # same rows for every logged-in user → cached per type + projectCode
+    rows = cached_list("master:ledger_dropdown", {"type": ledger_type, "projectCode": project_code},
+                       lambda: _load_vendor_dropdown_rows(ledger_type, project_code))
+    return res("Vendor dropdown fetched", rows, 200)
+
+
+def _load_vendor_dropdown_rows(ledger_type=None, project_code=None):
     q = Vendor.query.filter_by(status="Active")
 
     if ledger_type == "debtor":
@@ -2075,7 +2117,7 @@ def get_vendor_dropdown(ledger_type=None, project_code=None):
             q = q.join(VendorProject, VendorProject.vendor_id == Vendor.id) \
                  .filter(VendorProject.project_id == project.id)
         else:
-            return res("Vendor dropdown fetched", [], 200)
+            return []
 
     vendors = q.order_by(Vendor.ledger_code.asc()).all()
     data = [
@@ -2086,6 +2128,6 @@ def get_vendor_dropdown(ledger_type=None, project_code=None):
         }
         for v in vendors
     ]
-    return res("Vendor dropdown fetched", data, 200)
+    return data
 
     return res("Bank/Cash deleted successfully", [], 200)

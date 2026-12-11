@@ -31,7 +31,26 @@ class Config:
     else:
         SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
 
-    PDF_STORAGE_PATH = os.getenv("PDF_STORAGE_PATH") or os.path.join(os.getcwd(), "storage", "pdf")
+    # ── Redis cache (app/utils/cache.py) ─────────────────────────────────────
+    # Optional. Off by default: with REDIS_ENABLED unset every read goes to
+    # PostgreSQL exactly as before. Redis is only a cache — never the source
+    # of truth — and when it is down the app carries on without it.
+    REDIS_ENABLED = (os.getenv("REDIS_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on")
+    REDIS_URL = os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/0"
+    REDIS_DEFAULT_TTL = int(os.getenv("REDIS_DEFAULT_TTL") or 300)          # seconds
+    REDIS_KEY_PREFIX = (os.getenv("REDIS_KEY_PREFIX") or "erp").strip()
+    REDIS_SOCKET_TIMEOUT = float(os.getenv("REDIS_SOCKET_TIMEOUT") or 0.5)  # seconds, per command
+    REDIS_CONNECT_TIMEOUT = float(os.getenv("REDIS_CONNECT_TIMEOUT") or 0.5)
+    REDIS_MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS") or 20)   # per worker process
+    # After this many Redis errors in a row, skip Redis for REDIS_RETRY_SECONDS.
+    REDIS_FAILURES_BEFORE_PAUSE = int(os.getenv("REDIS_FAILURES_BEFORE_PAUSE") or 3)
+    REDIS_RETRY_SECONDS = int(os.getenv("REDIS_RETRY_SECONDS") or 30)
+    # Per-resource TTLs (seconds) — see app/utils/cache_registry.py
+    REDIS_TTL_MASTER_LISTS = int(os.getenv("REDIS_TTL_MASTER_LISTS") or 1800)  # units, groups, cc codes, items …
+    REDIS_TTL_SUPPLIER_LISTS = int(os.getenv("REDIS_TTL_SUPPLIER_LISTS") or 300)  # supplier list, ledger dropdown
+    REDIS_TTL_PERMISSIONS = int(os.getenv("REDIS_TTL_PERMISSIONS") or 120)        # per user + project; security data
+
+    PDF_STORAGE_PATH =os.getenv("PDF_STORAGE_PATH") or os.path.join(os.getcwd(), "storage", "pdf")
     PDF_BASE_URL = os.getenv("PDF_BASE_URL") or "/resource/order/pdf-file"
     PUBLIC_BASE_URL  = os.getenv("PUBLIC_BASE_URL") or None
 

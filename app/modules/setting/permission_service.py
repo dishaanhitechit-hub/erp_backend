@@ -14,6 +14,22 @@ def get_user_permissions(
         project_id,
         user_id
 ):
+    """{"<page_code>.<ACTION>": bool, "<module>.APPROVER": True} for one user
+    in one project. Cached per project AND user for a short time
+    (REDIS_TTL_PERMISSIONS) and invalidated per project after any committed
+    change to roles, designation / user permissions, approval paths, pages,
+    actions or the project (app/utils/cache_invalidation.py)."""
+    from app.utils.cache_registry import cached_permissions
+    return cached_permissions(
+        project_id, user_id,
+        lambda: _load_user_permissions(project_id, user_id),
+    )
+
+
+def _load_user_permissions(
+        project_id,
+        user_id
+):
 
     permission_map={}
 
