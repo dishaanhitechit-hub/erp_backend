@@ -1345,23 +1345,20 @@ def _post_sale_certified_bill(source_id):
 # 15. Uncertified Statement — reclassify UWIP → hold CCs
 # ---------------------------------------------------------------------------
 
-def _post_uncertified_holds(source_id, income_cc, hold_fields):
+def _post_uncertified_holds(source_id, hold_fields):
     """
     Revenue-at-certification: the statement explains the uncertified part of
     each certified bill line. Amounts held (qty × rate per field) are
-    recognised as uncertified work:
-        Dr SAMD / SNBQ / SUSW / SFWN (held amounts, asset)
-        Cr income_cc ("Uncertified Sale" income)
+    recognised as uncertified sale, each on its own CC:
+        Dr UWIP (unbilled revenue, asset)
+        Cr SAMD / SNBQ / SUSW / SFWN (P&L: Revenue › Uncertified Sale)
     Over-billing / calculation mistakes are not revenue — not posted.
-    Posts nothing until income_cc exists in the CC master.
     """
     from app.models.uncertainAllocation import UncertainAllocationMaster
     ua = UncertainAllocationMaster.query.get(source_id)
     if not ua:
         from .posting_engine import PostingError
         raise PostingError(f"UncertifiedStatement {source_id} not found")
-    if _resolve_cc_id(income_cc)[0] is None:
-        return None, []
 
     totals = {cc: Decimal("0") for cc in hold_fields.values()}
     for line in ua.lines:
@@ -1373,11 +1370,11 @@ def _post_uncertified_holds(source_id, income_cc, hold_fields):
     total = sum(totals.values(), Decimal("0"))
     if total <= 0:
         return None, []
-    lines = [_cc_line(cc, "Dr", amt, project_code=ua.project_code,
-                      narration=f"Uncertified work held: {ua.ua_no}")
-             for cc, amt in totals.items() if amt > 0]
-    lines.append(_cc_line(income_cc, "Cr", total, project_code=ua.project_code,
-                          narration=f"Uncertified sale recognised: {ua.ua_no}"))
+    lines = [_cc_line("UWIP", "Dr", total, project_code=ua.project_code,
+                      narration=f"Uncertified work held, not yet billed: {ua.ua_no}")]
+    lines += [_cc_line(cc, "Cr", amt, project_code=ua.project_code,
+                       narration=f"Uncertified sale: {ua.ua_no}")
+              for cc, amt in totals.items() if amt > 0]
     header = {
         "posting_date": ua.ua_date,
         "voucher_no": ua.ua_no,
@@ -1395,11 +1392,9 @@ _UA_FIELD_TO_CC = {
 }
 
 def _post_uncertified_statement(source_id):
-    from .revenue_policy import (
-        REVENUE_RECOGNITION_EVENT, revenue_at_certification, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS,
-    )
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT, revenue_at_certification, UA_HOLD_FIELDS
     if revenue_at_certification():
-        return _post_uncertified_holds(source_id, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS)
+        return _post_uncertified_holds(source_id, UA_HOLD_FIELDS)
     if REVENUE_RECOGNITION_EVENT != "claim_bill":
         return None, []
     from app.models.uncertainAllocation import (

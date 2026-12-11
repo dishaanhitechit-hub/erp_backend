@@ -125,17 +125,15 @@ def _actual_from_ledger(project_code=None, from_date=None, to_date=None):
     # statements are recognised (Dr hold CC / Cr Uncertified Sale income), so
     # the format's hold rows show the ledger hold balances as revenue, and the
     # Uncertified Sale income CC is not repeated under Other Income.
-    from app.modules.finance.accounting.revenue_policy import (
-        revenue_at_certification, UNCERTIFIED_REVENUE_CC,
-    )
+    from app.modules.finance.accounting.revenue_policy import revenue_at_certification
     if revenue_at_certification():
+        # hold CCs are income (credit balance = recognised uncertified sale)
         hold_rows = {"CRAP": ["SAMD"], "UCAP": ["SNBQ"], "CRHL": ["SUSW", "SFWN"]}
         for row, codes in hold_rows.items():
             vals = [net[c] for c in codes if c in net]
             if vals:
-                result[row] = sum(vals)            # Dr balance = recognised held revenue
+                result[row] = -sum(vals)
             mapped |= set(codes)
-        mapped.add(UNCERTIFIED_REVENUE_CC)
 
     for row, codes in _FORMAT_MAP.items():
         if row in _MEMO_SALE_CODES:
