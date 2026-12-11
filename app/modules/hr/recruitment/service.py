@@ -12,7 +12,7 @@ from app.extensions import db
 from app.response import res
 from app.models.recruitment import (
     JobOpening, Candidate, Interview, CandidateStageHistory,
-    PIPELINE_STAGES, PARKED_STAGES, CLOSED_STAGES, ALL_STAGES, REASONS,
+    PIPELINE_STAGES, PARKED_STAGES, CLOSED_STAGES, ALL_STAGES, REASONS, INTERVIEW_MODES,
     parsed_json,
 )
 from app.models.employee import Employee
@@ -68,6 +68,7 @@ def get_meta():
         "reasons": REASONS,
         "sources": SOURCES,
         "rounds": ROUNDS,
+        "interview_modes": INTERVIEW_MODES,
     })
 
 
@@ -168,7 +169,35 @@ def get_candidates(data):
         )
 
     candidates = q.order_by(Candidate.created_at.desc()).all()
-    return res("ok", [c.to_dict() for c in candidates])
+    notes = _latest_notes([c.id for c in candidates])
+    out = []
+    for c in candidates:
+        d = c.to_dict()
+        d["last_note"] = notes.get(c.id)
+        out.append(d)
+    return res("ok", out)
+
+
+def _latest_notes(ids):
+    """Latest stage move of each candidate that carries a reason or remarks: the
+    'why' HR wrote when moving, parking or rejecting them."""
+    if not ids:
+        return {}
+    rows = (CandidateStageHistory.query
+            .filter(CandidateStageHistory.candidate_id.in_(ids))
+            .filter(db.or_(CandidateStageHistory.reason.isnot(None), CandidateStageHistory.remarks.isnot(None)))
+            .order_by(CandidateStageHistory.candidate_id, CandidateStageHistory.changed_at.desc(),
+                      CandidateStageHistory.id.desc())
+            .all())
+    out = {}
+    for h in rows:
+        if h.candidate_id in out:
+            continue
+        out[h.candidate_id] = {
+            "from_stage": h.from_stage, "to_stage": h.to_stage, "reason": h.reason, "remarks": h.remarks,
+            "by": h.changed_by, "at": h.changed_at.isoformat() if h.changed_at else None,
+        }
+    return out
 
 
 def get_candidate_detail(candidate_id):
@@ -399,6 +428,19 @@ def move_stage(candidate_id, data):
     err = _check_move(candidate, to_stage, reason, remarks)
     if err:
         return res(err, {}, 400)
+
+    # Clearing screening = decide how they will be interviewed.
+    mode = _clean(data.get("interview_mode"))
+    if mode and mode not in INTERVIEW_MODES:
+        return res(f"Interview mode must be one of: {', '.join(INTERVIEW_MODES)}.", {}, 400)
+    if to_stage == "Shortlisted" and not mode and not candidate.interview_mode:
+        return res("Select the interview mode (Phone, Video Call or In-Person) to shortlist.", {}, 400)
+    if mode:
+        candidate.interview_mode = mode
+        if not _clean(remarks):
+            remarks = f"Interview mode: {mode}"
+        elif mode not in remarks:
+            remarks = f"{remarks.strip()} (interview mode: {mode})"
 
     _apply_move(candidate, to_stage, reason, remarks, data.get("follow_up_date"), _user_name())
 
@@ -707,14 +749,16 @@ def create_interview(data):
         scheduled_date=data.get("scheduled_date"),
         scheduled_time=data.get("scheduled_time") or None,
         round_name=data.get("round_name"),
-        mode=data.get("mode", "Video Call"),
+        mode=data.get("mode") or candidate.interview_mode or "Video Call",
         interviewer=data.get("interviewer"),
         status="Scheduled",
     )
     db.session.add(iv)
+    if not candidate.interview_mode and iv.mode in INTERVIEW_MODES:
+        candidate.interview_mode = iv.mode
 
     if candidate.stage in ("Applied", "Screening", "Shortlisted"):
-        _apply_move(candidate, "Interview", remarks=f"{iv.round_name or 'Interview'} scheduled for {iv.scheduled_date}",
+        _apply_move(candidate, "Interview", remarks=f"{iv.round_name or 'Interview'} ({iv.mode}) scheduled for {iv.scheduled_date}",
                     user=_user_name())
 
     db.session.commit()

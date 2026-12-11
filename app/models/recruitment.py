@@ -14,6 +14,7 @@ PIPELINE_STAGES = ["Applied", "Screening", "Shortlisted", "Interview", "Selected
 PARKED_STAGES = ["On Hold", "Waitlisted"]
 CLOSED_STAGES = ["Rejected", "Withdrawn", "Offer Declined"]
 ALL_STAGES = PIPELINE_STAGES + PARKED_STAGES + CLOSED_STAGES
+INTERVIEW_MODES = ["Phone", "Video Call", "In-Person"]
 
 REASONS = {
     "Rejected": [
@@ -140,6 +141,8 @@ class Candidate(db.Model):
     status_remarks = db.Column(db.Text)
     follow_up_date = db.Column(db.Date)
     stage_changed_at = db.Column(db.DateTime)
+    # how the candidate will be interviewed, decided when they clear screening
+    interview_mode = db.Column(db.String(30))
 
     # profile (typed by hand or read from the CV)
     current_location = db.Column(db.String(120))
@@ -173,6 +176,7 @@ class Candidate(db.Model):
             "status_remarks": self.status_remarks,
             "follow_up_date": str(self.follow_up_date) if self.follow_up_date else None,
             "stage_changed_at": created_ts_db(self.stage_changed_at),
+            "interview_mode": self.interview_mode,
             "current_location": self.current_location,
             "current_company": self.current_company,
             "current_designation": self.current_designation,
