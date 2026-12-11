@@ -14,6 +14,7 @@ from app.modules.resources.dlr.service import (
     get_dlr_my_approval_status,
     get_dlr_summary,
     get_labour_by_supplier,
+    match_labour_sheet,
     get_pw_orders_by_supplier,
     get_dlr_report,
     _project_code,
@@ -112,6 +113,12 @@ def api_dlr_summary(dlr_id):
 @login_required
 def api_dlr_labour_by_supplier(supplier_id):
     return get_labour_by_supplier(supplier_id)
+
+
+@dlr_bp.route("/labour-sheet-match/<int:supplier_id>", methods=["POST"])
+@login_required
+def api_dlr_labour_sheet_match(supplier_id):
+    return match_labour_sheet(supplier_id, request.files.get("file"))
 
 
 @dlr_bp.route("/pw-orders-by-supplier/<int:supplier_id>", methods=["GET"])
