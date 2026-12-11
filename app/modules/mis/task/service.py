@@ -25,6 +25,7 @@ from app.models.misTask import (
 from app.models.user import User
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
+from app.modules.mis.task.scores import task_scores, summary as score_summary, WorkCalendar
 
 log = logging.getLogger(__name__)
 
@@ -432,8 +433,9 @@ def list_tasks(args, user_id):
                 MisTask.due_date.is_(None), MisTask.due_date.asc(), MisTask.id.desc())
             .offset((page - 1) * per_page).limit(per_page).all())
     set_pagination(total, page, per_page)  # standard top-level "pagination"
+    cal = WorkCalendar()
     return res("ok", {
-        "items": _with_team_summary(_with_reopen_flags([t.to_dict(today) for t in rows]), user_id),
+        "items": _with_team_summary(_with_reopen_flags([{**t.to_dict(today), **task_scores(t, cal=cal)} for t in rows]), user_id),
         "total": total, "page": page, "perPage": per_page,
     })
 
@@ -446,7 +448,7 @@ def get_task(task_id, user_id):
         raise _Err("You do not have access to this task", 403)
     acts = (MisActivity.query.filter_by(entity_type=ENTITY, entity_id=t.id)
             .order_by(MisActivity.created_at.desc(), MisActivity.id.desc()).all())
-    out = t.to_dict()
+    out = {**t.to_dict(), **task_scores(t)}
     out["activity"] = [a.to_dict() for a in acts]
     out["canEdit"] = _can(t, user_id, "EDIT") and not t.is_locked
     out["canStart"] = _can(t, user_id, "EDIT") and t.status == "To Do" and not t.is_team
@@ -654,6 +656,10 @@ def task_stats(args, user_id):
         "doneThisWeek": done_week,
         "running": q.filter(MisTask.run_started_at.isnot(None)).count(),
         "reopenToDecide": len(_decidable_requests(user_id)),
+        # Effort / Result / Productive Hour Ratio over tasks done this month
+        "scores": score_summary(q.filter(
+            MisTask.status == "Done",
+            MisTask.completed_at >= datetime(today.year, today.month, 1)).all()),
     })
 
 
