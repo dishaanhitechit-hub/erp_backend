@@ -8,19 +8,18 @@ REVENUE_RECOGNITION_EVENT = "certified_bill"   (current policy)
   Claim Bill            → no GL posting (a claim is not accepted work)
   Certified Bill        → Dr UWIP (unbilled revenue, asset)
                           / Cr revenue CCs (certified value, excl. GST)
-  Uncertified Statement → Dr SAMD / SNBQ / SUSW / SFWN (held amounts, asset)
-                          / Cr UNCERTIFIED_REVENUE_CC (income "Uncertified
-                          Sale") at qty × rate; over-billing / calculation
-                          mistakes are not revenue and post nothing.
-                          Needs the income CC to exist; without it the
-                          statement posts nothing (Accounting Health says so).
+  Uncertified Statement → Dr UWIP / Cr SAMD / SNBQ / SUSW / SFWN (each hold
+                          on its own CC, P&L: Revenue › Uncertified Sale) at
+                          qty × rate; over-billing / calculation mistakes are
+                          not revenue and post nothing.
   Sale Invoice          → Dr Customer / Cr UWIP (rows from a certified bill)
                           or Cr revenue CC (rows with no certified bill)
                           + Cr GST output
   Receipt (SRB)         → Dr Bank / Cr Customer (settlement only)
   Credit Note           → Dr revenue CCs + GST / Cr Customer
 
-  UWIP balance = certified but not yet invoiced.
+  UWIP balance = unbilled revenue: certified but not yet invoiced
+                 + uncertified amounts held on approved statements.
   A certified bill line can be in only ONE active uncertified statement, so
   a hold is never counted twice (change it by reback + edit).
 
@@ -34,11 +33,7 @@ Switching policy never re-books what is in the ledger; re-post after a switch.
 
 REVENUE_RECOGNITION_EVENT = "certified_bill"
 
-# Income account credited by uncertified-statement holds (P&L: Revenue ›
-# Uncertified Sale). Create it in the CC master; see ACCOUNTING_FIXES.md.
-UNCERTIFIED_REVENUE_CC = "USRV"
-
-# Uncertified statement field → held-amount CC (asset)
+# Uncertified statement field → held-revenue CC (P&L: Revenue › Uncertified Sale)
 UA_HOLD_FIELDS = {
     "certified_hold_amendment_pending": "SAMD",
     "non_boq_items_rate":               "SNBQ",

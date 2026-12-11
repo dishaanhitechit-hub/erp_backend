@@ -182,9 +182,7 @@ def get_posting_audit(params):
                               "dockets only through Bulk Docket → its journal; a normal journal for the same "
                               "expense books it twice."))
 
-    from .revenue_policy import (
-        revenue_at_invoice, revenue_at_certification, UNCERTIFIED_REVENUE_CC, UA_HOLD_FIELDS,
-    )
+    from .revenue_policy import revenue_at_invoice, revenue_at_certification, UA_HOLD_FIELDS
     if revenue_at_invoice():
         wip = {c: round(cc_bal(c), 2) for c in _CONTRACT_ASSET_CCS}
         wip = {k: v for k, v in wip.items() if v}
@@ -207,27 +205,27 @@ def get_posting_audit(params):
             JOIN billing_master c ON c.id=COALESCE(src.certified_bill_id, m.certified_bill_id)
                  AND c.mode='sale_certified_bill' AND c.workflow_status='Approved'
             WHERE 1=1{_proj('m', project_code)}""", **p))
-        uwip = round(cc_bal("UWIP"), 2)
-        gap = round(uwip - (certified - invoiced), 2)
-        checks.append(_check("uwip", "Unbilled revenue (UWIP) = certified − invoiced",
-                             "ok" if abs(gap) < 1 else "warn",
-                             {"ledgerUWIP": uwip, "certified": round(certified, 2), "invoiced": round(invoiced, 2),
-                              "difference": gap},
-                             hint="A gap means a certified bill or invoice missing from the ledger, or an invoice "
-                                  "for more than was certified."))
         holds_doc = _f(_one(f"""
             SELECT COALESCE(SUM((COALESCE(l.certified_hold_amendment_pending,0) + COALESCE(l.non_boq_items_rate,0)
                                 + COALESCE(l.hold_work,0) + COALESCE(l.hold_for_full_work_not_completed,0)) * l.unit_rate),0)
             FROM uncertain_allocation_lines l JOIN uncertain_allocation_master m ON m.id=l.ua_id
             WHERE m.workflow_status='Approved'{_proj('m', project_code)}""", **p))
-        holds_led = round(sum(cc_bal(c) for c in UA_HOLD_FIELDS.values()), 2)
-        has_income = bool(_one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=UNCERTIFIED_REVENUE_CC))
-        checks.append(_check("holds", "Held amounts (SAMD / SNBQ / SUSW / SFWN) = approved uncertified statements",
-                             ("ok" if abs(holds_led - holds_doc) < 1 else "warn") if has_income else "warn",
-                             {"ledgerHolds": holds_led, "statements": round(holds_doc, 2),
-                              "incomeAccount": UNCERTIFIED_REVENUE_CC if has_income else f"{UNCERTIFIED_REVENUE_CC} missing"},
-                             hint=(f"Create CC {UNCERTIFIED_REVENUE_CC} (Uncertified Sale income) so statements post."
-                                   if not has_income else "A gap means a statement missing from the ledger.")))
+        # UWIP = unbilled revenue = certified − invoiced + uncertified holds
+        uwip = round(cc_bal("UWIP"), 2)
+        expected = certified - invoiced + holds_doc
+        gap = round(uwip - expected, 2)
+        checks.append(_check("uwip", "Unbilled revenue (UWIP) = certified − invoiced + uncertified holds",
+                             "ok" if abs(gap) < 1 else "warn",
+                             {"ledgerUWIP": uwip, "certified": round(certified, 2), "invoiced": round(invoiced, 2),
+                              "uncertifiedHolds": round(holds_doc, 2), "difference": gap},
+                             hint="A gap means a certified bill, statement or invoice missing from the ledger, "
+                                  "or an invoice for more than was certified."))
+        # hold CCs are income: credit balance = recognised uncertified sale
+        holds_led = round(-sum(cc_bal(c) for c in UA_HOLD_FIELDS.values()), 2)
+        checks.append(_check("holds", "Uncertified sale (SAMD / SNBQ / SUSW / SFWN) = approved uncertified statements",
+                             "ok" if abs(holds_led - holds_doc) < 1 else "warn",
+                             {"ledgerUncertifiedSale": holds_led, "statements": round(holds_doc, 2)},
+                             hint="A gap means a statement missing from the ledger."))
 
     stih = round(cc_bal("STIH"), 2)
     sl_val = _f(_one(f"""
@@ -289,24 +287,22 @@ def get_posting_audit(params):
                          "Link these CCs to a P&L expense group (cc master: P&L linked + P&L group) "
                          "or the cost never reaches the P&L."))
 
-    from .revenue_policy import revenue_at_certification as _rac, UNCERTIFIED_REVENUE_CC as _USRV
+    from .revenue_policy import revenue_at_certification as _rac, UA_HOLD_FIELDS as _HOLDS
     if _rac():
-        # Revenue at certification: UWIP and the hold CCs are ASSETS (unbilled /
-        # held revenue) — linked to P&L they would cancel the revenue they carry.
-        misnatured = _rows("""
-            SELECT c.cc_code, c.cc_name, pg.group_name pl_group FROM cc_codes c
+        # UWIP is the unbilled-revenue ASSET — linked to P&L it would cancel the
+        # revenue booked against it. The hold CCs are the revenue: they must be
+        # P&L income (Revenue › Uncertified Sale).
+        uwip_pl = _rows("""SELECT c.cc_code, c.cc_name FROM cc_codes c WHERE c.cc_code='UWIP' AND c.pl_linked""")
+        holds_bad = _rows("""
+            SELECT c.cc_code, c.cc_name, c.pl_linked, pg.pl_section FROM cc_codes c
             LEFT JOIN group_master pg ON pg.id=c.pl_group_id
-            WHERE c.pl_linked AND c.cc_code = ANY(:codes)""", codes=list(_CONTRACT_ASSET_CCS))
-        checks.append(_check("misnatured", "UWIP and hold CCs are Balance-Sheet accounts (not P&L-linked)",
-                             "error" if misnatured else "ok", len(misnatured), misnatured,
-                             "CC master: turn OFF 'Also in Profit & Loss' on these. Keep them under "
-                             "Asset → Unbilled Revenue / Work-in-Progress."))
-        usrv = _rows("""SELECT c.cc_code, c.pl_linked, pg.pl_section FROM cc_codes c
-                        LEFT JOIN group_master pg ON pg.id=c.pl_group_id WHERE c.cc_code=:c""", c=_USRV)
-        ok_usrv = bool(usrv) and usrv[0]["pl_linked"] and usrv[0]["pl_section"] == "Income"
-        checks.append(_check("usrv", f"Uncertified Sale income CC ({_USRV}) exists and is P&L income",
-                             "ok" if ok_usrv else "warn", usrv[0] if usrv else "missing",
-                             hint=f"Create {_USRV}: P&L linked ON, P&L group Revenue › Uncertified Sale."))
+            WHERE c.cc_code = ANY(:codes) AND (NOT COALESCE(c.pl_linked,false) OR COALESCE(pg.pl_section,'') <> 'Income')""",
+                          codes=list(_HOLDS.values()))
+        bad = uwip_pl + holds_bad
+        checks.append(_check("misnatured", "UWIP is a Balance-Sheet asset; hold CCs are P&L income",
+                             "error" if bad else "ok", len(bad), bad,
+                             "CC master: UWIP → 'Also in Profit & Loss' OFF. SAMD / SNBQ / SUSW / SFWN → ON, "
+                             "P&L group Revenue › Uncertified Sale."))
     else:
         # Unbilled-revenue / hold CCs are P&L-linked to Revenue > Uncertified Sale
         # by design (management view). Under revenue-at-invoice nothing posts to
