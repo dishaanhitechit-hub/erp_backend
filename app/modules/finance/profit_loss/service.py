@@ -120,6 +120,23 @@ def _actual_from_ledger(project_code=None, from_date=None, to_date=None):
     pl_index = _pl_cc_index()
     mapped = {c for codes in _FORMAT_MAP.values() for c in codes}
     result = {}
+
+    # Revenue at certification: held amounts from approved uncertified
+    # statements are recognised (Dr hold CC / Cr Uncertified Sale income), so
+    # the format's hold rows show the ledger hold balances as revenue, and the
+    # Uncertified Sale income CC is not repeated under Other Income.
+    from app.modules.finance.accounting.revenue_policy import (
+        revenue_at_certification, UNCERTIFIED_REVENUE_CC,
+    )
+    if revenue_at_certification():
+        hold_rows = {"CRAP": ["SAMD"], "UCAP": ["SNBQ"], "CRHL": ["SUSW", "SFWN"]}
+        for row, codes in hold_rows.items():
+            vals = [net[c] for c in codes if c in net]
+            if vals:
+                result[row] = sum(vals)            # Dr balance = recognised held revenue
+            mapped |= set(codes)
+        mapped.add(UNCERTIFIED_REVENUE_CC)
+
     for row, codes in _FORMAT_MAP.items():
         if row in _MEMO_SALE_CODES:
             continue
@@ -142,8 +159,9 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
       CRIN  certified value (approved Certified Bills)
       CRAP / UCAP / CRHL  held amounts justified on approved Uncertified
             Statements (amendment pending / non-BOQ / hold & incomplete)
-      WIPS  claimed but neither certified nor justified on a statement
-    Totals to the amount claimed. Revenue (Actual) comes only from invoices.
+      WIPS  claimed but neither certified, held nor marked as over-billing
+    Totals to the amount claimed less over-billing. Revenue (Actual) comes
+    only from invoices.
     """
     from app.models.billingMaster import BillingMaster
     from app.models.uncertainAllocation import UncertainAllocationMaster
@@ -175,8 +193,15 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
             for key, fields in _UA_HOLD_FIELDS.items():
                 holds[key] += sum(float(getattr(line, f, 0) or 0) for f in fields) * rate
 
+    # Over-billing / calculation mistakes on the statement are claimed amounts
+    # that were wrong — not work done, so they are not work in progress.
+    overbilled = 0.0
+    for ua in uq.all():
+        for line in ua.lines:
+            overbilled += float(line.over_billing_calculation_mistake or 0) * float(line.unit_rate or 0)
+
     out = {"CRIN": certified, **holds}
-    out["WIPS"] = max(claimed - certified - sum(holds.values()), 0.0)
+    out["WIPS"] = max(claimed - certified - sum(holds.values()) - overbilled, 0.0)
     return {k: v for k, v in out.items() if v}
 
 

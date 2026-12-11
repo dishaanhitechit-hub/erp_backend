@@ -798,6 +798,7 @@ def get_profit_loss(params):
     income_by_group, expense_by_group = {}, {}
     total_income = Decimal("0")
     total_expense = Decimal("0")
+    all_rows = []                     # (cc_code, row, is_income) for the analysis columns
 
     # Every Active P&L group appears, even with no CC codes, on its own side
     for grp in pl_groups:
@@ -838,6 +839,19 @@ def get_profit_loss(params):
             bucket = expense_by_group
             total_expense -= net
         bucket.setdefault(grp_id, {}).setdefault(sg_id, []).append(row)
+        all_rows.append(((cc.cc_code or "").upper(), row, is_income))
+
+    # Budget vs Actual view: Budget / Work Done / Billed / Stock per account
+    analysis_meta = None
+    if str(params.get("analysis") or "").lower() in ("1", "true", "yes"):
+        from .pl_analysis_service import get_pl_analysis
+        maps, analysis_meta = get_pl_analysis(
+            project_code, from_date, to_date,
+            {code: Decimal(str(r["net"])) for code, r, _ in all_rows},
+            {code for code, _, inc in all_rows if inc},
+        )
+        for code, row, _ in all_rows:
+            row.update(maps.get(code) or {"budget": None, "workDone": None, "billed": None, "stock": None})
 
     unmapped = "Unmapped (no P&L group on CC)"
     income_tree = _assemble_group_tree(income_by_group, groups_map, subgroups_by_group, unmapped)
@@ -854,6 +868,7 @@ def get_profit_loss(params):
             "totalIncome": float(total_income),
             "totalExpense": float(total_expense),
             "netProfit": float(total_income - total_expense),
+            "analysis": analysis_meta,
         },
     }, 200
 

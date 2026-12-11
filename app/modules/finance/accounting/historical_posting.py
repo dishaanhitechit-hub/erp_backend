@@ -54,9 +54,16 @@ _POSTING_ORDER = [
 
 
 def _NO_GL_SOURCE_TYPES():
-    from .revenue_policy import revenue_at_invoice
-    if revenue_at_invoice():
+    """Source types that post nothing by policy (never 'pending')."""
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT, UNCERTIFIED_REVENUE_CC
+    if REVENUE_RECOGNITION_EVENT == "sale_invoice":
         return ("sale_certified_bill", "sale_claim_bill", "uncertified_statement")
+    if REVENUE_RECOGNITION_EVENT == "certified_bill":
+        from app.models.cc_code import CCCode
+        if not CCCode.query.filter_by(cc_code=UNCERTIFIED_REVENUE_CC).first():
+            # statements post once the Uncertified Sale income CC exists
+            return ("sale_claim_bill", "uncertified_statement")
+        return ("sale_claim_bill",)
     return ("sale_certified_bill",)
 
 
@@ -319,29 +326,32 @@ def get_posting_status():
                 AccountingLedger.is_reversed.is_(False),
             ).distinct()
 
-            pending_count = approved_q.filter(
-                ~Model.id.in_(posted_ids_q)
-            ).count()
+            # posted   = actually in the ledger now
+            # noPosting = approved but posts nothing BY DESIGN (claims,
+            #             certified bills, uncertified statements; GINs and
+            #             non-purchase GRNs under cost-on-receipt)
+            # pending  = should be in the ledger but is not
+            posted_count = approved_q.filter(Model.id.in_(posted_ids_q)).count()
+            not_posted = approved_q.filter(~Model.id.in_(posted_ids_q))
             if source_type in _NO_GL_SOURCE_TYPES():
-                # nothing to post for these by policy — never "pending"
                 pending_count = 0
             elif source_type == "grn":
-                # only purchase receipts carry a cost; transfers / customer
-                # supply / returnable / loan returns post nothing by design
                 from .perpetual_inventory_config import normalise_category, GRN_PURCHASE_CATEGORIES
                 pending_count = sum(
-                    1 for g in approved_q.filter(~Model.id.in_(posted_ids_q)).all()
+                    1 for g in not_posted.all()
                     if normalise_category(g.received_category) in GRN_PURCHASE_CATEGORIES
                     and any((i.current_received_qty or 0) > 0 for i in g.items))
             elif source_type == "gin":
                 from .perpetual_inventory_config import material_cost_on_receipt
-                if material_cost_on_receipt():
-                    pending_count = 0    # issues only move quantity (stock ledger)
+                pending_count = 0 if material_cost_on_receipt() else not_posted.count()
+            else:
+                pending_count = not_posted.count()
 
             status[source_type] = {
                 "totalApproved": total_approved,
-                "posted": total_approved - pending_count,
+                "posted": posted_count,
                 "pending": pending_count,
+                "noPosting": total_approved - posted_count - pending_count,
             }
         except Exception as e:
             logger.error(f"Error getting status for {source_type}: {e}")
