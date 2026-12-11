@@ -105,7 +105,9 @@ def post_stock_entry(
     unit_rate = _d(rate)
     amt = (qty * unit_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    prev = _latest_running(item_id, project_code, location_id)
+    # Balance as at this entry's date (a backdated entry must not start from
+    # a later balance); later entries are rolled forward below.
+    prev = _latest_running(item_id, project_code, location_id, before_date=transaction_date)
     prev_qty = _d(prev.running_qty) if prev else Decimal("0")
     prev_val = _d(prev.running_value) if prev else Decimal("0")
 
@@ -133,6 +135,16 @@ def post_stock_entry(
     )
     db.session.add(entry)
     db.session.flush()
+
+    # Backdated: entries dated after this one carry balances without it
+    later = StockLedger.query.filter(
+        StockLedger.item_id == item_id,
+        StockLedger.project_code == project_code,
+        StockLedger.location_id == location_id if location_id is not None else StockLedger.location_id.is_(None),
+        StockLedger.transaction_date > transaction_date,
+    ).first()
+    if later:
+        recalculate_running_balances(item_id, project_code, location_id, from_date=transaction_date)
 
     return entry
 
@@ -215,14 +227,15 @@ def reverse_stock_entry(source_type, source_id, user_id=None):
 # C7: Moving Weighted Average Cost
 # ─────────────────────────────────────────────────────────────────
 
-def get_wac(item_id, project_code, location_id):
+def get_wac(item_id, project_code, location_id, as_of=None):
     """
-    Return the current WAC rate for (item, project, location).
+    Return the WAC rate for (item, project, location) — as at as_of when
+    given (a GIN is valued at the average on its own date), else current.
 
     WAC = running_value / running_qty from the latest stock ledger entry.
     Returns Decimal("0") if no stock exists or running_qty <= 0.
     """
-    latest = _latest_running(item_id, project_code, location_id)
+    latest = _latest_running(item_id, project_code, location_id, before_date=as_of)
     if not latest:
         return Decimal("0")
     rq = _d(latest.running_qty)
@@ -305,7 +318,7 @@ def stock_ledger_item_code(key, project_code):
     return row.item_code if row else None
 
 
-def get_gin_item_rate(item_id, project_code, location_id):
+def get_gin_item_rate(item_id, project_code, location_id, as_of=None):
     """
     Return the rate to use for a GIN (stock-out) line.
     This is the WAC rate: running_value / running_qty.
@@ -313,7 +326,7 @@ def get_gin_item_rate(item_id, project_code, location_id):
     Falls back to Decimal("0") when no stock exists at that location.
     The caller should raise an error if zero-rate stock-outs are not allowed.
     """
-    return get_wac(item_id, project_code, location_id)
+    return get_wac(item_id, project_code, location_id, as_of=as_of)
 
 
 def get_stock_balance(item_id, project_code, location_id):

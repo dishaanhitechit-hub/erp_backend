@@ -167,6 +167,22 @@ def get_balance_sheet(args):
                 else:
                     L[slot].append((cc.cc_code, label, -net))
 
+        # Closing stock: material expensed at GRN but still at site, valued from
+        # the stock ledger — an asset, and the same amount less cost (more profit)
+        from app.modules.finance.accounting.closing_stock import closing_stock_active, stock_total
+        if closing_stock_active():
+            stock = stock_total(to_date, project_code)
+            if stock:
+                # shown on Stock in Hand (STIH), added to its ledger balance (0 normally)
+                idx = next((k for k, it in enumerate(A["B1"]) if it[0] == "STIH"), None)
+                if idx is None:
+                    stih = CCCode.query.filter_by(cc_code="STIH").first()
+                    A["B1"].append(("STIH", stih.cc_name if stih else "Stock in Hand", stock))
+                else:
+                    code, label, val = A["B1"][idx]
+                    A["B1"][idx] = (code, label, val + stock)
+                pl_net -= stock
+
         # Vendors / customers
         v_ids = [k[1] for k in bal if k[0] == "Vendor" and k[1]]
         vendors = {v.id: v for v in Vendor.query.filter(Vendor.id.in_(v_ids)).all()} if v_ids else {}

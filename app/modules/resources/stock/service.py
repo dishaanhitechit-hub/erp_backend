@@ -413,83 +413,35 @@ def get_stock_item_detail(project_code, item_code=None, is_asset=False, search=N
 # Groups by CC code, shows each item's running qty/value/WAC
 # ══════════════════════════════════════════════════════════════════
 
+def _stock_in_hand(project_code, as_of_date):
+    """
+    Stock in hand from the shared valuation (accounting/closing_stock.py) —
+    the same figure the Balance Sheet shows on STIH. Item name and unit come
+    with it (one batched lookup), so no further queries are needed.
+    """
+    from app.modules.finance.accounting.closing_stock import stock_items
+    return stock_items(as_of_date, project_code)
+
+
 def get_stock_ledger_summary(project_code, as_of_date=None):
-    from app.models.stockLedger import StockLedger
-    from sqlalchemy import func as sqlfunc
-
-    # Subquery: latest stock_ledger entry per (item, project, location)
-    # Include reversal entries — their running_qty/running_value reflect the
-    # actual post-cancellation balance after recalculate_running_balances().
-    filters = [
-        StockLedger.project_code == project_code,
-    ]
-    if as_of_date:
-        filters.append(StockLedger.transaction_date <= as_of_date)
-
-    sub = (
-        db.session.query(
-            StockLedger.item_id,
-            StockLedger.item_code,
-            StockLedger.location_id,
-            sqlfunc.max(StockLedger.id).label("max_id"),
-        )
-        .filter(*filters)
-        .group_by(StockLedger.item_id, StockLedger.item_code, StockLedger.location_id)
-        .subquery()
-    )
-
-    rows = (
-        db.session.query(
-            StockLedger.item_id,
-            StockLedger.item_code,
-            StockLedger.location_id,
-            StockLedger.running_qty,
-            StockLedger.running_value,
-        )
-        .join(sub, StockLedger.id == sub.c.max_id)
-        .filter(StockLedger.running_qty > 0)
-        .all()
-    )
-
-    if not rows:
+    items = _stock_in_hand(project_code, as_of_date)
+    if not items:
         return res("Stock ledger summary fetched", [], 200)
 
-    # Enrich with item master + CC code info
-    item_codes = list({r.item_code for r in rows if r.item_code})
-    item_map = {}
-    if item_codes:
-        for i in db.session.query(Item).options(joinedload(Item.unit)).filter(Item.item_code.in_(item_codes)).all():
-            item_map[i.item_code] = i
-
-    cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})
-    cc_map = {}
-    if cc_ids:
-        for cc in db.session.query(CCCode).filter(CCCode.id.in_(cc_ids)).all():
-            cc_map[cc.id] = cc
-
-    groups = defaultdict(lambda: {"items": [], "totalValue": Decimal("0")})
-
-    for r in rows:
-        rq = Decimal(str(r.running_qty or 0))
-        rv = Decimal(str(r.running_value or 0))
-        wac = (rv / rq).quantize(Decimal("0.01")) if rq > 0 else Decimal("0")
-
-        master = item_map.get(r.item_code)
-        cc_id = master.cc_code_id if master else None
-        cc = cc_map.get(cc_id) if cc_id else None
-        group_key = cc_id or "__none__"
-
-        groups[group_key]["ccCode"] = cc.cc_code if cc else None
-        groups[group_key]["ccName"] = cc.cc_name if cc else None
-        groups[group_key]["totalValue"] += rv
-        groups[group_key]["items"].append({
-            "itemId": r.item_id,
-            "itemCode": r.item_code,
-            "itemName": master.item_name if master else None,
-            "unit": master.unit.unit_name if master and master.unit else None,
-            "locationId": r.location_id,
+    groups = {}
+    for r in items:
+        rq, rv = Decimal(str(r["qty"])), r["value"]
+        g = groups.setdefault(r["ccCode"], {"ccCode": r["ccCode"], "ccName": r["ccName"],
+                                            "totalValue": Decimal("0"), "items": []})
+        g["totalValue"] += rv
+        g["items"].append({
+            "itemId": r["itemId"],
+            "itemCode": r["itemCode"],
+            "itemName": r["itemName"],
+            "unit": r["unit"],
+            "locationId": r["locationId"],
             "closingQty": float(rq),
-            "wacRate": float(wac),
+            "wacRate": float((rv / rq).quantize(Decimal("0.01"))) if rq > 0 else 0.0,
             "closingValue": float(rv),
         })
 
@@ -500,12 +452,8 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
             "ccCode": gdata["ccCode"],
             "ccName": gdata["ccName"],
             "totalValue": float(gdata["totalValue"]),
-            "items": [
-                {"slNo": f"{sl}.{i}", **item}
-                for i, item in enumerate(gdata["items"], start=1)
-            ],
+            "items": [{"slNo": f"{sl}.{i}", **item} for i, item in enumerate(gdata["items"], start=1)],
         })
-
     return res("Stock ledger summary fetched", result, 200)
 
 
@@ -676,13 +624,11 @@ def get_closing_stock_detail(closing_stock_id):
 
 def create_closing_stock(project_code, financial_year_id, closing_date, description, user_id):
     """
-    Snapshot the stock_ledger running balances as of closing_date
-    and store them as a ClosingStock record.
+    Snapshot stock in hand as of closing_date — the same valuation the
+    Balance Sheet counts as Closing Stock — and store it as a ClosingStock record.
     """
     from app.models.closingStock import ClosingStockMaster, ClosingStockItem
-    from app.models.stockLedger import StockLedger
     from app.models.accounting import FinancialYear
-    from sqlalchemy import func as sqlfunc
 
     fy = FinancialYear.query.get(financial_year_id)
     if not fy:
@@ -700,48 +646,8 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
             None, 409
         )
 
-    # Get latest stock position per (item, location) as of closing_date
-    sub = (
-        db.session.query(
-            StockLedger.item_id,
-            StockLedger.item_code,
-            StockLedger.location_id,
-            sqlfunc.max(StockLedger.id).label("max_id"),
-        )
-        .filter(
-            StockLedger.is_reversal == False,
-            StockLedger.project_code == project_code,
-            StockLedger.transaction_date <= closing_date,
-        )
-        .group_by(StockLedger.item_id, StockLedger.item_code, StockLedger.location_id)
-        .subquery()
-    )
-
-    rows = (
-        db.session.query(
-            StockLedger.item_id,
-            StockLedger.item_code,
-            StockLedger.location_id,
-            StockLedger.running_qty,
-            StockLedger.running_value,
-        )
-        .join(sub, StockLedger.id == sub.c.max_id)
-        .filter(StockLedger.running_qty > 0)
-        .all()
-    )
-
-    # Enrich with item + CC info
-    item_codes = list({r.item_code for r in rows if r.item_code})
-    item_map = {}
-    if item_codes:
-        for i in db.session.query(Item).options(joinedload(Item.unit)).filter(Item.item_code.in_(item_codes)).all():
-            item_map[i.item_code] = i
-
-    cc_ids = list({item_map[c].cc_code_id for c in item_codes if c in item_map and item_map[c].cc_code_id})
-    cc_map = {}
-    if cc_ids:
-        for cc in db.session.query(CCCode).filter(CCCode.id.in_(cc_ids)).all():
-            cc_map[cc.id] = cc
+    # Same valuation as the Balance Sheet's Closing Stock
+    items = _stock_in_hand(project_code, closing_date)
 
     # Create master
     master = ClosingStockMaster(
@@ -758,31 +664,23 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
     total_value = Decimal("0")
     total_items = 0
 
-    for r in rows:
-        rq = Decimal(str(r.running_qty or 0))
-        rv = Decimal(str(r.running_value or 0))
+    for r in items:
+        rq, rv = Decimal(str(r["qty"])), r["value"]
         if rq <= 0:
             continue
-
-        wac = (rv / rq).quantize(Decimal("0.01")) if rq > 0 else Decimal("0")
-        m = item_map.get(r.item_code)
-        cc_id = m.cc_code_id if m else None
-        cc = cc_map.get(cc_id) if cc_id else None
-
-        item_entry = ClosingStockItem(
+        db.session.add(ClosingStockItem(
             closing_stock_id=master.id,
-            item_id=r.item_id,
-            item_code=r.item_code,
-            item_name=m.item_name if m else None,
-            unit=m.unit.unit_name if m and m.unit else None,
-            cc_code=cc.cc_code if cc else None,
-            cc_name=cc.cc_name if cc else None,
-            location_id=r.location_id,
+            item_id=r["itemId"],
+            item_code=r["itemCode"],
+            item_name=r["itemName"],
+            unit=r["unit"],
+            cc_code=r["ccCode"],
+            cc_name=r["ccName"],
+            location_id=r["locationId"],
             closing_qty=rq,
-            wac_rate=wac,
+            wac_rate=(rv / rq).quantize(Decimal("0.01")),
             closing_value=rv,
-        )
-        db.session.add(item_entry)
+        ))
         total_value += rv
         total_items += 1
 

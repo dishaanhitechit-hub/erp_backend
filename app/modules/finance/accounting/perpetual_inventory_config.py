@@ -114,8 +114,10 @@ PB_NO_VENDOR_PAYABLE_CATEGORIES = {"Site_Transfer_Order", "Customer_Supply_Order
 #     PB   → Dr GRNC (clears the accrual) [+/- price variance] / Cr Vendor
 #     GIN  → Project_Consumption: no GL (already costed at receipt);
 #            vendor returns reverse the cost (Dr Vendor / Cr item CC)
-#   Unused material at site at a period end is brought back as closing
-#   stock by a period-end valuation entry (see ACCOUNTING_FIXES.md).
+#   Unused material at site is brought back as CLOSING STOCK by the reports
+#   (closing_stock.py): valued from the stock ledger, shown as a current
+#   asset in the Balance Sheet and deducted from cost in the P&L
+#   (consumed = opening stock + received − closing stock). No posting.
 #
 # "on_issue" (perpetual inventory — stores with GIN discipline):
 #     GRN  → Dr STIH / Cr GRNC;  GIN → Dr item CC / Cr STIH

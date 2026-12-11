@@ -231,36 +231,33 @@ def _to_format(by_real_code):
 
 def _stock_from_ledger(project_code=None, from_date=None, to_date=None):
     """
-    Stock column (memo): value of material still on hand per the stock
-    ledger as of to_date (received - issued, at weighted average cost),
-    on the row of the item's material CC. It is only as good as the GIN
-    entries: material consumed but never issued on a GIN still shows here.
-    Closing stock is a balance, so from_date does not apply.
+    Stock column: material still at site as at to_date (stock ledger, WAC),
+    on the row of the item's cost CC — the closing stock counted in the
+    accounts (see accounting/closing_stock.py).
     """
-    from app.models.stockLedger import StockLedger as SL
-    from app.models.item import Item
+    from app.modules.finance.accounting.closing_stock import stock_by_cc
+    return _to_format({k.upper(): float(v) for k, v in stock_by_cc(to_date, project_code).items()})
 
-    sq = db.session.query(func.max(SL.id).label("max_id"))
-    if project_code:
-        sq = sq.filter(SL.project_code == project_code)
-    if to_date:
-        sq = sq.filter(SL.transaction_date <= to_date)
-    sq = sq.group_by(SL.item_id, SL.project_code, SL.location_id).subquery()
-    rows = (db.session.query(SL.item_code, SL.running_value)
-            .join(sq, SL.id == sq.c.max_id)
-            .filter(SL.running_qty > 0).all())
-    codes = {r.item_code for r in rows if r.item_code}
-    item_cc = {}
-    if codes:
-        for it, cc in (db.session.query(Item.item_code, CCCode.cc_code)
-                       .join(CCCode, CCCode.id == Item.cc_code_id)
-                       .filter(Item.item_code.in_(list(codes))).all()):
-            item_cc[it] = cc.upper()
-    by_cc = {}
-    for r in rows:
-        cc = item_cc.get(r.item_code, "DRMC")
-        by_cc[cc] = by_cc.get(cc, 0.0) + float(r.running_value or 0)
-    return _to_format(by_cc)
+
+def _consumed(actual_map, project_code, from_date, to_date):
+    """
+    Actual for material is what was CONSUMED, not what was received:
+        received (GRN, ledger) + opening stock − closing stock.
+    """
+    from app.modules.finance.accounting.closing_stock import closing_stock_active, period_stock
+    if not closing_stock_active():
+        return actual_map
+    opening, closing = period_stock(from_date, to_date, project_code)
+    change = {}
+    for code, v in opening.items():
+        change[code.upper()] = change.get(code.upper(), 0.0) + float(v)
+    for code, v in closing.items():
+        change[code.upper()] = change.get(code.upper(), 0.0) - float(v)
+    out = dict(actual_map)
+    for code, v in _to_format(change).items():
+        if v:
+            out[code] = (out.get(code) or 0.0) + v
+    return out
 
 
 def get_pl_report(args):
@@ -353,13 +350,14 @@ def get_pl_report(args):
         }
 
         # ── D. ACTUAL — net posted amounts from the accounting ledger ──
-        actual_map = _actual_from_ledger(project_code, from_date, to_date)
+        actual_map = _consumed(_actual_from_ledger(project_code, from_date, to_date),
+                               project_code, from_date, to_date)
 
         # ── E. WORK DONE — expenses: as actual; sale: billing pipeline memo ──
         work_done_map = {k: v for k, v in actual_map.items() if k not in _SALE_CODES}
         work_done_map.update(_work_done_memo(project_code, from_date, to_date))
 
-        # ── F. STOCK — closing stock values from accounting ledger ──
+        # ── F. STOCK — closing stock (material at site, from the stock ledger) ──
         stock_map = _stock_from_ledger(project_code, from_date, to_date)
 
         # Budgets and bills are keyed by real CC codes → re-key onto the format

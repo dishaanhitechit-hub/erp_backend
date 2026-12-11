@@ -16,6 +16,7 @@ from app.models.cc_code import CCCode
 from app.models.category_group import GroupMaster, SubGroupMaster
 from app.models.vendor import Vendor
 from app.models.bankCash import BankCash
+from .perpetual_inventory_config import SIH_CC_CODE as SIH_CC
 
 
 def _parse_date(s):
@@ -857,6 +858,38 @@ def get_profit_loss(params):
     income_tree = _assemble_group_tree(income_by_group, groups_map, subgroups_by_group, unmapped)
     expense_tree = _assemble_group_tree(expense_by_group, groups_map, subgroups_by_group, unmapped)
 
+    # Material is expensed at GRN; what is still at site is brought back as
+    # stock: consumed = opening stock + received − closing stock.
+    stock_meta = None
+    from .closing_stock import closing_stock_active, period_stock
+    if closing_stock_active():
+        opening_cc, closing_cc = period_stock(from_date, to_date, project_code)
+        opening = sum(opening_cc.values(), Decimal("0"))
+        closing = sum(closing_cc.values(), Decimal("0"))
+        stock_rows = []
+        for key, label, amt, sign in (("open", "Opening Stock (material at site)", opening, 1),
+                                      ("close", "Less: Closing Stock (material at site)", closing, -1)):
+            if not amt:
+                continue
+            stock_rows.append({
+                "type": "account", "ccId": f"stock_{key}", "ccCode": "STOCK", "ccName": label,
+                "plLinked": True, "inactive": False,
+                "debit": float(amt) if sign > 0 else 0.0,
+                "credit": float(amt) if sign < 0 else 0.0,
+                "net": float(sign * amt),
+                "_reconType": "STOCK",
+            })
+        if stock_rows:
+            change = opening - closing
+            total_expense += change
+            expense_tree.append({
+                "groupId": "stock", "groupName": "Changes in Inventory (Stock)", "sortOrder": None,
+                "subGroups": [], "accounts": stock_rows, "total": float(change),
+            })
+        stock_meta = {"opening": float(opening), "closing": float(closing),
+                      "openingByCc": {k: float(v) for k, v in opening_cc.items()},
+                      "closingByCc": {k: float(v) for k, v in closing_cc.items()}}
+
     return {
         "message": "OK",
         "data": {
@@ -869,6 +902,7 @@ def get_profit_loss(params):
             "totalExpense": float(total_expense),
             "netProfit": float(total_income - total_expense),
             "analysis": analysis_meta,
+            "stock": stock_meta,
         },
     }, 200
 
@@ -1183,10 +1217,21 @@ def get_balance_sheet_report(params):
         return net + _d(nq.scalar())
 
     from datetime import timedelta
+    from .closing_stock import closing_stock_active, stock_total
     total_outside = _outside_net()                     # Dr-positive
     # brought forward = everything up to the day before from_date
     brought_fwd = _outside_net(from_date - timedelta(days=1)) if from_date else Decimal("0")
     current = total_outside - brought_fwd
+
+    # Closing stock (material expensed at GRN, still at site): an asset, and
+    # the same amount less cost in the P&L — brought forward carries the stock
+    # at the start of the period, the current period its change.
+    closing_stock = Decimal("0")
+    if closing_stock_active():
+        closing_stock = stock_total(as_of_date, project_code)
+        stock_bf = stock_total(from_date - timedelta(days=1), project_code) if from_date else Decimal("0")
+        brought_fwd -= stock_bf
+        current -= (closing_stock - stock_bf)
 
     pl_section = None
     pl_rows = []
@@ -1223,52 +1268,33 @@ def get_balance_sheet_report(params):
             "counted": True,
         }
 
+    if closing_stock:
+        # Stock in Hand (STIH): its ledger balance (0 under cost on receipt)
+        # plus the material still at site, valued from the stock ledger
+        stih_row = None
+        for sgs in asset_by_group.values():
+            for rows in sgs.values():
+                stih_row = next((r for r in rows if r.get("ccCode") == SIH_CC), stih_row)
+        if stih_row is None:
+            stih = CCCode.query.filter_by(cc_code=SIH_CC).first()
+            stih_row = {"type": "account", "ccId": stih.id if stih else "stock_close",
+                        "ccCode": SIH_CC, "ccName": stih.cc_name if stih else "Stock in Hand",
+                        "debit": 0.0, "credit": 0.0, "net": 0.0}
+            if not stih:
+                stih_row["_reconType"] = "STOCK"
+            grp_id = stih.group_id if stih and stih.group_id in bs_groups_map else next(
+                (g.id for g in bs_groups if "current asset" in (g.group_name or "").lower()), None)
+            asset_by_group.setdefault(grp_id, {}).setdefault(stih.sub_group_id if stih else None, []).append(stih_row)
+        stih_row["debit"] = float(_d(stih_row["debit"]) + closing_stock)
+        stih_row["net"] = float(_d(stih_row["net"]) + closing_stock)
+        stih_row["closingStock"] = float(closing_stock)
+        total_assets += closing_stock
+
     # Build group trees now that all groups, bank/cash and P&L are in the buckets
     asset_groups = _build_bs_group_tree(asset_by_group)
     liability_groups = _build_bs_group_tree(liability_by_group)
 
-    # 9. Stock-in-Hand memo — from stock_ledger (not part of double-entry totals)
-    # In direct-expense mode, stock is tracked in the stock ledger but not in
-    # the accounting ledger. This section shows the current stock value from
-    # the stock_ledger so management can see what material is on hand.
-    stock_memo = None
-    from app.modules.finance.accounting.perpetual_inventory_config import PERPETUAL_INVENTORY_ENABLED
-    if not PERPETUAL_INVENTORY_ENABLED:
-        from app.models.stockLedger import StockLedger as SL
-        sl_filters = [SL.project_code == project_code] if project_code else []
-        if as_of_date:
-            sl_filters.append(SL.transaction_date <= as_of_date)
-
-        sl_sub = (
-            db.session.query(
-                SL.item_id,
-                SL.item_code,
-                SL.location_id,
-                func.max(SL.id).label("max_id"),
-            )
-            .filter(*sl_filters)
-            .group_by(SL.item_id, SL.item_code, SL.location_id)
-            .subquery()
-        )
-
-        sl_rows = (
-            db.session.query(
-                func.coalesce(func.sum(SL.running_value), 0).label("total_value"),
-                func.coalesce(func.sum(SL.running_qty), 0).label("total_qty"),
-            )
-            .join(sl_sub, SL.id == sl_sub.c.max_id)
-            .filter(SL.running_qty > 0)
-            .first()
-        )
-
-        total_stock_value = Decimal(str(sl_rows.total_value)) if sl_rows else Decimal("0")
-        if total_stock_value > 0:
-            stock_memo = {
-                "type": "stockMemo",
-                "label": "Stock in Hand (from Stock Ledger)",
-                "value": float(total_stock_value),
-                "_memo": True,
-            }
+    stock_memo = None   # closing stock is counted above, not a memo
 
     return {
         "message": "OK",
@@ -1315,6 +1341,9 @@ def get_reconciliation(params):
 
     # Profit & Loss A/c (Balance Sheet equity row): every income / expense
     # posting behind it. pl_bf = before from_date, pl_cur = from from_date.
+    if account_type == "STOCK":
+        return _stock_reconciliation(str(account_id), from_date, to_date, project_code)
+
     pl_part = None
     if account_type == "PL":
         pl_part = str(account_id)
@@ -1396,6 +1425,45 @@ def get_reconciliation(params):
         label = SOURCE_TYPE_LABELS.get(src_type, src_type or "Other")
         by_source.setdefault(label, []).append(entry)
 
+    if account_type == "CC":
+        # STIH shows the material at site (closing stock) on top of its ledger
+        from .closing_stock import closing_stock_active, stock_items, stock_narration
+        cc_obj = CCCode.query.get(account_id)
+        if cc_obj and cc_obj.cc_code == SIH_CC and closing_stock_active():
+            st = []
+            for it in stock_items(to_date, project_code):
+                v = float(it["value"])
+                total_dr += _d(v)
+                st.append({"date": _fmt_date(to_date), "voucherNo": it["itemCode"], "sourceId": None,
+                           "projectCode": it["projectCode"], "drCr": "Dr", "debit": v, "credit": 0.0,
+                           "narration": stock_narration("Closing stock", it),
+                           "link": None, "isCancelled": False, "cancelLabel": None})
+            if st:
+                by_source["Closing stock (material at site)"] = st
+
+    if account_type == "PL":
+        # the stock adjustment inside the P&L A/c (see closing_stock.py)
+        from .closing_stock import closing_stock_active, stock_total, opening_date
+        if closing_stock_active():
+            st = []
+            if pl_part == "pl_cur" and from_date:
+                st.append(("Opening stock", opening_date(from_date), "Dr", stock_total(opening_date(from_date), project_code)))
+            st.append(("Closing stock", to_date, "Cr", stock_total(to_date, project_code)))
+            entries = []
+            for label, d, side, amt in st:
+                if not amt:
+                    continue
+                dr = float(amt) if side == "Dr" else 0.0
+                cr = float(amt) if side == "Cr" else 0.0
+                total_dr += _d(dr)
+                total_cr += _d(cr)
+                entries.append({"date": _fmt_date(d), "voucherNo": "STOCK", "sourceId": None,
+                                "projectCode": project_code, "drCr": side, "debit": dr, "credit": cr,
+                                "narration": f"{label} — material at site, valued from the stock ledger",
+                                "link": None, "isCancelled": False, "cancelLabel": None})
+            if entries:
+                by_source["Stock adjustment"] = entries
+
     account_name = ("Profit & Loss A/c" + (" — brought forward" if pl_part == "pl_bf" else
                     " — current period" if pl_part == "pl_cur" else "")
                     if account_type == "PL" else _get_account_name(account_type, account_id))
@@ -1430,6 +1498,39 @@ def get_reconciliation(params):
             "groups": groups,
         },
     }, 200
+
+
+def _stock_reconciliation(part, from_date, to_date, project_code):
+    """Item-wise make-up of the Opening / Closing Stock rows."""
+    from .closing_stock import stock_items, opening_date, stock_narration
+    if part not in ("open", "close", "stock_open", "stock_close"):
+        return {"message": f"Unknown stock row: {part}", "data": []}, 400
+    is_open = part.endswith("open")
+    as_of = opening_date(from_date) if is_open else to_date
+    items = stock_items(as_of, project_code) if (as_of or not is_open) else []
+    side = "Dr" if is_open else "Cr"
+    by_cc, total = {}, Decimal("0")
+    for it in sorted(items, key=lambda r: (r["ccCode"] or "", r["itemCode"] or "")):
+        total += it["value"]
+        v = float(it["value"])
+        by_cc.setdefault(f'{it["ccCode"]} - {it["ccName"]}', []).append({
+            "date": _fmt_date(as_of), "voucherNo": it["itemCode"], "sourceId": None,
+            "projectCode": it["projectCode"], "drCr": side,
+            "debit": v if side == "Dr" else 0.0, "credit": v if side == "Cr" else 0.0,
+            "narration": stock_narration("Opening stock" if is_open else "Closing stock", it),
+            "link": None, "isCancelled": False, "cancelLabel": None,
+        })
+    groups = [{"sourceType": k, "entries": e, "count": len(e),
+               "totalDebit": sum(x["debit"] for x in e), "totalCredit": sum(x["credit"] for x in e)}
+              for k, e in by_cc.items()]
+    groups.sort(key=lambda g: g["totalDebit"] + g["totalCredit"], reverse=True)
+    return {"message": "OK", "data": {
+        "accountType": "STOCK", "accountId": part,
+        "accountName": ("Opening" if is_open else "Closing") + " Stock — material at site",
+        "fromDate": _fmt_date(as_of), "toDate": _fmt_date(as_of), "projectCode": project_code,
+        "totalDebit": float(total) if is_open else 0.0, "totalCredit": 0.0 if is_open else float(total),
+        "net": float(total if is_open else -total), "groups": groups,
+    }}, 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════
