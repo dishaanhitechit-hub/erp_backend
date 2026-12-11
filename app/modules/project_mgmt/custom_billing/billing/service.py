@@ -194,6 +194,68 @@ def _rows_qty(items_raw, boq_raw):
     return out
 
 
+def claim_certification_status_bulk(claim_bill_ids, exclude_id=None):
+    """
+    {claim_id: status} for many claims in 4 queries (no per-claim queries):
+      certified  — rows covered by APPROVED certified bills
+      inProgress — rows covered by draft / pending certified bills (they
+                   reserve the qty until approved, rejected, cancelled or
+                   deleted — then it is free again automatically)
+      left       — claim − (certified + inProgress), never below 0
+    exclude_id: a certified bill being edited — its own qty is not counted.
+    Amounts at the claim rows' rates.
+    """
+    ids = list({int(i) for i in claim_bill_ids if i})
+    if not ids:
+        return {}
+    claim_rows = {}                       # claim_id → {(typ, sl): (qty, rate)}
+    approved, pending = {}, {}            # claim_id → {(typ, sl): qty}
+    for typ, model in (("item", BillingItem), ("boq", BillingBoqItem)):
+        for cid, sl, qty, rate in (db.session.query(model.billing_id, model.sl_no,
+                                                     func.sum(model.claim_qty), func.max(model.rate))
+                                   .filter(model.billing_id.in_(ids))
+                                   .group_by(model.billing_id, model.sl_no).all()):
+            claim_rows.setdefault(cid, {})[(typ, sl)] = (Decimal(str(qty or 0)), Decimal(str(rate or 0)))
+        q = (db.session.query(BillingMaster.claim_bill_id, model.sl_no, BillingMaster.workflow_status,
+                              func.sum(model.claim_qty))
+             .join(BillingMaster, BillingMaster.id == model.billing_id)
+             .filter(BillingMaster.claim_bill_id.in_(ids),
+                     BillingMaster.mode == "sale_certified_bill",
+                     BillingMaster.workflow_status.notin_(_INACTIVE_BILL)))
+        if exclude_id:
+            q = q.filter(BillingMaster.id != exclude_id)
+        for cid, sl, status, qty in q.group_by(BillingMaster.claim_bill_id, model.sl_no,
+                                                BillingMaster.workflow_status).all():
+            bucket = (approved if status == "Approved" else pending).setdefault(cid, {})
+            bucket[(typ, sl)] = bucket.get((typ, sl), Decimal("0")) + Decimal(str(qty or 0))
+
+    out = {}
+    for cid in ids:
+        rows = claim_rows.get(cid, {})
+        a_map, p_map = approved.get(cid, {}), pending.get(cid, {})
+        claim_amt = cert_amt = prog_amt = left_amt = Decimal("0")
+        fully = bool(rows)
+        for k, (qty, rate) in rows.items():
+            a, p_ = a_map.get(k, Decimal("0")), p_map.get(k, Decimal("0"))
+            left = max(qty - a - p_, Decimal("0"))
+            claim_amt += qty * rate
+            cert_amt += min(a, qty) * rate
+            prog_amt += min(p_, max(qty - a, Decimal("0"))) * rate
+            left_amt += left * rate
+            if left > Decimal("0.0001"):
+                fully = False
+        out[cid] = {
+            "claimAmount": float(claim_amt), "certifiedAmount": float(cert_amt),
+            "inProgressAmount": float(prog_amt), "leftAmount": float(left_amt),
+            "fullyCertified": fully,
+        }
+    return out
+
+
+def claim_certification_status(claim_bill_id, exclude_id=None):
+    return claim_certification_status_bulk([claim_bill_id], exclude_id).get(int(claim_bill_id), {})
+
+
 def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
     """
     A client certifies part (or all) of a CLAIM — never more. Per claim row:
@@ -214,10 +276,10 @@ def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
         prev = done.get(k, Decimal("0"))
         if prev + qty > claimed + Decimal("0.0001"):
             left = max(claimed - prev, Decimal("0"))
-            errors.append(f"{lbl}: certifying {qty.normalize():f} but only {left.normalize():f} of the claimed "
-                          f"{claimed.normalize():f} is left (already certified {prev.normalize():f})")
+            errors.append(f"{lbl}: only {left.normalize():f} left on the claim (claimed {claimed.normalize():f}, "
+                          f"already certified {prev.normalize():f}) — you entered {qty.normalize():f}")
     if errors:
-        raise ValueError("Certified qty cannot be more than the claim — " + "; ".join(errors[:8])
+        raise ValueError("Certified qty is more than what is left on the claim. " + "; ".join(errors[:8])
                          + (" …" if len(errors) > 8 else ""))
 
 
@@ -1082,14 +1144,41 @@ def get_billing_list(data):
                 )
             )
 
-        rows = query.order_by(BillingMaster.id.desc()).all()
+        from sqlalchemy.orm import joinedload
+        rows = query.options(joinedload(BillingMaster.creator)).order_by(BillingMaster.id.desc()).all()
 
+        # Picking a claim for a NEW / edited certified bill: hide claims that
+        # are fully certified (approved + in-progress bills cover every row).
+        # keepClaimBillId keeps the claim of the bill being edited.
+        for_cert = str(data.get("forCertification") or "").lower() in ("1", "true", "yes")
+        keep_id = int(data.get("keepClaimBillId") or 0) or None
+        exclude_bill = int(data.get("excludeCertifiedBillId") or 0) or None
+        cert_status = {}
+        if for_cert:
+            statuses = claim_certification_status_bulk([r.id for r in rows], exclude_id=exclude_bill)
+            kept = []
+            for row in rows:
+                st = statuses.get(row.id) or {}
+                if st.get("fullyCertified") and row.id != keep_id:
+                    continue
+                cert_status[row.id] = st
+                kept.append(row)
+            rows = kept
+
+        # order-level figures are the same for every bill of a sale order:
+        # compute them once per (order, mode), not once per row
+        per_order = {}
         result = []
         for row in rows:
-            mode      = row.mode
-            billed    = _get_billed_amount(row.og_sale_order_erp_no, row.project_code, mode)
-            order_fin = _get_order_financials(row.og_sale_order_erp_no, row.project_code)
-            bills     = _bills_under_og_so(row.og_sale_order_erp_no, row.project_code, mode)
+            mode = row.mode
+            key = (row.og_sale_order_erp_no, row.project_code, mode)
+            if key not in per_order:
+                per_order[key] = (
+                    _get_billed_amount(row.og_sale_order_erp_no, row.project_code, mode),
+                    _get_order_financials(row.og_sale_order_erp_no, row.project_code),
+                    _bills_under_og_so(row.og_sale_order_erp_no, row.project_code, mode),
+                )
+            billed, order_fin, bills = per_order[key]
 
             order_basic = Decimal(str(order_fin["basicAmount"])) if order_fin else Decimal('0')
             job_balance = float(order_basic - billed)
@@ -1116,6 +1205,7 @@ def get_billing_list(data):
                 "createdAt":           _fmt_date(row.created_at),
                 "createdTs":           created_ts(row.created_at),
                 "billsUnderOgSo":      bills,
+                **({"certification": cert_status[row.id]} if row.id in cert_status else {}),
             })
 
         return res("Billing list fetched", result, 200)
