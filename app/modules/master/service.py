@@ -1023,11 +1023,17 @@ def create_group(data):
         createdBy = None
     head_under = data.get("headUnder")
     pl_section = data.get("plSection") if head_under == "Profit & Loss" else None
+    from app.modules.master.budget_sections import clean_section
+    try:
+        budget_section = clean_section(data.get("budgetSection")) if head_under == "Profit & Loss" else None
+    except ValueError as e:
+        return res(str(e), [], 400)
 
     group = GroupMaster(
         group_name=data.get("groupName"),
         head_under=head_under,
         pl_section=pl_section,
+        budget_section=budget_section,
         created_by=createdBy
     )
 
@@ -1041,6 +1047,7 @@ def create_group(data):
             "groupName": group.group_name,
             "headUnder": group.head_under,
             "plSection": group.pl_section,
+            "budgetSection": group.budget_section,
         }],
         200
     )
@@ -1119,8 +1126,15 @@ def update_group(groupId, data):
     if new_head_under == "Profit & Loss":
         if "plSection" in data:
             group.pl_section = data["plSection"] or None
+        if "budgetSection" in data:
+            from app.modules.master.budget_sections import clean_section
+            try:
+                group.budget_section = clean_section(data["budgetSection"])
+            except ValueError as e:
+                return res(str(e), [], 400)
     else:
         group.pl_section = None
+        group.budget_section = None
 
     db.session.commit()
 
@@ -1131,6 +1145,7 @@ def update_group(groupId, data):
             "groupName": group.group_name,
             "headUnder": group.head_under,
             "plSection": group.pl_section,
+            "budgetSection": group.budget_section,
         }],
         200
     )
@@ -1205,6 +1220,7 @@ def _load_group_rows():
             "groupName": group.group_name,
             "headUnder": group.head_under,
             "plSection": group.pl_section,
+            "budgetSection": group.budget_section,
             "sortOrder": group.sort_order,
             "status": group.status
         })

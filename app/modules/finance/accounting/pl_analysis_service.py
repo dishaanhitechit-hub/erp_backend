@@ -73,24 +73,9 @@ def _budget_maps(project_code):
             "total": float(b.grand_total or 0),
         })
 
-    out = defaultdict(Decimal)
-    ids = [b.id for b in chosen]
-    if ids:
-        rows = (db.session.query(BudgetItemCCCode.cc_code, func.sum(BudgetItemCCCode.cc_total))
-                .join(BudgetItem, BudgetItem.id == BudgetItemCCCode.budget_item_id)
-                .filter(BudgetItem.budget_id.in_(ids))
-                .group_by(BudgetItemCCCode.cc_code).all())
-        for code, amt in rows:
-            # DRCW (Composite Work Charges) is the budget screen's read-only sum
-            # of the other direct CCs — adding it would count them twice.
-            if code and code.strip().upper() != "DRCW":
-                out[code.strip().upper()] += _d(amt)
-        for b in chosen:
-            od = b.overhead_data or {}
-            for e in (od.get("projectOverhead") or []) + (od.get("employeeOverhead") or []):
-                code = (e.get("ccCode") or "").strip().upper()
-                if code:
-                    out[code] += _d(e.get("estimatedCost"))
+    # matched by CC id → current code (a later rename / re-code still meets its actuals)
+    from app.modules.project_mgmt.contract.budget.service import budget_amounts_by_cc
+    out = budget_amounts_by_cc(budgets=chosen)
     return out, meta
 
 

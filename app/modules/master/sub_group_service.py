@@ -12,6 +12,7 @@ from app.extensions import db
 from app.response import res
 from app.models.category_group import GroupMaster, SubGroupMaster, SUB_GROUP_MAX_LEVELS
 from app.models.cc_code import CCCode
+from app.modules.master.budget_sections import clean_section, section_label
 
 CODE_MAX_LEN = 50
 CODE_PATTERN = re.compile(r"^[A-Z0-9_-]+$")
@@ -151,7 +152,33 @@ def row(sub):
         "canHaveChildren": sub.level < SUB_GROUP_MAX_LEVELS - 1,
         "sortOrder": sub.sort_order,
         "status": sub.status,
+        "budgetSection": sub.budget_section,
+        "budgetSectionLabel": section_label(sub.budget_section),
+        # what applies when this one is not set: nearest flagged parent, else the group
+        "budgetSectionInherited": _inherited_section(sub),
     }
+
+
+def _inherited_section(sub):
+    node = sub.parent
+    while node is not None:
+        if node.budget_section:
+            return section_label(node.budget_section)
+        node = node.parent
+    return section_label(sub.group.budget_section) if sub.group else None
+
+
+def _budget_section_for(data, group_id, current=None):
+    """budgetSection from the request (P&L groups only); keeps current when absent."""
+    if "budgetSection" not in data:
+        return current, None
+    grp = GroupMaster.query.get(group_id)
+    if not grp or grp.head_under != "Profit & Loss":
+        return None, None
+    try:
+        return clean_section(data.get("budgetSection")), None
+    except ValueError as e:
+        return current, str(e)
 
 
 def _resolve_code(raw_code, name, parent, exclude_id=None):
@@ -225,12 +252,16 @@ def create_sub_group(data):
         code, err = _resolve_code(data.get("subGroupCode"), name, parent)
         if err:
             return res(err, [], 400)
+        section, sec_err = _budget_section_for(data, group_id)
+        if sec_err:
+            return res(sec_err, [], 400)
         sub = SubGroupMaster(
             fixed_code=code,
             sub_group_name=name,
             group_id=group_id,
             parent_id=parent.id if parent else None,
             level=parent.level + 1 if parent else 0,
+            budget_section=section,
             created_by=created_by,
         )
         try:
@@ -295,6 +326,11 @@ def update_sub_group(subGroupId, data):
     _set_levels(sub, new_level)
     if data.get("status"):
         sub.status = data.get("status")
+    section, sec_err = _budget_section_for(data, new_group_id, sub.budget_section)
+    if sec_err:
+        return res(sec_err, [], 400)
+    grp = GroupMaster.query.get(new_group_id)
+    sub.budget_section = section if grp and grp.head_under == "Profit & Loss" else None
     try:
         db.session.commit()
         return res("Sub Group updated successfully", [row(sub)], 200)

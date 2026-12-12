@@ -30,6 +30,9 @@ class GroupMaster(db.Model):
 
     # For Profit & Loss groups only: "Income" or "Expense"
     pl_section = db.Column(db.String(20), nullable=True)
+    # Budget screen section fed by this group (see master/budget_sections.py):
+    # direct_expenses / project_overhead / employee_overhead, or NULL
+    budget_section = db.Column(db.String(30), nullable=True)
 
     sort_order = db.Column(db.Integer, nullable=False, default=0, server_default="0")
 
@@ -152,6 +155,10 @@ class SubGroupMaster(db.Model):
     level = db.Column(db.Integer, nullable=False, default=0, server_default="0")
 
     sort_order = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+
+    # Budget screen section fed by this sub-group and everything under it
+    # (see master/budget_sections.py); NULL = inherit from parent / group
+    budget_section = db.Column(db.String(30), nullable=True)
 
     status = db.Column(db.String(30), default="Active")
     created_at = db.Column(db.DateTime, default=datetime.utcnow)

@@ -283,31 +283,8 @@ def get_pl_report(args):
         ).scalar()
         sale_order_value = float(sale_total or 0)
 
-        # ── B. EXPENSES — sum cc_total grouped by cc_code from approved budgets ──
-        cc_query = (
-            db.session.query(
-                BudgetItemCCCode.cc_code,
-                db.func.sum(BudgetItemCCCode.cc_total).label("total"),
-            )
-            .join(BudgetItem,   BudgetItemCCCode.budget_item_id == BudgetItem.id)
-            .join(BudgetMaster, BudgetItem.budget_id            == BudgetMaster.id)
-            .filter(
-                BudgetMaster.workflow_status == "Approved",
-                BudgetMaster.status          == "Active",
-            )
-        )
-        if project_code:
-            cc_query = cc_query.filter(BudgetMaster.project_code == project_code)
-        if from_date:
-            cc_query = cc_query.filter(BudgetMaster.budget_date >= from_date)
-        if to_date:
-            cc_query = cc_query.filter(BudgetMaster.budget_date <= to_date)
-
-        cc_rows = cc_query.group_by(BudgetItemCCCode.cc_code).all()
-        cc_map  = {row.cc_code.strip().upper(): float(row.total or 0) for row in cc_rows}
-
-
-        # ── B2. Overhead CC codes — estimated costs from BudgetMaster.overhead_data ──
+        # ── B. EXPENSES — approved budgets: direct CC lines + overhead estimates,
+        #    matched by CC id and keyed by the CC's current code ──
         bm_filter = BudgetMaster.query.filter(
             BudgetMaster.workflow_status == "Approved",
             BudgetMaster.status          == "Active",
@@ -318,13 +295,8 @@ def get_pl_report(args):
             bm_filter = bm_filter.filter(BudgetMaster.budget_date >= from_date)
         if to_date:
             bm_filter = bm_filter.filter(BudgetMaster.budget_date <= to_date)
-
-        for bm in bm_filter.with_entities(BudgetMaster.overhead_data).all():
-            od = bm.overhead_data or {}
-            for entry in od.get("projectOverhead", []) + od.get("employeeOverhead", []):
-                code = (entry.get("ccCode") or "").strip().upper()
-                if code:
-                    cc_map[code] = cc_map.get(code, 0) + float(entry.get("estimatedCost") or 0)
+        from app.modules.project_mgmt.contract.budget.service import budget_amounts_by_cc
+        cc_map = {k: float(v) for k, v in budget_amounts_by_cc(budgets=bm_filter.all()).items()}
 
         # ── C. BOOKED — approved Purchase Bill items grouped by cc_code ──
         pb_query = (
