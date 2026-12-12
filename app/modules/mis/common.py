@@ -190,12 +190,13 @@ def can_manage_sprints(user_id, project_id):
 
 def is_supervisor(user_id):
     """Sees EVERYONE's work on the Boards Team view: super admin, or anyone who holds Self Task view-all
-    (self_task_all VIEW/EDIT), Follow-up Board edit (task_tracker EDIT) or Sprint manage
+    (self_task_all VIEW/EDIT), Task Dashboard (mis_task_dashboard VIEW/EDIT), Follow-up Board edit (task_tracker EDIT) or Sprint manage
     (sprint_admin EDIT) in any project. Seeing is all it grants — editing keeps its own rules."""
     cache = g.setdefault("_mis_supervisor", {})
     if user_id not in cache:
         cache[user_id] = is_super(user_id) or any(
-            has_perm(user_id, pid, "self_task_all", "VIEW") or has_perm(user_id, pid, BOARD_PERM, "EDIT")
+            has_perm(user_id, pid, "self_task_all", "VIEW") or has_perm(user_id, pid, "mis_task_dashboard", "VIEW")
+            or has_perm(user_id, pid, BOARD_PERM, "EDIT")
             or has_perm(user_id, pid, SPRINT_PERM, "EDIT")
             for pid in member_project_ids(user_id))
     return cache[user_id]

@@ -99,6 +99,10 @@ class MisTask(db.Model):
     started_at = db.Column(db.DateTime)             # first time Start was pressed
     run_started_at = db.Column(db.DateTime)         # current running session (NULL = clock not running)
     worked_seconds = db.Column(db.Integer, nullable=False, default=0, server_default="0")  # finished sessions
+    # Only working hours count (company schedule, app/modules/mis/task/workhours.py). Time after hours
+    # counts as overtime, kept apart, and only for a run the person chose to continue as overtime.
+    overtime_seconds = db.Column(db.Integer, nullable=False, default=0, server_default="0")  # finished sessions
+    run_overtime = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     estimated_hours = db.Column(db.Numeric(7, 2))
     actual_hours = db.Column(db.Numeric(7, 2))
@@ -144,11 +148,33 @@ class MisTask(db.Model):
             return None
         return local_to_utc(self.due_date, self.due_time or _time(23, 59, 59))
 
-    def live_worked_seconds(self, now=None):
-        extra = 0
-        if self.run_started_at:
-            extra = max(0, int(((now or datetime.utcnow()) - self.run_started_at).total_seconds()))
-        return (self.worked_seconds or 0) + extra
+    def _run_split(self, now=None, cal=None):
+        """(office, after-hours) seconds of the running session; (0, 0) when the clock is off."""
+        if not self.run_started_at:
+            return 0, 0
+        from app.modules.mis.task.workhours import split_seconds
+        return split_seconds(self.run_started_at, now or datetime.utcnow(), cal)
+
+    def live_worked_seconds(self, now=None, cal=None):
+        """Working-hours time, including the running session up to now."""
+        return (self.worked_seconds or 0) + self._run_split(now, cal)[0]
+
+    def live_overtime_seconds(self, now=None, cal=None):
+        extra = self._run_split(now, cal)[1] if self.run_overtime else 0
+        return (self.overtime_seconds or 0) + extra
+
+    def clock_state(self, now=None, cal=None):
+        """What the running clock adds to right now: 'office' | 'overtime' | 'idle' (break or after
+        hours without overtime) | None when the clock is off."""
+        if not self.run_started_at:
+            return None
+        from app.modules.mis.task.workhours import calendar
+        st = (cal or calendar()).state(now)
+        if st == "office":
+            return "office"
+        if st == "after" and self.run_overtime:
+            return "overtime"
+        return "idle"
 
     @property
     def is_locked(self):
@@ -192,6 +218,9 @@ class MisTask(db.Model):
             "runStartedAt": _d(self.run_started_at),
             "isRunning": self.run_started_at is not None,
             "workedSeconds": self.live_worked_seconds(),
+            "overtimeSeconds": self.live_overtime_seconds(),
+            "runOvertime": bool(self.run_overtime) and self.run_started_at is not None,
+            "clockState": self.clock_state(),
             "overEstimate": bool(self.estimated_hours and self.live_worked_seconds() > float(self.estimated_hours) * 3600),
             "isLocked": self.is_locked,
             "estimatedHours": float(self.estimated_hours) if self.estimated_hours is not None else None,

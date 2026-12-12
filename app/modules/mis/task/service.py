@@ -6,12 +6,14 @@ Access rules
   * `self_task_all.VIEW` in a project  → see tasks of every member of that
     project, and every task tagged with that project.
   * `self_task_all.EDIT` in a project  → the same, plus edit / assign / delete.
+  * `mis_task_dashboard.VIEW/EDIT`     → the Task Dashboard; also sees (not edits) others' tasks
+                                         like self_task_all.VIEW. EDIT also sets the working hours.
   * super_admin → everything, company-wide.
 The permission is granted by super admin per project (Settings → Role & Designation).
 """
 from app.utils.pagination import set_pagination
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from flask import g
 from sqlalchemy import or_, func
@@ -25,11 +27,13 @@ from app.models.misTask import (
 from app.models.user import User
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
-from app.modules.mis.task.scores import task_scores, summary as score_summary, WorkCalendar
+from app.modules.mis.task.scores import task_scores, summary as score_summary
+from app.modules.mis.task import workhours as wh
 
 log = logging.getLogger(__name__)
 
 PERM_KEY = "self_task_all"
+DASH_KEY = wh.DASH_PERM
 ENTITY = "task"
 _EDITABLE = ("title", "description", "priority", "startDate", "startTime", "dueDate", "dueTime",
              "estimatedHours", "tags", "handoverUserId")
@@ -37,9 +41,9 @@ LOCKED_MSG = "This task is Done and locked. Raise a reopen request to work on it
 
 
 class _Err(Exception):
-    def __init__(self, msg, code=400):
+    def __init__(self, msg, code=400, data=None):
         super().__init__(msg)
-        self.msg, self.code = msg, code
+        self.msg, self.code, self.data = msg, code, data
 
 
 def _wrap(fn):
@@ -47,9 +51,9 @@ def _wrap(fn):
     def inner(*a, **kw):
         try:
             return fn(*a, **kw)
-        except _Err as e:
+        except (_Err, wh.HoursError) as e:
             db.session.rollback()
-            return res(e.msg, [], e.code)
+            return res(e.msg, getattr(e, "data", None) or [], e.code)
     inner.__name__ = fn.__name__
     inner.__doc__ = fn.__doc__
     return inner
@@ -99,7 +103,8 @@ def _scope(user_id, action):
             db.session.rollback()
             log.warning("permission lookup failed for project %s", pid, exc_info=True)
             continue
-        if perms.get(f"{PERM_KEY}.EDIT") or (action == "VIEW" and perms.get(f"{PERM_KEY}.VIEW")):
+        if perms.get(f"{PERM_KEY}.EDIT") or (action == "VIEW" and (
+                perms.get(f"{PERM_KEY}.VIEW") or perms.get(f"{DASH_KEY}.VIEW") or perms.get(f"{DASH_KEY}.EDIT"))):
             allowed.add(pid)
 
     users = set()
@@ -280,12 +285,24 @@ _MOVES = {
 
 
 def _stop_clock(task, now):
+    """Close the running session: working-hours time → worked, after-hours time → overtime
+    (only when this run was continued as overtime; otherwise it is not counted)."""
     if task.run_started_at:
-        task.worked_seconds = (task.worked_seconds or 0) + max(0, int((now - task.run_started_at).total_seconds()))
+        office, after = wh.split_seconds(task.run_started_at, now)
+        task.worked_seconds = (task.worked_seconds or 0) + office
+        if task.run_overtime:
+            task.overtime_seconds = (task.overtime_seconds or 0) + after
         task.run_started_at = None
+    task.run_overtime = False
 
 
-def _set_status(task, new_status):
+OVERTIME_ASK = "Working hours are over. Start this as overtime? Only overtime is counted after hours."
+
+
+def _set_status(task, new_status, overtime=None):
+    """overtime: None = no working-hours check (Boards drag; the clock just does not count after
+    hours and auto_tick pauses it) · False = refuse to start after hours (asks for overtime) ·
+    True = start / resume as overtime."""
     if new_status not in TASK_STATUSES:
         raise _Err(f"status must be one of {', '.join(TASK_STATUSES)}")
     old = task.status
@@ -299,8 +316,11 @@ def _set_status(task, new_status):
         raise _Err(f"Cannot move from {old} to {new_status}")
     now = datetime.utcnow()
     if new_status == "In Progress":                      # start or resume → clock on
+        if overtime is False and wh.calendar().state(now) == "after":
+            raise _Err(OVERTIME_ASK, 409, {"needsOvertime": True})
         task.started_at = task.started_at or now
         task.run_started_at = now
+        task.run_overtime = bool(overtime)
     elif new_status in ("On Hold", "Done", "Cancelled"):
         _stop_clock(task, now)
     if new_status == "Done":
@@ -433,7 +453,7 @@ def list_tasks(args, user_id):
                 MisTask.due_date.is_(None), MisTask.due_date.asc(), MisTask.id.desc())
             .offset((page - 1) * per_page).limit(per_page).all())
     set_pagination(total, page, per_page)  # standard top-level "pagination"
-    cal = WorkCalendar()
+    cal = wh.calendar()
     return res("ok", {
         "items": _with_team_summary(_with_reopen_flags([{**t.to_dict(today), **task_scores(t, cal=cal)} for t in rows]), user_id),
         "total": total, "page": page, "perPage": per_page,
@@ -594,7 +614,7 @@ def change_status(task_id, data, user_id):
         raise _Err("status is required")
     if t.is_team:
         return _team_set_status(t, user_id, data["status"], (data.get("comment") or "").strip() or None)
-    old = _set_status(t, data["status"])
+    old = _set_status(t, data["status"], overtime=bool(data.get("overtime")))
     if old:
         _log(t.id, user_id, "STATUS", old=old, new=t.status, comment=data.get("comment") or None)
         db.session.commit()
@@ -673,6 +693,9 @@ def my_access(user_id):
         "isSuperAdmin": view is None,
         "canViewOthers": view is None or bool(view["users"] or view["projects"]),
         "canEditOthers": edit is None or bool(edit["users"] or edit["projects"]),
+        "canDashboard": wh.can_view_dashboard(user_id),
+        "canSetHours": wh.can_manage(user_id),
+        "workHours": wh.get_settings(),
     })
 
 
@@ -726,8 +749,9 @@ def viewable_owners(args, user_id):
 # ─────────────────────────────── start / reopen ────────────────────────
 
 @_wrap
-def start_task(task_id, user_id):
-    """Start button: To Do → In Progress (clock on). Also resumes an On Hold task."""
+def start_task(task_id, user_id, data=None):
+    """Start button: To Do → In Progress (clock on). Also resumes an On Hold task.
+    After working hours it asks first (409 needsOvertime) unless data.overtime is true."""
     user_id = _uid(user_id)
     t = _get_task(task_id)
     if not _can(t, user_id, "EDIT"):
@@ -736,8 +760,10 @@ def start_task(task_id, user_id):
         raise _Err("In a team task each member starts their own part")
     if t.status == "In Progress":
         return res("Already running", t.to_dict())
-    old = _set_status(t, "In Progress")
-    _log(t.id, user_id, "STARTED" if old == "To Do" else "STATUS", old=old, new="In Progress")
+    ot = bool((data or {}).get("overtime"))
+    old = _set_status(t, "In Progress", overtime=ot)
+    _log(t.id, user_id, "STARTED" if old == "To Do" else "STATUS", old=old, new="In Progress",
+         comment="Overtime" if ot else None)
     db.session.commit()
     return res("Started — the work time is being measured", t.to_dict())
 
@@ -780,6 +806,7 @@ def _reopen(task, user_id):
     task.status = "In Progress"
     task.completed_at = None
     task.run_started_at = None if task.is_team else datetime.utcnow()   # team: no task clock
+    task.run_overtime = False
     task.reopen_count = (task.reopen_count or 0) + 1
 
 
@@ -1151,3 +1178,183 @@ def _with_team_summary(rows, user_id):
         mine = next((p for p in ps if p.user_id == user_id), None)
         r["myPartStatus"] = mine.status if mine else None
     return rows
+
+
+# ─────────────────────────────── working hours / overtime ──────────────
+
+@_wrap
+def continue_overtime(task_id, user_id):
+    """'Yes, continue as overtime' on the end-of-day prompt: the running clock goes on after office
+    end and that time is counted as overtime. The session so far is closed first so its break /
+    before-hours time is not counted as overtime."""
+    user_id = _uid(user_id)
+    t = _get_task(task_id)
+    if not _can(t, user_id, "EDIT"):
+        raise _Err("You do not have permission to change this task", 403)
+    if t.is_team or t.status != "In Progress" or not t.run_started_at:
+        raise _Err("Only a running task can continue as overtime")
+    if t.run_overtime:
+        return res("Already on overtime", t.to_dict())
+    now = datetime.utcnow()
+    _stop_clock(t, now)
+    t.run_started_at, t.run_overtime = now, True
+    _log(t.id, user_id, "OVERTIME", new="on", comment="Continued after working hours as overtime")
+    db.session.commit()
+    return res("Overtime on — the clock keeps counting after working hours", t.to_dict())
+
+
+@_wrap
+def get_work_hours(user_id):
+    user_id = _uid(user_id)
+    cal = wh.calendar()
+    now = datetime.utcnow()
+    end = cal.end_today_utc(now)
+    return res("ok", {**wh.get_settings(), "canEdit": wh.can_manage(user_id), "stateNow": cal.state(now),
+                      "endTodayUtc": end.isoformat() + "Z" if end else None})
+
+
+@_wrap
+def save_work_hours(data, user_id):
+    user_id = _uid(user_id)
+    if not wh.can_manage(user_id):
+        raise _Err("Only Task Dashboard editors can set the working hours", 403)
+    st = wh.save_settings(data, user_id)
+    return res("Working hours saved", st)
+
+
+def auto_tick(now=None):
+    """Scheduler (every few minutes). For every running task clock:
+      * reminder shortly before office end — "work left? continue as overtime" (once a day per task);
+      * not on overtime and working hours are over → pause it (On Hold);
+      * on overtime past the company overtime limit → pause it.
+    Returns (reminded, paused)."""
+    from app.utils import runtime_store
+    now = now or datetime.utcnow()
+    cal = wh.calendar()
+    st = cal.settings
+    state = cal.state(now)
+    end = cal.end_today_utc(now)
+    remind_from = end - timedelta(minutes=st["reminderMinutes"]) if end else None
+    reminded, paused, to_remind = 0, 0, []
+
+    running = MisTask.query.filter(MisTask.run_started_at.isnot(None), MisTask.is_deleted.is_(False),
+                                   MisTask.is_team.is_(False)).all()
+    for t in running:
+        if t.run_overtime:
+            after = wh.split_seconds(t.run_started_at, now, cal)[1]
+            if after >= st["overtimeMaxHours"] * 3600:
+                _set_status(t, "On Hold")
+                _log(t.id, t.owner_user_id, "AUTO_PAUSED", old="In Progress", new="On Hold",
+                     comment=f"Overtime limit of {st['overtimeMaxHours']:g} h reached — clock stopped")
+                paused += 1
+            continue
+        if state == "after":
+            _set_status(t, "On Hold")
+            _log(t.id, t.owner_user_id, "AUTO_PAUSED", old="In Progress", new="On Hold",
+                 comment="Working hours ended — clock stopped (overtime was not started)")
+            paused += 1
+        elif state in ("office", "break") and remind_from and remind_from <= now < end:
+            to_remind.append(t)
+    db.session.commit()
+
+    if to_remind:
+        from app.modules.communication.chatting.notification_service import push_notification
+        end_txt = st["end"]
+        for t in to_remind:
+            key = f"mis_ot_remind:{t.id}:{now.date().isoformat()}"
+            if not runtime_store.claim(key, 26 * 3600, owner="mis"):
+                continue
+            try:
+                push_notification(
+                    t.owner_user_id, "mis_overtime_prompt",
+                    f"Working hours end at {end_txt}",
+                    f"{t.task_code} '{t.title[:60]}' is still running. Work left? Continue as overtime, "
+                    f"or the clock stops at {end_txt}.",
+                    {"taskId": t.id, "uuid": t.task_uuid, "link": f"/task-management/todo?task={t.task_uuid}"})
+                reminded += 1
+            except Exception:
+                db.session.rollback()
+                log.warning("overtime reminder failed for task %s", t.id, exc_info=True)
+    return reminded, paused
+
+
+# ─────────────────────────────── dashboard ─────────────────────────────
+
+@_wrap
+def dashboard(args, user_id):
+    """Task Dashboard (mis_task_dashboard.VIEW): per person — open / running / overdue now, and for
+    the month: done, Effort / Result / Productive Hour Ratio, worked and overtime hours."""
+    user_id = _uid(user_id)
+    if not wh.can_view_dashboard(user_id):
+        raise _Err("You do not have access to the Task Dashboard", 403)
+    try:
+        y, m = (int(x) for x in (args.get("month") or date.today().strftime("%Y-%m")).split("-")[:2])
+        m_start = datetime(y, m, 1)
+    except ValueError:
+        raise _Err("month must be YYYY-MM")
+    m_end = datetime(y + (m == 12), m % 12 + 1, 1)
+    today = date.today()
+    now = datetime.utcnow()
+    cal = wh.calendar()
+
+    q = _scoped_query(user_id, "all", args.get("projectCode"))
+    q = q.filter(MisTask.is_team.is_(False))
+    open_rows = q.filter(MisTask.status.in_(OPEN_STATUSES)).all()
+    done_rows = q.filter(MisTask.status == "Done", MisTask.completed_at >= m_start,
+                         MisTask.completed_at < m_end).all()
+
+    people = {}
+
+    def person(t):
+        p = people.get(t.owner_user_id)
+        if p is None:
+            p = people[t.owner_user_id] = {
+                "userId": t.owner_user_id, "name": t.owner.username if t.owner else None,
+                "empCode": t.owner.emp_code if t.owner else None,
+                "open": 0, "inProgress": 0, "overdue": 0, "running": None, "done": 0, "_done": []}
+        return p
+
+    running = []
+    for t in open_rows:
+        p = person(t)
+        p["open"] += 1
+        if t.status == "In Progress":
+            p["inProgress"] += 1
+        if t.is_overdue(today):
+            p["overdue"] += 1
+        if t.run_started_at:
+            row = {"id": t.id, "uuid": t.task_uuid, "taskCode": t.task_code, "title": t.title,
+                   "ownerName": p["name"], "projectCode": t.project.project_code if t.project else None,
+                   "workedSeconds": t.live_worked_seconds(now, cal),
+                   "overtimeSeconds": t.live_overtime_seconds(now, cal),
+                   "clockState": t.clock_state(now, cal), "estimatedHours":
+                       float(t.estimated_hours) if t.estimated_hours is not None else None}
+            p["running"] = row
+            running.append(row)
+    for t in done_rows:
+        p = person(t)
+        p["done"] += 1
+        p["_done"].append(t)
+
+    rows = []
+    for p in people.values():
+        sm = score_summary(p.pop("_done"), now)
+        rows.append({**p, "effortScore": sm["effortScore"], "resultScore": sm["resultScore"],
+                     "productiveRatio": sm["productiveRatio"], "workedHours": sm["productiveHours"],
+                     "overtimeHours": sm["overtimeHours"]})
+    rows.sort(key=lambda r: (-(r["overdue"]), -(r["open"]), (r["name"] or "").lower()))
+
+    total = score_summary(done_rows, now)
+    return res("ok", {
+        "month": f"{y:04d}-{m:02d}",
+        "totals": {
+            "people": len(rows), "open": len(open_rows),
+            "inProgress": sum(r["inProgress"] for r in rows),
+            "overdue": sum(r["overdue"] for r in rows), "running": len(running),
+            "done": len(done_rows), **total,
+        },
+        "people": rows,
+        "running": running,
+        "workHours": wh.get_settings(),
+        "canSetHours": wh.can_manage(user_id),
+    })

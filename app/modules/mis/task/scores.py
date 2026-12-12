@@ -10,66 +10,22 @@ MIS Self Task — per-task scores shown on the Task page.
                              (rework). Never below 0.
   Productive Hour Ratio (%)  clock time (Start → Pause / Done) ÷ working hours that
                              passed between the first Start and Done (or now).
-                             Working hours follow HR → Time settings: weekly-off
-                             days and the holiday list are skipped, each working
-                             day counts inside 09:30–18:30, at most the HR
-                             full-day hours (default 8).
+                             Working hours = the company schedule set on the Task
+                             Dashboard (office start–end less the break); HR
+                             weekly offs and holidays are skipped.
+  Overtime                   after-hours clock time the person chose to work
+                             (shown apart, never in the scores).
 
 Team tasks have no task clock, so they get a Result Score only.
 Keep the numbers in step with GRADECARD.md (section "Task page scores").
 """
-from datetime import datetime, timedelta, time, timezone
+from datetime import datetime
 
-from app.models.misTask import APP_TZ
+# Working hours (company schedule + HR weekly offs / holidays) live in workhours.py.
+from app.modules.mis.task.workhours import WorkCalendar, calendar, office_seconds  # noqa: F401  (re-exported)
 
 TIME_GRACE, TIME_ZERO = 1.10, 2.0
 LATE_PENALTY, REOPEN_PENALTY = 30, 20
-OFFICE_START, OFFICE_END = time(9, 30), time(18, 30)
-
-
-class WorkCalendar:
-    """HR's weekly offs, holidays and full-day hours — read once per request."""
-
-    def __init__(self):
-        self.week_off, self.day_cap, self._hol = {6}, 8 * 3600, None
-        try:
-            from app.modules.hr.timeoff.common import get_settings
-            st = get_settings()
-            self.week_off = set(st.get("week_off_days") or [6])
-            self.day_cap = int(float((st.get("attendance") or {}).get("full_day_hours") or 8) * 3600)
-        except Exception:          # HR settings unreadable → Mon–Sat, 8 h
-            pass
-
-    def is_working(self, d):
-        if self._hol is None:
-            try:
-                from app.models.hr_time import HrHoliday
-                self._hol = {h.holiday_date for h in HrHoliday.query.with_entities(HrHoliday.holiday_date).all()}
-            except Exception:
-                self._hol = set()
-        return d.weekday() not in self.week_off and d not in self._hol
-
-
-def _local(dt_utc):
-    return dt_utc.replace(tzinfo=timezone.utc).astimezone(APP_TZ)
-
-
-def office_seconds(start_utc, end_utc, cal=None):
-    """Seconds of working time between two naive-UTC datetimes."""
-    if not start_utc or not end_utc or end_utc <= start_utc:
-        return 0
-    cal = cal or WorkCalendar()
-    s, e = _local(start_utc), _local(end_utc)
-    total, day = 0, s.date()
-    while day <= e.date():
-        if cal.is_working(day):
-            o = datetime.combine(day, OFFICE_START, tzinfo=APP_TZ)
-            c = datetime.combine(day, OFFICE_END, tzinfo=APP_TZ)
-            lo, hi = max(o, s), min(c, e)
-            if hi > lo:
-                total += min(cal.day_cap, (hi - lo).total_seconds())
-        day += timedelta(days=1)
-    return int(total)
 
 
 def effort_score(worked_s, estimated_h):
@@ -100,7 +56,7 @@ def productive_parts(task, now=None, cal=None):
         return None
     now = now or datetime.utcnow()
     end = task.completed_at if task.status == "Done" and task.completed_at else now
-    worked = task.live_worked_seconds(now)
+    worked = task.live_worked_seconds(now, cal)
     span = office_seconds(task.started_at, end, cal)
     if span <= 0:
         return None
@@ -108,7 +64,7 @@ def productive_parts(task, now=None, cal=None):
 
 
 def task_scores(task, now=None, cal=None):
-    now = now or datetime.utcnow()
+    now, cal = now or datetime.utcnow(), cal or calendar()
     parts = productive_parts(task, now, cal)
     done = task.status == "Done"
     return {
@@ -120,14 +76,15 @@ def task_scores(task, now=None, cal=None):
 
 def summary(tasks, now=None):
     """Averages over a set of tasks (the page KPIs). Ratio is hours-weighted."""
-    now, cal = now or datetime.utcnow(), WorkCalendar()
-    eff, res, worked, span = [], [], 0, 0
+    now, cal = now or datetime.utcnow(), calendar()
+    eff, res, worked, span, overtime = [], [], 0, 0, 0
     for t in tasks:
         s = task_scores(t, now, cal)
         if s["effortScore"] is not None:
             eff.append(s["effortScore"])
         if s["resultScore"] is not None:
             res.append(s["resultScore"])
+        overtime += t.live_overtime_seconds(now, cal)
         p = productive_parts(t, now, cal)
         if p:
             worked += min(p[0], p[1])
@@ -139,4 +96,5 @@ def summary(tasks, now=None):
         "productiveRatio": round(100.0 * worked / span, 1) if span else None,
         "productiveHours": round(worked / 3600, 1),
         "officeHours": round(span / 3600, 1),
+        "overtimeHours": round(overtime / 3600, 1),
     }

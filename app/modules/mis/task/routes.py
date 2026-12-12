@@ -100,7 +100,33 @@ def api_delete(task_id):
 @mis_task_bp.route("/<int:task_id>/start", methods=["POST"])
 @jwt_required()
 def api_start(task_id):
-    return svc.start_task(task_id, get_jwt_identity())
+    return svc.start_task(task_id, get_jwt_identity(), _body())            # { overtime? } after hours
+
+
+@mis_task_bp.route("/<int:task_id>/overtime", methods=["POST"])
+@jwt_required()
+def api_overtime(task_id):
+    return svc.continue_overtime(task_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/work-hours", methods=["GET"])
+@jwt_required()
+def api_work_hours():
+    return svc.get_work_hours(get_jwt_identity())
+
+
+@mis_task_bp.route("/work-hours", methods=["PUT"])
+@jwt_required()
+def api_work_hours_save():
+    # mis_task_dashboard.EDIT or super admin
+    return svc.save_work_hours(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/dashboard", methods=["GET"])
+@jwt_required()
+def api_dashboard():
+    # ?month=YYYY-MM &projectCode=   (mis_task_dashboard.VIEW)
+    return svc.dashboard(request.args, get_jwt_identity())
 
 
 @mis_task_bp.route("/<int:task_id>/reopen-request", methods=["POST"])

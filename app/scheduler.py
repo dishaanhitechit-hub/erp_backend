@@ -211,6 +211,22 @@ def _add_journal_recurring_job(scheduler, app, tz):
     )
 
 
+def _mis_task_clock_tick():
+    """Task clock vs working hours: end-of-day overtime reminder, auto-stop after hours."""
+    from app.modules.mis.task.service import auto_tick
+    reminded, paused = auto_tick()
+    if reminded or paused:
+        logger.info("MIS task clock: %s reminded, %s paused", reminded, paused)
+
+
+def _add_mis_clock_job(scheduler, app):
+    scheduler.add_job(
+        func=_single_run, args=[app, "mis_task_clock", _mis_task_clock_tick, 10 * 60],
+        trigger="interval", minutes=int(os.getenv("MIS_CLOCK_TICK_MIN") or 5), id="mis_task_clock",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _bank_payout_poll():
     from app.modules.finance.bank_api.payout_service import poll_open_payouts
     n = poll_open_payouts()
@@ -280,6 +296,7 @@ def init_scheduler(app, force=False):
         _add_dpr_jobs(scheduler, app, tz)
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
+        _add_mis_clock_job(scheduler, app)
         _add_journal_recurring_job(scheduler, app, tz)
         _add_bank_api_jobs(scheduler, app)
         scheduler.add_job(
