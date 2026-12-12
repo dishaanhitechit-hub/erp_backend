@@ -867,6 +867,14 @@ def get_profit_loss(params):
         opening = sum(opening_cc.values(), Decimal("0"))
         closing = sum(closing_cc.values(), Decimal("0"))
         stock_rows = []
+        hints = {
+            "open":  "Material lying at site at the START of this period (day before the From date), valued "
+                     "from the stock ledger. It was bought earlier and is used now, so it is added to this "
+                     "period's cost. Click to see the items.",
+            "close": "Material still lying at site on the To date (stock ledger, weighted average) — received "
+                     "and booked as cost at GRN but not used yet, so it is taken out of cost. The same amount "
+                     "is Stock in Hand (STIH) in the Balance Sheet. Click to see the items.",
+        }
         for key, label, amt, sign in (("open", "Opening Stock (material at site)", opening, 1),
                                       ("close", "Less: Closing Stock (material at site)", closing, -1)):
             if not amt:
@@ -878,12 +886,16 @@ def get_profit_loss(params):
                 "credit": float(amt) if sign < 0 else 0.0,
                 "net": float(sign * amt),
                 "_reconType": "STOCK",
+                "_hint": hints[key],
             })
         if stock_rows:
             change = opening - closing
             total_expense += change
             expense_tree.append({
                 "groupId": "stock", "groupName": "Changes in Inventory (Stock)", "sortOrder": None,
+                "hint": "Not stock in hand. This is the period's stock adjustment: material used = material "
+                        "received (in the expense CCs) + opening stock − closing stock. Stock in hand itself is "
+                        "an asset and is shown in the Balance Sheet on STIH.",
                 "subGroups": [], "accounts": stock_rows, "total": float(change),
             })
         stock_meta = {"opening": float(opening), "closing": float(closing),
@@ -1288,6 +1300,10 @@ def get_balance_sheet_report(params):
         stih_row["debit"] = float(_d(stih_row["debit"]) + closing_stock)
         stih_row["net"] = float(_d(stih_row["net"]) + closing_stock)
         stih_row["closingStock"] = float(closing_stock)
+        stih_row["_hint"] = ("Stock in Hand: material lying at site on the As-of date, valued from the stock "
+                             "ledger (GRN in − GIN out, weighted average). Nothing is posted to STIH — the report "
+                             "adds this value; the same amount is taken out of cost in the P&L (Closing Stock), "
+                             "so the Balance Sheet stays balanced. Click to see the items by location.")
         total_assets += closing_stock
 
     # Build group trees now that all groups, bank/cash and P&L are in the buckets
