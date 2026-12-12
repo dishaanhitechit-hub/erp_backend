@@ -86,7 +86,7 @@ def _item_cost_cc(item_codes):
     return {code: info.get(pairs.get(code), drmc) for code in item_codes}, drmc, names
 
 
-def stock_items(as_of, project_code=None):
+def stock_items(as_of, project_code=None, include_zero_value=False):
     """
     Item-wise stock in hand — THE one valuation used everywhere: inventory
     Stock Ledger / Closing Stock screens, P&L and Balance Sheet.
@@ -101,7 +101,9 @@ def stock_items(as_of, project_code=None):
             continue
         cc = cc_of.get(r.item_code, drmc)
         val = Decimal(str(r.running_value or 0))
-        if not cc[3] or val <= 0:
+        # zero-value stock (customer-supplied material) has no value for the
+        # accounts but is still on hand: the inventory screens list it
+        if not cc[3] or val < 0 or (val == 0 and not include_zero_value):
             continue
         name, unit = names.get(r.item_code, (None, None))
         out.append({"itemId": getattr(r, "item_id", None), "locationId": getattr(r, "location_id", None),

@@ -37,8 +37,12 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
             OrderItem.asset_code.label("asset_code"),
             is_asset_col.label("is_asset"),
             func.coalesce(func.sum(GrnItem.current_received_qty), 0).label("total_received_qty"),
+            # customer-supplied material is not our cost: received at 0 (as in the stock ledger)
             func.coalesce(
-                func.sum(GrnItem.current_received_qty * func.coalesce(OrderItem.rate, 0)), 0
+                func.sum(GrnItem.current_received_qty * db.case(
+                    (func.replace(func.coalesce(GrnMaster.received_category, ""), " ", "_")
+                     == "Customer_Supply_Order", 0),
+                    else_=func.coalesce(OrderItem.rate, 0))), 0
             ).label("total_received_amount"),
         )
         .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
@@ -129,6 +133,22 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
                     "total_issued_qty": Decimal(str(r.total_issued_qty or 0)),
                     "total_issued_amount": Decimal(str(r.total_issued_amount or 0)),
                 }
+
+    # ── issued VALUE = what the issues actually took out of stock ─
+    # (weighted average on the GIN date, from the stock ledger) — so Stock
+    # Amount here equals the Stock Ledger (WAC) value of the same item.
+    # Issued qty stays from the approved GINs.
+    if normal_codes:
+        from app.models.stockLedger import StockLedger
+        for code, val in (db.session.query(StockLedger.item_code, func.sum(StockLedger.amount))
+                          .filter(StockLedger.project_code == project_code,
+                                  StockLedger.source_type == "gin",
+                                  StockLedger.item_code.in_(normal_codes))
+                          .group_by(StockLedger.item_code).all()):
+            key = (code, None)
+            entry = gin_map.setdefault(key, {"total_issued_qty": Decimal("0"),
+                                             "total_issued_amount": Decimal("0")})
+            entry["total_issued_amount"] = -Decimal(str(val or 0))
 
     # ── item master (normal + asset) ─────────────────────────────
     item_map = (
@@ -423,7 +443,7 @@ def _stock_in_hand(project_code, as_of_date):
     with it (one batched lookup), so no further queries are needed.
     """
     from app.modules.finance.accounting.closing_stock import stock_items
-    return stock_items(as_of_date, project_code)
+    return stock_items(as_of_date, project_code, include_zero_value=True)
 
 
 def get_stock_ledger_summary(project_code, as_of_date=None):
