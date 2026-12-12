@@ -1023,17 +1023,10 @@ def create_group(data):
         createdBy = None
     head_under = data.get("headUnder")
     pl_section = data.get("plSection") if head_under == "Profit & Loss" else None
-    from app.modules.master.budget_sections import clean_section
-    try:
-        budget_section = clean_section(data.get("budgetSection")) if head_under == "Profit & Loss" else None
-    except ValueError as e:
-        return res(str(e), [], 400)
-
     group = GroupMaster(
         group_name=data.get("groupName"),
         head_under=head_under,
         pl_section=pl_section,
-        budget_section=budget_section,
         created_by=createdBy
     )
 
@@ -1107,6 +1100,10 @@ def update_group(groupId, data):
 
     new_head_under = data.get("headUnder", group.head_under)
     confirmed = data.get("confirmStructuralChange", False)
+    if group.budget_section and new_head_under != "Profit & Loss":
+        from app.modules.master.budget_sections import section_label
+        return res(f"This Group feeds the Budget section '{section_label(group.budget_section)}' "
+                   "and must stay under Profit & Loss", [], 400)
 
     if new_head_under != group.head_under and not confirmed:
         from app.modules.finance.accounting.deletion_guard import group_posting_count
@@ -1126,15 +1123,9 @@ def update_group(groupId, data):
     if new_head_under == "Profit & Loss":
         if "plSection" in data:
             group.pl_section = data["plSection"] or None
-        if "budgetSection" in data:
-            from app.modules.master.budget_sections import clean_section
-            try:
-                group.budget_section = clean_section(data["budgetSection"])
-            except ValueError as e:
-                return res(str(e), [], 400)
+        # budget_section is read-only (system-set); never taken from the request
     else:
         group.pl_section = None
-        group.budget_section = None
 
     db.session.commit()
 

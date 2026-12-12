@@ -300,6 +300,22 @@ def get_posting_audit(params):
                          "Stock values in reports are summed from movements and stay right; the WAC used for "
                          "future issues needs the balances rebuilt (recalculate_running_balances)."))
 
+    # Budget sections (set in the master by the system): each must still have CCs
+    try:
+        from app.modules.project_mgmt.contract.budget.service import budget_section_codes
+        sections = budget_section_codes()
+        empty = [name for name, codes in sections.items() if not codes]
+        checks.append(_check("budget_sections", "Budget sections have their CCs (Direct / Project / Employee overhead)",
+                             "ok" if not empty else "warn",
+                             {name: len(codes) for name, codes in sections.items()},
+                             [{"section": n, "ccs": ", ".join(c)} for n, c in sections.items()],
+                             ("Empty: " + ", ".join(empty) + ". Put the CCs' P&L sub-group back under the flagged "
+                              "sub-group (Material/Service Expenses, Project /Site Expenses, Employee Overhead)."
+                              if empty else "CCs follow their P&L sub-group in the CC master.")))
+    except Exception as e:   # e.g. migration not run yet
+        db.session.rollback()
+        checks.append(_check("budget_sections", "Budget sections have their CCs", "warn", None, None, str(e)))
+
     # Double count: a material bill that charged cost itself although the
     # GRNs it bills were costed by their own posting (GRN → Dr cost / Cr GRNC)
     double = _rows(f"""

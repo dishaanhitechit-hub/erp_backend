@@ -12,7 +12,7 @@ from app.extensions import db
 from app.response import res
 from app.models.category_group import GroupMaster, SubGroupMaster, SUB_GROUP_MAX_LEVELS
 from app.models.cc_code import CCCode
-from app.modules.master.budget_sections import clean_section, section_label
+from app.modules.master.budget_sections import section_label
 
 CODE_MAX_LEN = 50
 CODE_PATTERN = re.compile(r"^[A-Z0-9_-]+$")
@@ -168,17 +168,19 @@ def _inherited_section(sub):
     return section_label(sub.group.budget_section) if sub.group else None
 
 
-def _budget_section_for(data, group_id, current=None):
-    """budgetSection from the request (P&L groups only); keeps current when absent."""
-    if "budgetSection" not in data:
-        return current, None
-    grp = GroupMaster.query.get(group_id)
-    if not grp or grp.head_under != "Profit & Loss":
-        return None, None
-    try:
-        return clean_section(data.get("budgetSection")), None
-    except ValueError as e:
-        return current, str(e)
+def _budget_locked_error(sub, *, deleting=False, status=None, new_group_id=None):
+    """Budget sections are system-set (migration) and read-only: a flagged
+    sub-group cannot be deleted, deactivated or moved to another group."""
+    if not sub.budget_section:
+        return None
+    label = section_label(sub.budget_section)
+    if deleting:
+        return f"This Sub Group feeds the Budget section '{label}' and cannot be deleted"
+    if status and status != "Active":
+        return f"This Sub Group feeds the Budget section '{label}' and cannot be made inactive"
+    if new_group_id is not None and int(new_group_id) != sub.group_id:
+        return f"This Sub Group feeds the Budget section '{label}' and cannot be moved to another Group"
+    return None
 
 
 def _resolve_code(raw_code, name, parent, exclude_id=None):
@@ -252,16 +254,12 @@ def create_sub_group(data):
         code, err = _resolve_code(data.get("subGroupCode"), name, parent)
         if err:
             return res(err, [], 400)
-        section, sec_err = _budget_section_for(data, group_id)
-        if sec_err:
-            return res(sec_err, [], 400)
         sub = SubGroupMaster(
             fixed_code=code,
             sub_group_name=name,
             group_id=group_id,
             parent_id=parent.id if parent else None,
             level=parent.level + 1 if parent else 0,
-            budget_section=section,
             created_by=created_by,
         )
         try:
@@ -300,6 +298,9 @@ def update_sub_group(subGroupId, data):
         return res(f"Maximum {SUB_GROUP_MAX_LEVELS} sub group levels allowed", [], 400)
 
     new_group_id = new_parent.group_id if new_parent else int(data.get("groupId") or sub.group_id)
+    locked = _budget_locked_error(sub, status=data.get("status"), new_group_id=new_group_id)
+    if locked:
+        return res(locked, [], 400)
     if new_parent and data.get("groupId") and int(data.get("groupId")) != new_parent.group_id:
         return res("Parent Sub Group belongs to another Group", [], 400)
     if not GroupMaster.query.get(new_group_id):
@@ -326,11 +327,7 @@ def update_sub_group(subGroupId, data):
     _set_levels(sub, new_level)
     if data.get("status"):
         sub.status = data.get("status")
-    section, sec_err = _budget_section_for(data, new_group_id, sub.budget_section)
-    if sec_err:
-        return res(sec_err, [], 400)
-    grp = GroupMaster.query.get(new_group_id)
-    sub.budget_section = section if grp and grp.head_under == "Profit & Loss" else None
+    # budget_section is read-only here (system-set); never taken from the request
     try:
         db.session.commit()
         return res("Sub Group updated successfully", [row(sub)], 200)
@@ -389,9 +386,13 @@ def delete_sub_group(subGroupId):
     sub = SubGroupMaster.query.get(subGroupId)
     if not sub:
         return res("Sub Group not found", [], 404)
+    locked = _budget_locked_error(sub, deleting=True)
+    if locked:
+        return res(locked, [], 400)
     if sub.children:
         return res("Delete its child sub groups first", [], 400)
-    if CCCode.query.filter_by(sub_group_id=sub.id).first():
+    # a CC may use it as its own sub-group OR as its P&L sub-group
+    if CCCode.query.filter(db.or_(CCCode.sub_group_id == sub.id, CCCode.pl_sub_group_id == sub.id)).first():
         return res("Sub Group is used by CC codes and cannot be deleted", [], 400)
     db.session.delete(sub)
     db.session.commit()
