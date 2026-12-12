@@ -34,14 +34,18 @@ def _on_hand(as_of, project_code):
     """
     [(item_id, item_code, item_description, project_code, location_id, qty, value)]
     per stock position (item, project, location) as at as_of, qty > 0.
+    item_id is the item master id (or, for a legacy row, whatever it was keyed by).
 
     Summed from the movements themselves (Σ quantity, Σ amount up to as_of)
     rather than read from the stored running_qty / running_value, so a
     backdated or cancelled GRN / GIN can never leave a stale balance here.
     """
     from app.models.stockLedger import StockLedger as SL
+    # one position per ITEM (code) / project / location — also merges rows
+    # still keyed by a PO line from before stock was kept per item master
+    item_key = func.coalesce(SL.item_code, func.cast(SL.item_id, db.String))
     q = db.session.query(
-        SL.item_id, func.max(SL.item_code).label("item_code"),
+        func.max(SL.item_id).label("item_id"), func.max(SL.item_code).label("item_code"),
         func.max(SL.item_description).label("item_description"),
         SL.project_code, SL.location_id,
         func.sum(SL.quantity).label("running_qty"),
@@ -51,7 +55,7 @@ def _on_hand(as_of, project_code):
         q = q.filter(SL.project_code == project_code)
     if as_of:
         q = q.filter(SL.transaction_date <= as_of)
-    return (q.group_by(SL.item_id, SL.project_code, SL.location_id)
+    return (q.group_by(item_key, SL.project_code, SL.location_id)
             .having(func.sum(SL.quantity) > 0).all())
 
 
@@ -93,6 +97,8 @@ def stock_items(as_of, project_code=None):
     cc_of, drmc, names = _item_cost_cc({r.item_code for r in rows if r.item_code})
     out = []
     for r in rows:
+        if not r.item_code:          # a fixed-asset receipt (asset code, no item) is not stock
+            continue
         cc = cc_of.get(r.item_code, drmc)
         val = Decimal(str(r.running_value or 0))
         if not cc[3] or val <= 0:

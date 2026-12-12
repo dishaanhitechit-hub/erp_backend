@@ -27,29 +27,32 @@ def _fmt_date(d):
 def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=None):
 
     # ── received from GRN ────────────────────────────────────────
+    # PO receipts AND receipts without a PO (no order line → item code on the
+    # GRN line, valued at 0 like the stock ledger values them)
+    code_col = func.coalesce(OrderItem.item_code, GrnItem.item_code)
+    is_asset_col = func.coalesce(OrderItem.is_asset, False)
     grn_q = (
         db.session.query(
-            OrderItem.item_code.label("item_code"),
+            code_col.label("item_code"),
             OrderItem.asset_code.label("asset_code"),
-            OrderItem.is_asset.label("is_asset"),
+            is_asset_col.label("is_asset"),
             func.coalesce(func.sum(GrnItem.current_received_qty), 0).label("total_received_qty"),
             func.coalesce(
-                func.sum(GrnItem.current_received_qty * OrderItem.rate), 0
+                func.sum(GrnItem.current_received_qty * func.coalesce(OrderItem.rate, 0)), 0
             ).label("total_received_amount"),
         )
         .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
-        .join(OrderItem, OrderItem.id == GrnItem.order_item_id)
+        .outerjoin(OrderItem, OrderItem.id == GrnItem.order_item_id)
         .filter(
             GrnMaster.project_code == project_code,
             GrnMaster.workflow_status == "Approved",
+            code_col.isnot(None),
         )
     )
     if item_category:
         grn_q = grn_q.filter(GrnMaster.item_category == item_category)
 
-    grn_rows = grn_q.group_by(
-        OrderItem.item_code, OrderItem.asset_code, OrderItem.is_asset
-    ).all()
+    grn_rows = grn_q.group_by(code_col, OrderItem.asset_code, is_asset_col).all()
 
     if not grn_rows:
         return res("Stock list fetched", [], 200)
@@ -463,33 +466,43 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
 
 def get_stock_ledger_movements(project_code, item_code, location_id=None,
                                 from_date=None, to_date=None, page=1, limit=50):
+    """
+    Every receipt / issue of one ITEM (all POs) at a location, with the
+    running qty / value / WAC computed here from the movements in date order
+    (per location), so backdated or cancelled entries can never show a stale
+    or per-PO-line balance. Entries before from_date form the opening.
+    """
     from app.models.stockLedger import StockLedger
 
-    q = (
-        StockLedger.query
-        .filter(
-            StockLedger.project_code == project_code,
-            StockLedger.item_code == item_code,
-        )
-        .order_by(StockLedger.transaction_date.asc(), StockLedger.id.asc())
-    )
+    q = (StockLedger.query
+         .filter(StockLedger.project_code == project_code, StockLedger.item_code == item_code)
+         .order_by(StockLedger.transaction_date.asc(), StockLedger.id.asc()))
     if location_id:
         q = q.filter(StockLedger.location_id == location_id)
-    if from_date:
-        q = q.filter(StockLedger.transaction_date >= from_date)
     if to_date:
         q = q.filter(StockLedger.transaction_date <= to_date)
 
-    total = q.count()
+    run = {}                       # location → [qty, value]
+    rows, opening = [], {}
+    for e in q.all():
+        r = run.setdefault(e.location_id, [Decimal("0"), Decimal("0")])
+        r[0] += Decimal(str(e.quantity or 0))
+        r[1] += Decimal(str(e.amount or 0))
+        if from_date and str(e.transaction_date) < str(from_date):
+            opening[e.location_id] = (r[0], r[1])
+            continue
+        rows.append((e, r[0], r[1]))
+
+    total = len(rows)
     total_pages = max(1, -(-total // limit))
     page = max(1, min(page, total_pages))
-    entries = q.offset((page - 1) * limit).limit(limit).all()
+    page_rows = rows[(page - 1) * limit: page * limit]
 
-    # Get item master for name/unit
-    master = db.session.query(Item).filter(Item.item_code == item_code).first()
+    master = (db.session.query(Item).options(joinedload(Item.unit))
+              .filter(Item.item_code == item_code).first())
 
     movements = []
-    for e in entries:
+    for e, rq, rv in page_rows:
         qty = float(e.quantity or 0)
         movements.append({
             "id": e.id,
@@ -498,12 +511,13 @@ def get_stock_ledger_movements(project_code, item_code, location_id=None,
             "sourceId": e.source_id,
             "type": "GRN" if qty > 0 else "GIN",
             "qty": abs(qty),
+            "inQty": qty if qty > 0 else 0.0,
+            "outQty": -qty if qty < 0 else 0.0,
             "rate": float(e.rate or 0),
             "amount": float(e.amount or 0),
-            "runningQty": float(e.running_qty or 0),
-            "runningValue": float(e.running_value or 0),
-            "wacRate": round(float(e.running_value or 0) / float(e.running_qty), 2)
-                       if e.running_qty and float(e.running_qty) > 0 else 0,
+            "runningQty": float(rq),
+            "runningValue": float(rv),
+            "wacRate": float((rv / rq).quantize(Decimal("0.01"))) if rq > 0 else 0,
             "locationId": e.location_id,
             "isReversal": e.is_reversal,
         })
@@ -514,12 +528,8 @@ def get_stock_ledger_movements(project_code, item_code, location_id=None,
             "itemName": master.item_name if master else None,
             "unit": master.unit.unit_name if master and master.unit else None,
         },
-        "pagination": {
-            "currentPage": page,
-            "totalPages": total_pages,
-            "total": total,
-            "limit": limit,
-        },
+        "opening": [{"locationId": k, "qty": float(v[0]), "value": float(v[1])} for k, v in opening.items()],
+        "pagination": {"currentPage": page, "totalPages": total_pages, "total": total, "limit": limit},
         "movements": movements,
     }, 200)
 

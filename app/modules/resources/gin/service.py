@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from sqlalchemy.orm import joinedload
 from datetime import datetime
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
@@ -230,36 +231,19 @@ def get_order_items_for_gin(order_id):
             )
             issued_map = {r[0]: Decimal(str(r[1])) for r in issued_rows}
 
-        # Batch: WAC rate per order_item from stock_ledger
-        # GRN posts stock_ledger with item_id = order_item_id
+        # Batch: WAC per item master in this project (stock is kept per item,
+        # whichever PO it came from) = Σ value ÷ Σ qty over its stock positions
         wac_map = {}
-        if oi_ids:
-            wac_sq = (
-                db.session.query(
-                    StockLedger.item_id,
-                    func.max(StockLedger.id).label("max_id")
-                )
-                .filter(
-                    StockLedger.item_id.in_(oi_ids),
-                    StockLedger.project_code == order.project_code
-                )
-                .group_by(StockLedger.item_id)
-                .subquery()
-            )
-            wac_rows = (
-                db.session.query(
-                    StockLedger.item_id,
-                    StockLedger.running_qty,
-                    StockLedger.running_value,
-                )
-                .join(wac_sq, StockLedger.id == wac_sq.c.max_id)
-                .all()
-            )
-            for wr in wac_rows:
-                rq = Decimal(str(wr.running_qty or 0))
-                rv = Decimal(str(wr.running_value or 0))
-                wac = (rv / rq).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if rq > 0 else Decimal("0")
-                wac_map[wr.item_id] = float(wac)
+        master_ids = {oi.item.id for oi in oi_list if oi.item}
+        if master_ids:
+            for item_id, q, v in (db.session.query(StockLedger.item_id, func.sum(StockLedger.quantity),
+                                                   func.sum(StockLedger.amount))
+                                  .filter(StockLedger.item_id.in_(list(master_ids)),
+                                          StockLedger.project_code == order.project_code)
+                                  .group_by(StockLedger.item_id).all()):
+                q, v = Decimal(str(q or 0)), Decimal(str(v or 0))
+                if q > 0:
+                    wac_map[item_id] = float((v / q).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
         items = []
         for oi in oi_list:
@@ -276,7 +260,7 @@ def get_order_items_for_gin(order_id):
                 "note": oi.custom_note,
                 "stockQty": float(stock),
                 "preIssuedQty": float(issued),
-                "wacRate": wac_map.get(oi.id, 0),
+                "wacRate": wac_map.get(oi.item.id, 0) if oi.item else 0,
                 "issueQty": 0,
                 "stockLocation": None,
                 "itemUsedLocation": None,
@@ -327,33 +311,20 @@ def get_stock_items_for_gin(data):
         if not project_code:
             return res("projectCode required", [], 400)
 
-        # Get latest stock position per (item_id, location_id) using a subquery
-        latest_sq = (
+        # Stock per (item master, location) = Σ movements (never a stale
+        # stored running balance)
+        query = (
             db.session.query(
                 StockLedger.item_id,
+                func.max(StockLedger.item_code).label("item_code"),
                 StockLedger.location_id,
-                func.max(StockLedger.id).label("max_id")
+                func.sum(StockLedger.quantity).label("running_qty"),
+                func.sum(StockLedger.amount).label("running_value"),
             )
             .filter(StockLedger.project_code == project_code)
         )
         if location_id:
-            latest_sq = latest_sq.filter(StockLedger.location_id == location_id)
-
-        latest_sq = latest_sq.group_by(
-            StockLedger.item_id, StockLedger.location_id
-        ).subquery()
-
-        query = (
-            db.session.query(
-                StockLedger.item_id,
-                StockLedger.item_code,
-                StockLedger.location_id,
-                StockLedger.running_qty,
-                StockLedger.running_value,
-            )
-            .join(latest_sq, StockLedger.id == latest_sq.c.max_id)
-            .filter(StockLedger.running_qty > 0)
-        )
+            query = query.filter(StockLedger.location_id == location_id)
 
         # Filter by cost head — same pattern as indent service
         if cost_head:
@@ -368,13 +339,14 @@ def get_stock_items_for_gin(data):
                     (CCCode.id == None) | ~fixed_asset_cc_condition()
                 )
 
-        rows = query.all()
+        rows = (query.group_by(StockLedger.item_id, StockLedger.location_id)
+                .having(func.sum(StockLedger.quantity) > 0).all())
 
         # Batch-load item master for names and units
         item_ids = list({r.item_id for r in rows})
         item_map = {}
         if item_ids:
-            for it in Item.query.filter(Item.id.in_(item_ids)).all():
+            for it in Item.query.options(joinedload(Item.unit)).filter(Item.id.in_(item_ids)).all():
                 item_map[it.id] = it
 
         items = []

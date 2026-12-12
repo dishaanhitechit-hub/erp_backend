@@ -19,6 +19,7 @@ from datetime import date as date_type
 
 from app.extensions import db
 from app.models.stockLedger import StockLedger
+from app.models.orderMaster import OrderItem
 from app.models.accounting import FinancialYear
 
 
@@ -298,14 +299,34 @@ def recalculate_running_balances(item_id, project_code, location_id, from_date=N
 
 def stock_ledger_key(order_item_id, item_id):
     """
-    The item_id a stock position is kept under in stock_ledger.
+    The item_id a stock position is kept under in stock_ledger: always the
+    ITEM MASTER id (items.id). One item has one stock position per project
+    and location, whichever PO it came from, so its running balance and
+    weighted average cost cover every receipt of that item.
 
-    post_grn_stock keys a PO-based receipt by its order_item_id and a non-PO
-    receipt by the master items.id, so an issue line must use the same rule:
-    order_item_id when it has one, else item_id. (A PO-based GIN line carries
-    BOTH — the master item_id is informational there and finds no stock.)
+    A PO line resolves to its order item's master item; a stock-based line
+    already carries the master item_id.
     """
-    return order_item_id or item_id
+    if order_item_id:
+        oi = OrderItem.query.get(order_item_id)
+        if oi is not None:
+            mid = master_item_id(oi)
+            if mid:
+                return mid
+    return item_id
+
+
+def master_item_id(order_item=None, item_code=None):
+    """items.id of an order item (its `item` relation, else by item code)."""
+    from app.models.item import Item
+    if order_item is not None:
+        if getattr(order_item, "item", None) is not None:
+            return order_item.item.id
+        item_code = item_code or order_item.item_code
+    if item_code:
+        it = Item.query.filter_by(item_code=item_code).first()
+        return it.id if it else None
+    return None
 
 
 def stock_ledger_item_code(key, project_code):

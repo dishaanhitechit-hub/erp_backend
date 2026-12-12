@@ -687,11 +687,13 @@ def post_grn_stock(grn_id, user_id=None):
             oi_map[oi.id] = oi
 
     from app.models.item import Item
-    non_po_codes = [item.item_code for item in grn.items
-                    if not item.order_item_id and item.item_code]
+    # every line's item master (stock is kept per item, not per PO line)
+    all_codes = {item.item_code or (oi_map[item.order_item_id].item_code
+                                    if item.order_item_id in oi_map else None)
+                 for item in grn.items} - {None}
     item_by_code = {}
-    if non_po_codes:
-        for it in Item.query.filter(Item.item_code.in_(non_po_codes)).all():
+    if all_codes:
+        for it in Item.query.filter(Item.item_code.in_(list(all_codes))).all():
             item_by_code[it.item_code] = it
 
     entries = []
@@ -711,13 +713,11 @@ def post_grn_stock(grn_id, user_id=None):
         if is_customer_supply:
             rate = Decimal("0")
 
-        if item.order_item_id:
-            resolved_item_id = item.order_item_id
-        else:
-            master_item = item_by_code.get(item.item_code)
-            resolved_item_id = master_item.id if master_item else None
-            if not resolved_item_id:
-                continue
+        master_item = (oi.item if oi is not None and getattr(oi, "item", None) is not None
+                       else item_by_code.get(item_code))
+        resolved_item_id = master_item.id if master_item else None
+        if not resolved_item_id:
+            continue
 
         entry = post_stock_entry(
             source_type="grn",
@@ -777,15 +777,16 @@ def post_gin_stock(gin_id, user_id=None):
 
         if not (item.order_item_id or item.item_id):
             continue
-        # Same key the GRN stocked the item under (see stock_ledger_key)
-        resolved_item_id = stock_ledger_key(item.order_item_id, item.item_id)
+        # Stock position = the item master (see stock_ledger_key)
         if item.order_item_id:
             oi = oi_map.get(item.order_item_id)
             item_code = oi.item_code if oi else None
+            resolved_item_id = (oi.item.id if oi is not None and getattr(oi, "item", None) is not None
+                                else item.item_id or stock_ledger_key(item.order_item_id, None))
         else:
+            resolved_item_id = item.item_id
             it_obj = item_map.get(item.item_id)
-            item_code = (stock_ledger_item_code(resolved_item_id, gin.project_code)
-                         or (it_obj.item_code if it_obj else None))
+            item_code = (it_obj.item_code if it_obj else None) or stock_ledger_item_code(resolved_item_id, gin.project_code)
 
         rate = get_gin_item_rate(
             item_id=resolved_item_id,
