@@ -234,6 +234,13 @@ def group_update(groupId):
     return update_group(groupId, request.json)
 
 
+@master_bp.route("/group/delete/<int:groupId>", methods=["DELETE"])
+@login_required
+@require_admin
+def group_delete(groupId):
+    return delete_group(groupId)
+
+
 @master_bp.route("/group/reorder", methods=["PATCH"])
 @login_required
 @require_admin

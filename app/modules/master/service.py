@@ -1142,6 +1142,38 @@ def update_group(groupId, data):
     )
 
 
+def delete_group(groupId):
+    """
+    Delete a Group only when nothing uses it: no CC (as its group or its P&L
+    group), no Sub Group, no Bank / Cash account, and not a Budget-section
+    group (system-set, locked).
+    """
+    from app.models.category_group import SubGroupMaster
+    from app.models.bankCash import BankCash
+    group = GroupMaster.query.get(groupId)
+    if not group:
+        return res("Group not found", [], 404)
+    if group.budget_section:
+        from app.modules.master.budget_sections import section_label
+        return res(f"This Group feeds the Budget section '{section_label(group.budget_section)}' "
+                   "and cannot be deleted", [], 400)
+    used = []
+    ccs = CCCode.query.filter(db.or_(CCCode.group_id == group.id, CCCode.pl_group_id == group.id)) \
+        .with_entities(CCCode.cc_code).limit(6).all()
+    if ccs:
+        names = ", ".join(c.cc_code for c in ccs[:5]) + ("…" if len(ccs) > 5 else "")
+        used.append(f"CC codes ({names})")
+    if SubGroupMaster.query.filter_by(group_id=group.id).first():
+        used.append("Sub Groups")
+    if BankCash.query.filter_by(group_id=group.id).first():
+        used.append("Bank / Cash accounts")
+    if used:
+        return res(f"Group is used by {' and '.join(used)} — move them to another group first", [], 400)
+    db.session.delete(group)
+    db.session.commit()
+    return res("Group deleted successfully", [], 200)
+
+
 # UPDATE CATEGORY
 
 
