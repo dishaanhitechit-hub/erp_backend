@@ -842,7 +842,7 @@ def get_profit_loss(params):
         bucket.setdefault(grp_id, {}).setdefault(sg_id, []).append(row)
         all_rows.append(((cc.cc_code or "").upper(), row, is_income))
 
-    # Budget vs Actual view: Budget / Work Done / Billed / Stock per account
+    # Budget vs Actual view: Budget / Work Done / Billed per account
     analysis_meta = None
     if str(params.get("analysis") or "").lower() in ("1", "true", "yes"):
         from .pl_analysis_service import get_pl_analysis
@@ -852,7 +852,7 @@ def get_profit_loss(params):
             {code for code, _, inc in all_rows if inc},
         )
         for code, row, _ in all_rows:
-            row.update(maps.get(code) or {"budget": None, "workDone": None, "billed": None, "stock": None})
+            row.update(maps.get(code) or {"budget": None, "workDone": None, "billed": None})
 
     unmapped = "Unmapped (no P&L group on CC)"
     income_tree = _assemble_group_tree(income_by_group, groups_map, subgroups_by_group, unmapped)

@@ -19,8 +19,6 @@ For every P&L account (CC code) — READ ONLY, each figure from its own module:
     billed    vendor bills (basic, per bill row CC, proforma excluded)
               + costs booked directly: petty-cash dockets, journals,
               payment vouchers, debit notes (ledger)
-    stock     material received and not yet issued per stock ledger (memo,
-              as of to_date)
 
 Actual stays the ledger figure computed by get_profit_loss.
 """
@@ -211,18 +209,9 @@ def _services_unbilled_by_cc(project_code, from_date, to_date):
     return out
 
 
-def _stock_by_cc(project_code, to_date):
-    """Closing stock per cost CC — the same valuation the P&L / BS count."""
-    from .closing_stock import stock_by_cc
-    out = defaultdict(Decimal)
-    for code, v in stock_by_cc(to_date, project_code).items():
-        out[(code or "DRMC").upper()] += v
-    return out
-
-
 def get_pl_analysis(project_code, from_date, to_date, actual_by_cc, income_ccs):
     """
-    {cc_code: {budget, workDone, billed, stock}} for P&L rows, plus meta.
+    {cc_code: {budget, workDone, billed}} for P&L rows, plus meta.
     actual_by_cc: {cc_code: natural-side actual} from the P&L itself.
     income_ccs:   set of income CC codes.
     """
@@ -232,19 +221,18 @@ def get_pl_analysis(project_code, from_date, to_date, actual_by_cc, income_ccs):
     sale_billed = _sale_billed_by_cc(project_code, from_date, to_date)
     pur_billed = _purchase_billed_by_cc(project_code, from_date, to_date)
     srn_open = _services_unbilled_by_cc(project_code, from_date, to_date)
-    stock = _stock_by_cc(project_code, to_date)
 
     out = {}
     codes = set(actual_by_cc) | set(exp_budget) | set(sale_budget) | set(certified) | set(sale_billed) \
-        | set(pur_billed) | set(srn_open) | set(stock)
+        | set(pur_billed) | set(srn_open)
     for cc in codes:
         if cc in income_ccs:
             out[cc] = {"budget": _f(sale_budget.get(cc)), "workDone": _f(certified.get(cc)),
-                       "billed": _f(sale_billed.get(cc)), "stock": None}
+                       "billed": _f(sale_billed.get(cc))}
         else:
             work = _d(actual_by_cc.get(cc)) + srn_open.get(cc, Decimal("0"))
             out[cc] = {"budget": _f(exp_budget.get(cc)), "workDone": _f(work),
-                       "billed": _f(pur_billed.get(cc)), "stock": _f(stock.get(cc))}
+                       "billed": _f(pur_billed.get(cc))}
     meta = {
         "budgets": budgets,
         "budgetsApprovedUsed": sum(1 for b in budgets if b["used"] == "approved"),
