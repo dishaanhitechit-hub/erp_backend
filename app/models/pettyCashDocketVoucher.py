@@ -76,3 +76,7 @@ class PettyCashDocketVoucherDetail(db.Model):
 
     created_at    = db.Column(db.DateTime, default=datetime.utcnow)
     budget_detail = db.relationship("PettyCashBudgetDetail", foreign_keys=[budget_detail_id])
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_petty_cash_docket_voucher_detail_cc_code", PettyCashDocketVoucherDetail.cc_code)

@@ -141,3 +141,7 @@ class BillingBoqItem(db.Model):
     cc_code = db.Column(db.String(50), nullable=True)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_billing_master_og_sale_order_id", BillingMaster.og_sale_order_id)

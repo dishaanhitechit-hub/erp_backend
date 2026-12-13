@@ -355,3 +355,7 @@ class GrnItem(db.Model):
         "OrderItem"
     )
 #
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_grn_items_order_item_id", GrnItem.order_item_id)

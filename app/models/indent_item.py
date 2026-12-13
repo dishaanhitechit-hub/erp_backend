@@ -123,3 +123,7 @@ class IndentItem(db.Model):
 
     def __repr__(self):
         return f"<IndentItem {self.item_code}>"
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_indent_items_item_code", IndentItem.item_code)

@@ -86,3 +86,7 @@ class StockLedger(db.Model):
     def __repr__(self):
         direction = "REV" if self.is_reversal else ("IN" if self.quantity > 0 else "OUT")
         return f"<StockLedger {direction} {self.item_code} qty={self.quantity}>"
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_stock_item_code_date", StockLedger.item_code, StockLedger.transaction_date)

@@ -250,3 +250,7 @@ class OgSaleOrderAmendmentItem(db.Model):
     # the order line it became (set on final approval)
     so_item_id     = db.Column(db.Integer, nullable=True)
     so_item_sl_no  = db.Column(db.Integer, nullable=True)
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_og_sale_order_items_item_code", OgSaleOrderItem.item_code)

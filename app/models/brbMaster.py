@@ -123,3 +123,8 @@ class BrbItem(db.Model):
     grn_item = db.relationship("GrnItem",   foreign_keys=[grn_item_id])
     srn      = db.relationship("SrnMaster", foreign_keys=[srn_id])
     srn_item = db.relationship("SrnItem",   foreign_keys=[srn_item_id])
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_brb_items_grn_item_id", BrbItem.grn_item_id)
+db.Index("ix_brb_items_srn_item_id", BrbItem.srn_item_id)

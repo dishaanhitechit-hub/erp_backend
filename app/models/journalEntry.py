@@ -95,3 +95,7 @@ class JournalEntryLine(db.Model):
 
     cc     = db.relationship("CCCode", foreign_keys=[cc_id])
     vendor = db.relationship("Vendor", foreign_keys=[vendor_id])
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_journal_entry_lines_cc_id", JournalEntryLine.cc_id)

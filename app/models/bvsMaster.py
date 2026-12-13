@@ -121,3 +121,7 @@ class BvsItem(db.Model):
 
     # relationships
     grn_item = db.relationship("GrnItem")
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_bvs_items_grn_item_id", BvsItem.grn_item_id)

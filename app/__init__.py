@@ -168,6 +168,9 @@ def create_app():
     from .modules.traceability.routes import traceability_bp
     app.register_blueprint(traceability_bp, url_prefix="/traceability")
 
+    from .modules.suggestions.routes import suggestions_bp
+    app.register_blueprint(suggestions_bp, url_prefix="/suggestions")
+
     from .modules.workflow.routes import workflow_bp
     app.register_blueprint(workflow_bp, url_prefix="/workflow")
 

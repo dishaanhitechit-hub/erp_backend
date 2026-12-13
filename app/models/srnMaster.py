@@ -126,3 +126,7 @@ class SrnItem(db.Model):
 
     # ── relationships ──────────────────────────────────────────────
     pw_order_item = db.relationship("ProjectWorkOrderItem")
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_srn_items_pw_order_item_id", SrnItem.pw_order_item_id)

@@ -110,3 +110,7 @@ class PurchaseBillGst(db.Model):
     is_selected = db.Column(db.Boolean,        default=False)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_purchase_bill_items_cc_code", PurchaseBillItem.cc_code)

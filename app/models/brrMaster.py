@@ -100,3 +100,7 @@ class BrrMaster(db.Model):
     approver  = db.relationship("User", foreign_keys=[approved_by])
     rejector  = db.relationship("User", foreign_keys=[rejected_by])
     updater   = db.relationship("User", foreign_keys=[updated_by])
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_brr_master_vendor_id", BrrMaster.vendor_id)

@@ -421,3 +421,7 @@ class ProjectWorkOrderTermsCondition(db.Model):
         "User",
         foreign_keys=[created_by]
     )
+
+
+# Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
+db.Index("ix_pw_order_items_item_code", ProjectWorkOrderItem.item_code)
