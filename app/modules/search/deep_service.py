@@ -30,7 +30,7 @@ Everything here is read-only.
 from datetime import datetime
 
 from flask_jwt_extended import get_jwt
-from sqlalchemy import func, null, or_, select
+from sqlalchemy import Numeric, cast, func, null, or_, select
 
 from app.extensions import db
 from app.response import res
@@ -357,6 +357,9 @@ def _tab_spec(kind, doc_type):
     return dict(SUBJECTS[kind]["tabs"]).get(doc_type)
 
 
+_NO_NUM = cast(null(), Numeric)
+
+
 def _line_query(subject, spec, header_only=False):
     """Lines that carry the record: (header id, qty, rate, amount) — or only the header id."""
     ln = spec["line"]
@@ -364,9 +367,10 @@ def _line_query(subject, spec, header_only=False):
     match_col, subject_attr = spec["match"]
     columns = [header] if header_only else [
         header.label("header_id"),
-        (getattr(ln, spec["qty"]) if spec["qty"] else null()).label("qty"),
-        (getattr(ln, spec["rate"]) if spec["rate"] else null()).label("rate"),
-        (spec["amount"](ln) if spec["amount"] else null()).label("amount"),
+        # typed NULL: a bare NULL in a sub-query is "text" to Postgres, and sum(text) fails
+        (getattr(ln, spec["qty"]) if spec["qty"] else _NO_NUM).label("qty"),
+        (getattr(ln, spec["rate"]) if spec["rate"] else _NO_NUM).label("rate"),
+        (spec["amount"](ln) if spec["amount"] else _NO_NUM).label("amount"),
     ]
     stmt = select(*columns)
     value = getattr(subject, subject_attr)
