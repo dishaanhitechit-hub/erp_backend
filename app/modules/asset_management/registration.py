@@ -7,8 +7,10 @@
                              rows, batch flagged reversed, units deactivated
   * source_blockers()      — what stops that undo (assets used further on)
 
-Customer-supplied, transfer, returnable and loan-return GRNs are not
-registered here (ASSET_MANAGEMENT_PLAN.md §13 / §4.5 — Phase 2).
+Purchase GRNs register batches, then earmark them against the project's open
+loans (earmarks.py). Site-transfer GRNs move ownership of in-transit quantity
+(gin_assets.on_transfer_grn_approved). Customer-supplied and returnable GRNs
+are not registered (ASSET_MANAGEMENT_PLAN.md §13).
 """
 import zlib
 from datetime import date, datetime
@@ -98,9 +100,15 @@ def register_receipt(*, asset, project_code, qty, source_type, source_id, source
 def on_grn_approved(grn, user_id=None):
     """Final approval of a GRN (same transaction): register its Asset Code lines."""
     from app.modules.finance.accounting.perpetual_inventory_config import (
-        GRN_PURCHASE_CATEGORIES, normalise_category,
+        GRN_PURCHASE_CATEGORIES, GRN_TRANSFER_CATEGORIES, normalise_category,
     )
-    if normalise_category(grn.received_category) not in GRN_PURCHASE_CATEGORIES:
+    category = normalise_category(grn.received_category)
+    if category in GRN_TRANSFER_CATEGORIES:
+        # site transfer received: ownership moves, no new batch (§4.5)
+        from .gin_assets import on_transfer_grn_approved
+        on_transfer_grn_approved(grn, user_id)
+        return []
+    if category not in GRN_PURCHASE_CATEGORIES:
         return []
     batches = []
     for gi in grn.items:
@@ -121,6 +129,9 @@ def on_grn_approved(grn, user_id=None):
             order_item_id=gi.order_item_id, vendor_id=grn.vendor_id,
             location=gi.store_location,
         ))
+    # the borrower's new stock repays its open loans first (C1/C2)
+    from .earmarks import on_borrower_grn
+    on_borrower_grn(grn, batches, user_id)
     return batches
 
 
@@ -223,6 +234,7 @@ def source_blockers(source_type, source_id):
                         AssetLedger.is_reversed.is_(False))
                 .filter(db.not_(db.and_(AssetLedger.ref_type == source_type, AssetLedger.ref_id == source_id)))
                 .filter(AssetLedger.txn_type != "TAG")
+                .filter(AssetLedger.ref_type != "EARMARK")
                 .all())
         for r in rows:
             out.append({"doc_no": r.ref_no or f"#{r.ref_id}",
@@ -255,26 +267,47 @@ def undo_source(source_type, source_id, user_id=None, remarks=None):
 
 # hooks named in workflow/unapprove.py and reversal_service.cancel_document
 def undo_grn(record, user_id=None, remarks=None):
-    undo_source("GRN", record.id, user_id, remarks or f"GRN {record.grn_no} undone")
+    from .earmarks import release_for_grn
+    remarks = remarks or f"GRN {record.grn_no} undone"
+    release_for_grn(record, user_id, remarks)
+    undo_source("GRN", record.id, user_id, remarks)
+    # site transfer receipt: give the quantity back to the sender's in-transit
+    rows = AssetLedger.query.filter_by(ref_type="GRN", ref_id=record.id, txn_type="SITE_TRANSFER_IN",
+                                       is_reversal=False, is_reversed=False).all()
+    if rows:
+        reverse_rows(rows, user_id, remarks)
 
 
 def undo_gin(record, user_id=None, remarks=None):
-    """GIN reback / cancel: give back asset quantity recorded against it
-    (Phase 1: only BACKFILL_ISSUE rows of the backfill script)."""
-    rows = AssetLedger.query.filter_by(ref_type="GIN", ref_id=record.id,
-                                       is_reversal=False, is_reversed=False).all()
-    if rows:
-        reverse_rows(rows, user_id, remarks or f"GIN {record.gin_no} undone")
+    """Kept for callers of the P1 name — see gin_assets.undo_gin."""
+    from .gin_assets import undo_gin as _undo
+    _undo(record, user_id, remarks)
+
+
+def _grn_blockers(grn_id):
+    from .earmarks import grn_earmark_blockers
+    out = [f"{b['label']} {b['doc_no']}" for b in source_blockers("GRN", grn_id)]
+    out += grn_earmark_blockers(grn_id)
+    # site transfer receipt whose quantity moved on at this project
+    from app.models.assetMgmt import AssetPosition
+    for r in AssetLedger.query.filter_by(ref_type="GRN", ref_id=grn_id, txn_type="SITE_TRANSFER_IN",
+                                         is_reversal=False, is_reversed=False).all():
+        pos = AssetPosition.query.filter_by(batch_id=r.batch_id, owner_project_code=r.to_owner,
+                                            holder_project_code=r.to_holder, bucket=r.to_bucket).first()
+        if not pos or d(pos.qty) < d(r.qty):
+            out.append(f"Asset site transfer moved on at {r.to_holder}")
+            break
+    return list(dict.fromkeys(out))
 
 
 def grn_blocker_dicts(grn_id):
     """delete_manager special check 'grn_asset_usage'."""
-    return [{"doc_no": b["doc_no"], "module_code": "ASSET", "label": b["label"], "record_id": None}
-            for b in source_blockers("GRN", grn_id)]
+    return [{"doc_no": s, "module_code": "ASSET", "label": "Asset", "record_id": None}
+            for s in _grn_blockers(grn_id)]
 
 
 def grn_blocker_strings(record):
-    return [f"{b['label']} {b['doc_no']}" for b in source_blockers("GRN", record.id)]
+    return _grn_blockers(record.id)
 
 
 def has_receipts(asset_code):

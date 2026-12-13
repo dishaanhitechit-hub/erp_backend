@@ -36,6 +36,8 @@ BULK_MODULES = {
     "gin":                  {"label": "GIN",                        "prefix": "/resource/gin"},
     "srn":                  {"label": "SRN",                        "prefix": "/resource/srn"},
     "asset_opening":        {"label": "Asset Opening Registration", "prefix": "/asset-management/opening"},
+    "asset_loan_return":    {"label": "Asset Loan Return", "prefix": "/asset-management/loan-returns"},
+    "asset_loan_incident":  {"label": "Asset Loan Incident", "prefix": "/asset-management/loan-incidents"},
     "dc":                   {"label": "Delivery Challan",           "prefix": "/resource/dc"},
     "bvs":                  {"label": "Vendor Billing (GRN)",       "prefix": "/resource/bvs"},
     "bss":                  {"label": "Vendor Billing (SRN)",       "prefix": "/resource/bss"},

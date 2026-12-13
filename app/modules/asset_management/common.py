@@ -128,3 +128,7 @@ def next_no(model, col, prefix, lock_key, width=4):
 LOCK_BATCH_NO = 74_120_001
 LOCK_OPENING_NO = 74_120_002
 LOCK_TAG_BASE = 74_130_000          # + hash of the tag prefix
+LOCK_LOAN_NO = 74_120_003
+LOCK_RETURN_NO = 74_120_004
+LOCK_RECEIPT_NO = 74_120_005
+LOCK_INCIDENT_NO = 74_120_006

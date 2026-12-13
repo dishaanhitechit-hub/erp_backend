@@ -16,6 +16,8 @@ Owner = the project the asset belongs to; holder = where it physically is.
 """
 from datetime import datetime
 
+from sqlalchemy.orm import declared_attr
+
 from app.extensions import db
 
 BUCKETS = ("AVAILABLE", "IN_TRANSIT", "EARMARKED", "ALLOCATED", "IN_USE", "MAINTENANCE", "DAMAGED")
@@ -156,6 +158,9 @@ class AssetLedger(db.Model):
     reversed_entry_id = db.Column(db.Integer, db.ForeignKey("asset_ledger.id"), nullable=True)
     is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
+    # set on every row that belongs to an inter-project loan → the Loan Ledger
+    loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=True, index=True)
+
     remarks = db.Column(db.Text, nullable=True)
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     approved_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
@@ -242,4 +247,291 @@ class AssetOpeningLine(db.Model):
 
     __table_args__ = (
         db.CheckConstraint("qty > 0", name="ck_asset_opening_line_qty"),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Phase 2 — inter-project loans (ASSET_MANAGEMENT_PLAN.md §3.2, §4.2–4.4)
+# ══════════════════════════════════════════════════════════════════════════
+
+class WorkflowColumns:
+    """The standard approval-document columns (same as every other ERP document)."""
+    workflow_status = db.Column(db.String(30), default="Draft")
+    status = db.Column(db.String(30), default="Active")
+    current_level = db.Column(db.Integer, default=0)
+    locked = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    submitted_at = db.Column(db.DateTime)
+    final_approved_at = db.Column(db.DateTime)
+    rejected_at = db.Column(db.DateTime)
+    correction_sent_at = db.Column(db.DateTime)
+
+    @declared_attr
+    def created_by(cls):
+        return db.Column(db.Integer, db.ForeignKey("users.id"))
+
+    @declared_attr
+    def updated_by(cls):
+        return db.Column(db.Integer, db.ForeignKey("users.id"))
+
+    @declared_attr
+    def submitted_by(cls):
+        return db.Column(db.Integer, db.ForeignKey("users.id"))
+
+    @declared_attr
+    def approved_by(cls):
+        return db.Column(db.Integer, db.ForeignKey("users.id"))
+
+    @declared_attr
+    def rejected_by(cls):
+        return db.Column(db.Integer, db.ForeignKey("users.id"))
+
+
+LOAN_STATUSES = ("IN_TRANSIT", "OPEN", "PARTIALLY_RETURNED", "SETTLED", "CANCELLED")
+
+
+class AssetLoan(db.Model):
+    """One approved Inter_Project_Loan GIN: lender lends assets to borrower."""
+    __tablename__ = "asset_loans"
+
+    id = db.Column(db.Integer, primary_key=True)
+    loan_no = db.Column(db.String(30), nullable=False, unique=True)
+    gin_id = db.Column(db.Integer, db.ForeignKey("gin_master.id"), nullable=False, index=True)
+    lender_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    borrower_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    issue_date = db.Column(db.Date, nullable=False)
+    expected_return_date = db.Column(db.Date, nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="IN_TRANSIT")
+    remarks = db.Column(db.Text, nullable=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    gin = db.relationship("GinMaster", foreign_keys=[gin_id])
+    lines = db.relationship("AssetLoanLine", backref="loan", order_by="AssetLoanLine.id")
+
+    __table_args__ = (
+        db.CheckConstraint("lender_project_code <> borrower_project_code", name="ck_asset_loan_parties"),
+        db.Index("ix_asset_loan_borrower", "borrower_project_code", "status"),
+        db.Index("ix_asset_loan_lender", "lender_project_code", "status"),
+        # one live loan per GIN; a GIN sent back after approval cancels its loan
+        # and re-approval opens a new one
+        db.Index("uq_asset_loan_gin_live", "gin_id", unique=True,
+                 postgresql_where=db.text("status <> 'CANCELLED'")),
+    )
+
+
+class AssetLoanLine(db.Model):
+    """
+    One (GIN line, batch[, unit]) of a loan. Counters move together with their
+    ledger rows, under this row's lock:
+      outstanding = received − returned − lost
+      still with the lender's in-transit = issued − received − cancelled − transit_lost
+        (of which disputed = what the borrower said never arrived)
+    """
+    __tablename__ = "asset_loan_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=False, index=True)
+    gin_item_id = db.Column(db.Integer, db.ForeignKey("gin_items.id"), nullable=False)
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=False)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+
+    qty_issued = db.Column(db.Numeric(14, 3), nullable=False)
+    qty_received = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_disputed = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_cancelled = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_transit_lost = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_returned = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_lost = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty_issued > 0", name="ck_asset_loan_line_issued"),
+        db.CheckConstraint("qty_received + qty_disputed + qty_cancelled + qty_transit_lost <= qty_issued",
+                           name="ck_asset_loan_line_transit"),
+        db.CheckConstraint("qty_returned + qty_lost <= qty_received", name="ck_asset_loan_line_back"),
+        db.CheckConstraint("qty_received >= 0 AND qty_disputed >= 0 AND qty_cancelled >= 0 "
+                           "AND qty_transit_lost >= 0 AND qty_returned >= 0 AND qty_lost >= 0",
+                           name="ck_asset_loan_line_nonneg"),
+    )
+
+
+class AssetEarmark(db.Model):
+    """Borrower's own new stock reserved to repay a loan line (C1)."""
+    __tablename__ = "asset_earmarks"
+
+    id = db.Column(db.Integer, primary_key=True)
+    loan_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_lines.id"), nullable=False, index=True)
+    grn_item_id = db.Column(db.Integer, db.ForeignKey("grn_items.id"), nullable=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False, index=True)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="ACTIVE")    # ACTIVE | CONSUMED | RELEASED
+    is_override = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    override_remark = db.Column(db.Text, nullable=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    released_at = db.Column(db.DateTime, nullable=True)
+
+    loan_line = db.relationship("AssetLoanLine", foreign_keys=[loan_line_id], backref="earmarks")
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_earmark_qty"),
+    )
+
+
+db.Index(
+    "uq_asset_earmark_line",
+    AssetEarmark.loan_line_id, AssetEarmark.grn_item_id, AssetEarmark.batch_id,
+    db.func.coalesce(AssetEarmark.unit_id, 0),
+    unique=True,
+    postgresql_where=db.text("status = 'ACTIVE'"),
+)
+
+
+class AssetLoanReturn(WorkflowColumns, db.Model):
+    """Borrower sends a loan back (approved on the borrower project's am_loan_return path)."""
+    __tablename__ = "asset_loan_returns"
+
+    id = db.Column(db.Integer, primary_key=True)
+    return_no = db.Column(db.String(30), nullable=False, unique=True)
+    return_uuid = db.Column(db.String(36), nullable=False, unique=True, index=True)
+    loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=False, index=True)
+    borrower_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False,
+                                      index=True)
+    lender_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    source_grn_id = db.Column(db.Integer, db.ForeignKey("grn_master.id"), nullable=True)   # drafted by an earmark
+    return_date = db.Column(db.Date, nullable=False)
+    remarks = db.Column(db.Text, nullable=True)
+
+    loan = db.relationship("AssetLoan", backref="returns")
+    lines = db.relationship("AssetLoanReturnLine", backref="ret", cascade="all,delete-orphan",
+                            order_by="AssetLoanReturnLine.id")
+
+
+class AssetLoanReturnLine(db.Model):
+    """
+    ORIGINAL   = the borrowed units / quantity go back (batch = the loan line's batch)
+    EQUIVALENT = the borrower sends its own quantity of the same Asset Code
+                 (batch = borrower's batch); ownership of the borrowed quantity swaps (C3)
+    """
+    __tablename__ = "asset_loan_return_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    return_id = db.Column(db.Integer, db.ForeignKey("asset_loan_returns.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    loan_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_lines.id"), nullable=False)
+    mode = db.Column(db.String(12), nullable=False, default="ORIGINAL")
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    earmark_id = db.Column(db.Integer, db.ForeignKey("asset_earmarks.id"), nullable=True)
+    damaged = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    qty_received = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    remarks = db.Column(db.Text, nullable=True)
+
+    loan_line = db.relationship("AssetLoanLine", foreign_keys=[loan_line_id])
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+    earmark = db.relationship("AssetEarmark", foreign_keys=[earmark_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_return_line_qty"),
+        db.CheckConstraint("qty_received >= 0 AND qty_received <= qty", name="ck_asset_return_line_received"),
+        db.CheckConstraint("mode IN ('ORIGINAL', 'EQUIVALENT')", name="ck_asset_return_line_mode"),
+    )
+
+
+class AssetReceipt(db.Model):
+    """The receiving project confirms what physically arrived (no approval chain)."""
+    __tablename__ = "asset_receipts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    receipt_no = db.Column(db.String(30), nullable=False, unique=True)
+    kind = db.Column(db.String(20), nullable=False)          # LOAN_IN | RETURN_IN
+    gin_id = db.Column(db.Integer, db.ForeignKey("gin_master.id"), nullable=True, index=True)
+    return_id = db.Column(db.Integer, db.ForeignKey("asset_loan_returns.id"), nullable=True, index=True)
+    loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=True, index=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    receipt_date = db.Column(db.Date, nullable=False)
+    remarks = db.Column(db.Text, nullable=True)
+    is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    confirmed_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    lines = db.relationship("AssetReceiptLine", backref="receipt", cascade="all,delete-orphan",
+                            order_by="AssetReceiptLine.id")
+    confirmer = db.relationship("User", foreign_keys=[confirmed_by])
+
+
+class AssetReceiptLine(db.Model):
+    __tablename__ = "asset_receipt_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    receipt_id = db.Column(db.Integer, db.ForeignKey("asset_receipts.id", ondelete="CASCADE"),
+                           nullable=False, index=True)
+    loan_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_lines.id"), nullable=True)
+    return_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_return_lines.id"), nullable=True)
+    qty_received = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_short = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    unit_ids = db.Column(db.JSON, nullable=True)
+    remark = db.Column(db.Text, nullable=True)
+
+
+class AssetLoanIncident(WorkflowColumns, db.Model):
+    """
+    Borrowed assets damaged or lost (D1): raised by the borrower, approved on the
+    LENDER project's am_loan_incident path.
+    """
+    __tablename__ = "asset_loan_incidents"
+
+    id = db.Column(db.Integer, primary_key=True)
+    incident_no = db.Column(db.String(30), nullable=False, unique=True)
+    incident_uuid = db.Column(db.String(36), nullable=False, unique=True, index=True)
+    loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=False, index=True)
+    loan_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_lines.id"), nullable=False)
+    borrower_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False,
+                                      index=True)
+    lender_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False,
+                                    index=True)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    kind = db.Column(db.String(10), nullable=False)               # DAMAGED | LOST
+    resolution = db.Column(db.String(20), nullable=False)         # RETURN_DAMAGED | WRITE_OFF | REPLACE
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    incident_date = db.Column(db.Date, nullable=False)
+    remarks = db.Column(db.Text, nullable=True)
+
+    loan = db.relationship("AssetLoan", backref="incidents")
+    loan_line = db.relationship("AssetLoanLine", foreign_keys=[loan_line_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_incident_qty"),
+        db.CheckConstraint("kind IN ('DAMAGED', 'LOST')", name="ck_asset_incident_kind"),
+        db.CheckConstraint(
+            "(kind = 'DAMAGED' AND resolution = 'RETURN_DAMAGED') OR "
+            "(kind = 'LOST' AND resolution IN ('WRITE_OFF', 'REPLACE'))",
+            name="ck_asset_incident_resolution"),
+    )
+
+
+class GinItemUnit(db.Model):
+    """Which tagged units an INDIVIDUAL asset line of a GIN sends."""
+    __tablename__ = "gin_item_units"
+
+    id = db.Column(db.Integer, primary_key=True)
+    gin_item_id = db.Column(db.Integer, db.ForeignKey("gin_items.id", ondelete="CASCADE"), nullable=False,
+                            index=True)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=False)
+
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+
+    __table_args__ = (
+        db.UniqueConstraint("gin_item_id", "unit_id", name="uq_gin_item_unit"),
     )

@@ -169,3 +169,120 @@ def opening_history(reg_id):
 @wrap
 def opening_my_status(reg_id):
     return opening.my_status(reg_id, _u())
+
+
+# ── loans, receipts (page am_asset_receipt) ────────────────────────────────────
+from . import incidents, loan_queries, loans, returns  # noqa: E402
+
+
+@asset_bp.get("/available")
+@login_required
+@wrap
+def available():
+    return loan_queries.available(request.args)
+
+
+@asset_bp.get("/loans")
+@login_required
+@wrap
+def loan_list():
+    return loan_queries.loans(request.args)
+
+
+@asset_bp.get("/loans/<int:loan_id>")
+@login_required
+@wrap
+def loan_get(loan_id):
+    return loan_queries.loan_detail(loan_id)
+
+
+@asset_bp.get("/loans/<int:loan_id>/ledger")
+@login_required
+@wrap
+def loan_ledger(loan_id):
+    return loan_queries.loan_ledger(loan_id)
+
+
+@asset_bp.post("/loans/<int:loan_id>/resolve-dispute")
+@login_required
+@wrap
+def loan_resolve(loan_id):
+    return loans.resolve_dispute(loan_id, _body(), _u())
+
+
+@asset_bp.get("/loan-statement")
+@login_required
+@wrap
+def loan_statement():
+    return loan_queries.statement(request.args)
+
+
+@asset_bp.get("/receipts/pending")
+@login_required
+@wrap
+def receipts_pending():
+    return loans.pending_receipts(request.args)
+
+
+@asset_bp.post("/receipts")
+@login_required
+@wrap
+def receipts_confirm():
+    return loans.confirm_receipt(_body(), _u())
+
+
+@asset_bp.post("/receipts/<int:receipt_id>/reverse")
+@login_required
+@wrap
+def receipts_reverse(receipt_id):
+    return loans.reverse_receipt(receipt_id, _body(), _u())
+
+
+# ── Loan Return (am_loan_return) and Loan Incident (am_loan_incident) ─────────
+def _doc_routes(prefix, mod, model, name):
+    def load(doc_id):
+        doc = model.query.filter_by(id=doc_id).populate_existing().with_for_update().first()
+        if not doc:
+            raise AssetError(f"{name} not found", 404)
+        return doc
+
+    views = {
+        ("GET", "/list"): lambda: mod.list_(request.args),
+        ("POST", "/create"): lambda: mod.create(_body(), _u()),
+        ("GET", "/<int:doc_id>"): lambda doc_id: mod.get(doc_id),
+        ("GET", "/uuid/<doc_uuid>"): lambda doc_uuid: mod.get_by_uuid(doc_uuid),
+        ("PUT", "/edit/<int:doc_id>"): lambda doc_id: mod.edit(doc_id, _body(), _u()),
+        ("DELETE", "/delete/<int:doc_id>"): lambda doc_id: mod.delete(doc_id, _u()),
+        ("POST", "/submit/<int:doc_id>"): lambda doc_id: mod.flow.submit(load(doc_id), _u()),
+        ("POST", "/approve/<int:doc_id>"): lambda doc_id: mod.flow.approve(load(doc_id), _u(), _comments()),
+        ("POST", "/reback/<int:doc_id>"): lambda doc_id: mod.flow.reback(load(doc_id), _u(), _comments()),
+        ("POST", "/reject/<int:doc_id>"): lambda doc_id: mod.flow.reject(
+            load(doc_id), _u(), _comments(), on_reject=getattr(mod, "_on_reject", None)),
+        ("GET", "/history/<int:doc_id>"): lambda doc_id: mod.flow.history(load(doc_id)),
+        ("GET", "/my-approval-status/<int:doc_id>"): lambda doc_id: mod.flow.my_status(load(doc_id), _u()),
+    }
+    for (method, path), fn in views.items():
+        endpoint = f"{prefix.strip('/').replace('-', '_')}_{method}_{path}".replace("/", "_") \
+            .replace("<", "").replace(">", "").replace(":", "_")
+        asset_bp.add_url_rule(prefix + path, endpoint=endpoint, view_func=login_required(wrap(fn)),
+                              methods=[method])
+
+
+from app.models.assetMgmt import AssetLoanIncident, AssetLoanReturn  # noqa: E402
+
+_doc_routes("/loan-returns", returns, AssetLoanReturn, "Loan return")
+_doc_routes("/loan-incidents", incidents, AssetLoanIncident, "Loan incident")
+
+
+@asset_bp.get("/loan-returns/suggest")
+@login_required
+@wrap
+def loan_return_suggest():
+    return returns.suggest(request.args)
+
+
+@asset_bp.post("/loan-returns/<int:ret_id>/earmarks")
+@login_required
+@wrap
+def loan_return_earmark(ret_id):
+    return returns.release_earmark(ret_id, _body(), _u())

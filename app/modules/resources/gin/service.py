@@ -30,6 +30,7 @@ from app.modules.work_flow import (
 )
 import json
 from app.models.user import User
+from app.modules.asset_management.common import AssetError
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
 
@@ -93,6 +94,11 @@ def _pre_issued_qty(order_item_id):
 def _stock_qty(order_item_id):
     """Current stock = total received from GRN - total issued in GIN."""
     return _total_received_qty(order_item_id) - _pre_issued_qty(order_item_id)
+
+
+def _gin_asset_header(gin):
+    from app.modules.asset_management.gin_assets import gin_extras
+    return gin_extras(gin)
 
 
 def generate_ginl_no(line_no):
@@ -465,6 +471,9 @@ def create_gin(data, user_id, files=None):
         db.session.flush()
 
         from app.modules.finance.accounting.stock_ledger_service import get_stock_balance, stock_ledger_key
+        from app.modules.asset_management import gin_assets
+
+        gin_assets.apply_header(gin, data)
 
         for line_no, row in enumerate(items, start=1):
             issue_qty = Decimal(str(row.get("issueQty") or 0))
@@ -472,10 +481,17 @@ def create_gin(data, user_id, files=None):
                 db.session.rollback()
                 return res(f"Invalid issueQty on line {line_no}", [], 400)
 
+            # Asset Code line (inter-project loan): asset register, not stock ledger
+            if gin_assets.is_asset_row(row):
+                gin_assets.add_asset_line(gin, row, line_no, generate_ginl_no(line_no))
+                continue
+            gin_assets.check_item_row(gin)
+
             order_item_id = row.get("orderItemId") or None
             item_id = row.get("itemId") or None
             stock_location = row.get("stockLocation") or None
             item_code = None
+            order_item = None
 
             if is_po_based and order_item_id:
                 order_item = OrderItem.query.get(order_item_id)
@@ -484,7 +500,9 @@ def create_gin(data, user_id, files=None):
                     return res(f"Order item {order_item_id} not found", [], 404)
                 item_id = order_item.item.id if order_item.item else None
                 item_code = order_item.item_code
-                stock = _stock_qty(order_item_id)
+                # an Asset Code the register holds: checked there (mark_po_line)
+                stock = (issue_qty if gin_assets.register_covers(gin, order_item)
+                         else _stock_qty(order_item_id))
                 if issue_qty > stock:
                     db.session.rollback()
                     return res(f"Only {stock} qty in stock for item {item_code}", [], 400)
@@ -519,7 +537,10 @@ def create_gin(data, user_id, files=None):
                 item_used_location=row.get("itemUsedLocation"),
             )
             db.session.add(gin_item)
+            if order_item is not None:
+                gin_assets.mark_po_line(gin, gin_item, order_item, row)
 
+        gin_assets.check_lines(gin)
         db.session.commit()
 
         return res(
@@ -528,6 +549,9 @@ def create_gin(data, user_id, files=None):
             201
         )
 
+    except AssetError as e:
+        db.session.rollback()
+        return res(e.msg, [], e.code)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)
@@ -643,7 +667,15 @@ def get_gin_details(gin_id):
             amount = float(gi.amount or 0)
             total_amount += Decimal(str(gi.amount or 0))
 
+            if gi.is_asset and not item_code:
+                from app.modules.asset_management.gin_assets import gin_item_extras as _gx
+                _extra = _gx(gi)
+                item_code, item_name = _extra.get("assetCode"), _extra.get("assetName")
+            else:
+                from app.modules.asset_management.gin_assets import gin_item_extras as _gx
+                _extra = _gx(gi)
             items.append({
+                **_extra,
                 "id": gi.id,
                 "orderItemId": gi.order_item_id,
                 "itemId": gi.item_id,
@@ -687,6 +719,7 @@ def get_gin_details(gin_id):
             "currentLevel": gin.current_level,
             "locked": gin.locked,
             "isPoRequired": is_po_based,
+            **_gin_asset_header(gin),
             "totalAmount": float(total_amount),
             "items": items,
         }
@@ -762,6 +795,13 @@ def submit_gin(gin_id, submitted_by=None):
                 post_document("gin", gin.id, user_id=submitted_by)
             except Exception as e:
                 logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
+            # asset register (loan / site transfer / vendor return): same transaction
+            from app.modules.asset_management.gin_assets import on_gin_approved
+            try:
+                on_gin_approved(gin, submitted_by)
+            except AssetError as e:
+                db.session.rollback()
+                return res(f"Approval failed — asset register: {e.msg}", [], e.code)
 
         db.session.commit()
 
@@ -880,6 +920,12 @@ def approve_gin(gin_id, approved_by=None, comments=None):
                 post_document("gin", gin.id, user_id=approved_by)
             except Exception as e:
                 logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
+            from app.modules.asset_management.gin_assets import on_gin_approved
+            try:
+                on_gin_approved(gin, approved_by)
+            except AssetError as e:
+                db.session.rollback()
+                return res(f"Approval failed — asset register: {e.msg}", [], e.code)
 
         gin.updated_by = approved_by
         gin.updated_at = datetime.utcnow()
@@ -1173,7 +1219,11 @@ def edit_gin(gin_id, data, user_id, files=None):
             delete_file_from_storage(gin.attached_doc)
             gin.attached_doc = None
 
+        from app.modules.asset_management import gin_assets
+        gin_assets.apply_header(gin, data)
+
         # wipe old items & rebuild
+        gin_assets.clear_units(gin.id)
         GinItem.query.filter_by(gin_id=gin.id).delete()
         db.session.flush()
 
@@ -1186,9 +1236,15 @@ def edit_gin(gin_id, data, user_id, files=None):
                 db.session.rollback()
                 return res(f"Invalid issueQty on line {line_no}", [], 400)
 
+            if gin_assets.is_asset_row(row):
+                gin_assets.add_asset_line(gin, row, line_no, generate_ginl_no(line_no))
+                continue
+            gin_assets.check_item_row(gin)
+
             order_item_id = row.get("orderItemId") or None
             item_id = row.get("itemId") or None
             stock_location = row.get("stockLocation") or None
+            order_item = None
 
             if is_po_based and order_item_id:
                 order_item = OrderItem.query.get(order_item_id)
@@ -1196,7 +1252,8 @@ def edit_gin(gin_id, data, user_id, files=None):
                     db.session.rollback()
                     return res(f"Order item {order_item_id} not found", [], 404)
                 item_id = order_item.item.id if order_item.item else None
-                stock = _stock_qty(order_item_id)
+                stock = (issue_qty if gin_assets.register_covers(gin, order_item)
+                         else _stock_qty(order_item_id))
                 if issue_qty > stock:
                     db.session.rollback()
                     return res(f"Only {stock} qty in stock for item {order_item.item_code}", [], 400)
@@ -1215,7 +1272,7 @@ def edit_gin(gin_id, data, user_id, files=None):
             )
             amount = (issue_qty * wac).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-            db.session.add(GinItem(
+            gin_item = GinItem(
                 gin_id=gin.id,
                 order_item_id=int(order_item_id) if order_item_id else None,
                 item_id=int(item_id) if item_id else None,
@@ -1225,7 +1282,12 @@ def edit_gin(gin_id, data, user_id, files=None):
                 amount=amount,
                 stock_location=stock_location,
                 item_used_location=row.get("itemUsedLocation"),
-            ))
+            )
+            db.session.add(gin_item)
+            if order_item is not None:
+                gin_assets.mark_po_line(gin, gin_item, order_item, row)
+
+        gin_assets.check_lines(gin)
 
         if gin.workflow_status == "Reback":
             gin.correction_sent_at = None
@@ -1241,6 +1303,9 @@ def edit_gin(gin_id, data, user_id, files=None):
             200
         )
 
+    except AssetError as e:
+        db.session.rollback()
+        return res(e.msg, [], e.code)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)

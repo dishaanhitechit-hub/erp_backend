@@ -49,6 +49,11 @@ RULES = {
     # ---- Asset Management ----
     "/asset-management/opening": (("am_opening_registration",), "assetMgmt:AssetOpeningRegistration", "project_code"),
     "/asset-management/batches": (("am_tag_units",), "assetMgmt:AssetBatch", "origin_project_code"),
+    "/asset-management/receipts": (("am_asset_receipt",), "assetMgmt:AssetReceipt", "project_code"),
+    "/asset-management/loans": (("am_asset_receipt",), "assetMgmt:AssetLoan", "lender_project_code"),
+    "/asset-management/loan-returns": (("am_loan_return",), "assetMgmt:AssetLoanReturn", "borrower_project_code"),
+    "/asset-management/loan-incidents": (("am_loan_incident",), "assetMgmt:AssetLoanIncident",
+                                         "borrower_project_code"),
     "/resource/batching":     (("batching_plant",), "batchingPlant:BatchingPlantMaster", "project_code"),
     "/resource/machinery/log-book":  (("log_sheet",), "machineryLogBook:MachineryLogBook", "project_code"),
     "/resource/machinery/log-entry": (("log_sheet",), "machineryLogBook:LogBookEntry", "project_code"),

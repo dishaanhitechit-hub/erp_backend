@@ -82,11 +82,14 @@ def _label(s):
 
 def move(batch, qty, *, txn_type, ref_type, ref_id, ref_line_id=0, ref_no=None,
          src=None, dst=None, unit_ids=None, txn_date=None, user_id=None,
-         approved_by=None, remarks=None, require_tagged=True):
+         approved_by=None, remarks=None, require_tagged=True, loan_id=None, units_expected=None):
     """
     Move `qty` of `batch` from position `src` to `dst` (Slot; None = outside the
     system) and write the ledger. With unit_ids (INDIVIDUAL) qty must equal the
     number of units and one ledger row is written per unit.
+
+    loan_id tags the rows for the Loan Ledger. units_expected=False refuses
+    unit_ids (BATCH codes); True requires them (INDIVIDUAL codes).
 
     Returns the new ledger rows ([] when the same move was already recorded).
     """
@@ -96,6 +99,10 @@ def move(batch, qty, *, txn_type, ref_type, ref_id, ref_line_id=0, ref_no=None,
     if src is None and dst is None:
         raise AssetError("A movement needs a source or a destination")
     unit_ids = sorted(set(unit_ids or []))
+    if units_expected is True and not unit_ids:
+        raise AssetError(f"{batch.asset_code} is tracked unit by unit — pick the units (tags)")
+    if units_expected is False and unit_ids:
+        raise AssetError(f"{batch.asset_code} is tracked by quantity — units cannot be picked")
     if unit_ids and qty != Decimal(len(unit_ids)):
         raise AssetError(f"{len(unit_ids)} unit(s) picked for a quantity of {qty:g}")
 
@@ -150,7 +157,7 @@ def move(batch, qty, *, txn_type, ref_type, ref_id, ref_line_id=0, ref_no=None,
             to_owner=dst.owner if dst else None, to_holder=dst.holder if dst else None,
             to_bucket=dst.bucket if dst else None,
             ref_type=ref_type, ref_id=ref_id, ref_line_id=ref_line_id or 0, ref_no=ref_no,
-            remarks=remarks, created_by=user_id, approved_by=approved_by,
+            remarks=remarks, created_by=user_id, approved_by=approved_by, loan_id=loan_id,
         )
         db.session.add(row)
         rows.append(row)
@@ -203,7 +210,7 @@ def reverse_rows(rows, user_id=None, remarks=None, reactivate_units=True):
             from_owner=row.to_owner, from_holder=row.to_holder, from_bucket=row.to_bucket,
             to_owner=row.from_owner, to_holder=row.from_holder, to_bucket=row.from_bucket,
             ref_type=row.ref_type, ref_id=row.ref_id, ref_line_id=row.ref_line_id, ref_no=row.ref_no,
-            is_reversal=True, reversed_entry_id=row.id,
+            is_reversal=True, reversed_entry_id=row.id, loan_id=row.loan_id,
             remarks=(f"Reversal: {remarks}" if remarks else "Reversal")[:1000], created_by=user_id,
         )
         row.is_reversed = True

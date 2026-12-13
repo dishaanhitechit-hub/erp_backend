@@ -45,6 +45,15 @@ class GinMaster(db.Model):
         nullable=True
     )
 
+    # Inter_Project_Loan (asset management): the borrowing project and when
+    # the assets are due back (optional — open-ended loans are allowed)
+    to_project_code = db.Column(
+        db.String(50),
+        db.ForeignKey("projects.project_code"),
+        nullable=True
+    )
+    expected_return_date = db.Column(db.Date, nullable=True)
+
     item_category = db.Column(
         db.String(100),
         nullable=True
@@ -170,7 +179,8 @@ class GinMaster(db.Model):
 
 
     # ── relationships ──────────────────────────────────────────────
-    project = db.relationship("Project", backref="gins")
+    project = db.relationship("Project", backref="gins", foreign_keys=[project_code])
+    to_project = db.relationship("Project", foreign_keys=[to_project_code])
     order = db.relationship("OrderMaster", backref="gins")
     vendor = db.relationship("Vendor", backref="gins")
 
@@ -208,6 +218,12 @@ class GinItem(db.Model):
         db.ForeignKey("order_items.id"),
         nullable=True
     )
+
+    # Asset Code line (asset management): which code, optionally pinned to one
+    # batch; tagged units of INDIVIDUAL codes are in gin_item_units
+    is_asset = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=True)
+    asset_batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=True)
 
     item_id = db.Column(
         db.Integer,

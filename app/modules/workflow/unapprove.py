@@ -79,11 +79,20 @@ UNAPPROVE_MODULES = {
     "gin":             {"model": "app.models.ginMaster:GinMaster", "dep": "GIN",
                         "history": "goods_issue_note", "posting": "gin", "stock": "gin",
                         "wa": "gin", "doc": "gin_no",
-                        "asset_undo": "app.modules.asset_management.registration:undo_gin"},
+                        "asset_undo": "app.modules.asset_management.gin_assets:undo_gin"},
     "asset_opening":   {"model": "app.models.assetMgmt:AssetOpeningRegistration",
                         "history": "am_opening_registration", "doc": "reg_no",
                         "checks": ["asset_opening_usage"],
                         "asset_undo": "app.modules.asset_management.opening:undo_opening"},
+    "asset_loan_return": {"model": "app.models.assetMgmt:AssetLoanReturn",
+                        "history": "am_loan_return", "doc": "return_no",
+                        "project": lambda r: r.borrower_project_code,
+                        "checks": ["asset_loan_return_receipt"],
+                        "asset_undo": "app.modules.asset_management.returns:undo_return"},
+    "asset_loan_incident": {"model": "app.models.assetMgmt:AssetLoanIncident",
+                        "history": "am_loan_incident", "doc": "incident_no",
+                        "project": lambda r: r.lender_project_code,
+                        "asset_undo": "app.modules.asset_management.incidents:undo_incident"},
     "srn":             {"model": "app.models.srnMaster:SrnMaster", "dep": "SRN",
                         "history": "service_received_note", "wa": "srn", "doc": "srn_no"},
     "dc":              {"model": "app.models.dcMaster:DcMaster", "dep": "DC",
@@ -272,7 +281,13 @@ def _check_asset_opening_usage(record):
     return opening_blocker_strings(record)
 
 
+def _check_asset_loan_return(record):
+    from app.modules.asset_management.returns import return_blocker_strings
+    return return_blocker_strings(record)
+
+
 _CHECKS = {"asset_opening_usage": _check_asset_opening_usage,
+           "asset_loan_return_receipt": _check_asset_loan_return,
            "jv_linked_journal": _check_jv_linked_journal,
            "bank_payout": _check_bank_payout,
            "so_open_amendment": _check_so_open_amendment,

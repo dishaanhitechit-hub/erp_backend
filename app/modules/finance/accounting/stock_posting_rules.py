@@ -836,6 +836,11 @@ def post_gin_stock(gin_id, user_id=None):
             it_obj = item_map.get(item.item_id)
             item_code = (it_obj.item_code if it_obj else None) or stock_ledger_item_code(resolved_item_id, gin.project_code)
 
+        # no item master (an Asset Code line): never in stock_ledger — the GRN
+        # skipped it too; its quantity lives in the asset register
+        if not resolved_item_id:
+            continue
+
         rate = get_gin_item_rate(
             item_id=resolved_item_id,
             project_code=gin.project_code,

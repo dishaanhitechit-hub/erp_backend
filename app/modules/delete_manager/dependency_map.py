@@ -217,6 +217,7 @@ DEPENDENCY_MAP = {
         "doc_no_field": "gin_no",
         "project_field": "project_code",
         "children": [],  # leaf
+        "special_checks": ["gin_asset_loan"],
     },
 
     "DC": {
