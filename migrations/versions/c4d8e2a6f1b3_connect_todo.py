@@ -23,6 +23,7 @@ def upgrade():
         sa.Column("contact_name", sa.String(150), nullable=False),
         sa.Column("contact_phone", sa.String(20), nullable=True),
         sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("linked_user_id", sa.Integer(), sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),
         sa.Column("remind_at", sa.DateTime(), nullable=False),
         sa.Column("status", sa.String(20), nullable=False, server_default="OPEN"),
         sa.Column("update_note", sa.Text(), nullable=True),

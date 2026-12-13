@@ -10,7 +10,8 @@ Each is sent once (the column is set in the same UPDATE that claims it).
 
 Closing an item as DONE with a "next connect" time creates a new OPEN item for
 the same person (parent_id points back), so the chain of talks stays visible.
-All datetimes are naive UTC.
+All datetimes are naive UTC. Reminders go to the creator (user_id) only;
+linked_user_id is an ERP person the talk is linked to, shown in the list.
 """
 
 from app.extensions import db
@@ -24,7 +25,8 @@ class ConnectTodo(db.Model):
 
     contact_name = db.Column(db.String(150), nullable=False)     # TO: whom to connect
     contact_phone = db.Column(db.String(20), nullable=True)
-    description = db.Column(db.Text, nullable=True)               # what to talk about
+    description = db.Column(db.Text, nullable=True)               # purpose: what to talk about
+    linked_user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)  # ERP person linked (info only)
     remind_at = db.Column(db.DateTime, nullable=False)            # when (UTC)
 
     status = db.Column(db.String(20), nullable=False, default="OPEN")  # OPEN | DONE | CANCELLED

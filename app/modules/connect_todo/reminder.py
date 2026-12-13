@@ -9,7 +9,7 @@ For every OPEN item:
 
 Each send is claimed with one UPDATE … WHERE reminded_x IS NULL, so it goes out
 only once even if two processes run the job. Sends the in-app notice and a
-WhatsApp template message to the owner's WhatsApp number (wp_mobile, else mobile).
+WhatsApp template message to the owner's WhatsApp number (wp_mobile, else mobile) — the creator only, never the linked person.
 
 WhatsApp template: CONNECT_TODO_WA_TEMPLATE (default the approved
 "erp_ping_alert": sender_name, ping_type, details, erp_link).
@@ -58,7 +58,8 @@ def _send(t, kind):
     when = _local_text(t.remind_at)
     title = f"Connect in {BEFORE_MIN} min: {t.contact_name}" if kind == "before" else f"Time to connect: {t.contact_name}"
     about = (t.description or "").strip()
-    body = f"{who} at {when}" + (f" — {about[:200]}" if about else "")
+    linked = User.query.get(t.linked_user_id) if t.linked_user_id else None
+    body = f"{who} at {when}" + (f" — {about[:200]}" if about else "") + (f" (linked: {linked.username})" if linked else "")
 
     try:
         from app.modules.communication.chatting.notification_service import push_notification

@@ -3,7 +3,8 @@
 Connect To-Do — /connect-todo   (every logged-in user, own items only)
 
   GET    /items?status=open|done|all     list (open: soonest first; done/all: latest first)
-  POST   /items                          { contactName, contactPhone?, description?, remindAt }
+  GET    /users                          ERP people for the "Linked person" pick
+  POST   /items                          { contactName, contactPhone?, description? (purpose), linkedUserId?, remindAt }
   PUT    /items/<id>                     same fields (only while OPEN)
   POST   /items/<id>/status              { status: DONE|CANCELLED|OPEN, updateNote?, nextAt? }
                                          DONE + nextAt → a new OPEN item for the same person
@@ -21,6 +22,7 @@ from flask import Blueprint, request, g
 from app.extensions import db
 from app.middleware.auth_middleware import login_required
 from app.models.connectTodo import ConnectTodo
+from app.models.user import User
 from app.response import res
 from app.utils.date_utils import created_ts_db
 
@@ -51,12 +53,22 @@ def _iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
 
 
-def to_dict(t):
+def _user_names(rows):
+    ids = {t.linked_user_id for t in rows if t and t.linked_user_id}
+    if not ids:
+        return {}
+    return {u.id: u.username for u in User.query.filter(User.id.in_(ids)).all()}
+
+
+def to_dict(t, names=None):
+    names = names if names is not None else _user_names([t])
     return {
         "id": t.id,
         "contactName": t.contact_name,
         "contactPhone": t.contact_phone,
         "description": t.description,
+        "linkedUserId": t.linked_user_id,
+        "linkedUserName": names.get(t.linked_user_id),
         "remindAt": _iso(t.remind_at),
         "status": t.status,
         "updateNote": t.update_note,
@@ -87,6 +99,18 @@ def _fields(body, partial=False):
     if "description" in body:
         desc = (body.get("description") or "").strip()
         out["description"] = desc[:MAX_TEXT] or None
+    if "linkedUserId" in body:
+        lid = body.get("linkedUserId")
+        if lid in (None, "", 0):
+            out["linked_user_id"] = None
+        else:
+            try:
+                lid = int(lid)
+            except (TypeError, ValueError):
+                return None, "Unknown linked person"
+            if not User.query.get(lid):
+                return None, "Unknown linked person"
+            out["linked_user_id"] = lid
     if not partial or "remindAt" in body:
         when = _parse_dt(body.get("remindAt"))
         if not when:
@@ -106,8 +130,16 @@ def list_items():
         q = q.filter(ConnectTodo.status != "OPEN").order_by(ConnectTodo.remind_at.desc())
     else:
         q = q.order_by(ConnectTodo.remind_at.desc())
-    rows = q.limit(500).all()
-    return res("OK", {"items": [to_dict(t) for t in rows]})
+    rows = q.limit(1000).all()
+    names = _user_names(rows)
+    return res("OK", {"items": [to_dict(t, names) for t in rows]})
+
+
+@connect_todo_bp.route("/users", methods=["GET"])
+@login_required
+def list_users():
+    rows = User.query.filter(User.is_active.isnot(False)).order_by(User.username.asc()).all()
+    return res("OK", {"users": [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in rows]})
 
 
 @connect_todo_bp.route("/items", methods=["POST"])
@@ -171,7 +203,7 @@ def set_status(item_id):
     if next_at:
         nxt = ConnectTodo(
             user_id=t.user_id, contact_name=t.contact_name, contact_phone=t.contact_phone,
-            description=t.description, remind_at=next_at, status="OPEN", parent_id=t.id,
+            description=t.description, linked_user_id=t.linked_user_id, remind_at=next_at, status="OPEN", parent_id=t.id,
         )
         db.session.add(nxt)
     db.session.commit()
