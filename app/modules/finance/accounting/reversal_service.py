@@ -281,6 +281,8 @@ def cancel_document(key, record_id, user_id, reason, check_permission=True):
             reverse_stock_entry(entry["stock"], record.id, user_id)   # errors abort everything
         if entry.get("bank_line"):
             _release_bank_line(record, user_id)
+        if entry.get("asset_undo"):
+            U._load(entry["asset_undo"])(record, user_id, f"Cancelled: {reason}")   # errors abort everything
 
         _mark_cancelled(key, record, user_id, reason)
         doc_no = U._doc_no(entry, record)

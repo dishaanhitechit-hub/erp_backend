@@ -35,6 +35,7 @@ BULK_MODULES = {
     "grn":                  {"label": "GRN",                        "prefix": "/resource/grn"},
     "gin":                  {"label": "GIN",                        "prefix": "/resource/gin"},
     "srn":                  {"label": "SRN",                        "prefix": "/resource/srn"},
+    "asset_opening":        {"label": "Asset Opening Registration", "prefix": "/asset-management/opening"},
     "dc":                   {"label": "Delivery Challan",           "prefix": "/resource/dc"},
     "bvs":                  {"label": "Vendor Billing (GRN)",       "prefix": "/resource/bvs"},
     "bss":                  {"label": "Vendor Billing (SRN)",       "prefix": "/resource/bss"},

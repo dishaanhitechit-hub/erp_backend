@@ -74,10 +74,16 @@ UNAPPROVE_MODULES = {
                         "history": "pw_order", "wa": "pw_order", "doc": "order_no"},
     "grn":             {"model": "app.models.grnMaster:GrnMaster", "dep": "GRN",
                         "history": "goods_received_note", "posting": "grn", "stock": "grn",
-                        "wa": "grn", "doc": "grn_no"},
+                        "wa": "grn", "doc": "grn_no",
+                        "asset_undo": "app.modules.asset_management.registration:undo_grn"},
     "gin":             {"model": "app.models.ginMaster:GinMaster", "dep": "GIN",
                         "history": "goods_issue_note", "posting": "gin", "stock": "gin",
-                        "wa": "gin", "doc": "gin_no"},
+                        "wa": "gin", "doc": "gin_no",
+                        "asset_undo": "app.modules.asset_management.registration:undo_gin"},
+    "asset_opening":   {"model": "app.models.assetMgmt:AssetOpeningRegistration",
+                        "history": "am_opening_registration", "doc": "reg_no",
+                        "checks": ["asset_opening_usage"],
+                        "asset_undo": "app.modules.asset_management.opening:undo_opening"},
     "srn":             {"model": "app.models.srnMaster:SrnMaster", "dep": "SRN",
                         "history": "service_received_note", "wa": "srn", "doc": "srn_no"},
     "dc":              {"model": "app.models.dcMaster:DcMaster", "dep": "DC",
@@ -261,7 +267,13 @@ def _check_bank_payout(record):
     return blocker_for(record)
 
 
-_CHECKS = {"jv_linked_journal": _check_jv_linked_journal,
+def _check_asset_opening_usage(record):
+    from app.modules.asset_management.opening import opening_blocker_strings
+    return opening_blocker_strings(record)
+
+
+_CHECKS = {"asset_opening_usage": _check_asset_opening_usage,
+           "jv_linked_journal": _check_jv_linked_journal,
            "bank_payout": _check_bank_payout,
            "so_open_amendment": _check_so_open_amendment,
            "amendment_usage": _check_amendment_usage}
@@ -440,6 +452,9 @@ def _apply(key, record, user_id, remarks):
         record.voucher_id = None
     if entry.get("undo"):
         _load(entry["undo"])(record, user_id)
+    if entry.get("asset_undo"):
+        # asset register: reversal rows, batch reversed (blockers checked first)
+        _load(entry["asset_undo"])(record, user_id, remarks)
 
     level = record.current_level
     record.workflow_status = entry.get("status", "Reback")

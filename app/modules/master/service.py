@@ -1315,8 +1315,35 @@ def _load_category_rows():
 # item_description -> asset_description
 # itemDisplayCode -> assetDisplayCode
 
-def create_asset(data):
+def _asset_tracking(data, asset=None):
+    """trackingMode / unitPrefix / serialRequired from a form (Asset Management)."""
+    mode = data.get("trackingMode")
+    mode = (mode or (asset.tracking_mode if asset else None) or "BATCH").upper()
+    if mode not in ("BATCH", "INDIVIDUAL"):
+        raise ValueError("trackingMode must be BATCH or INDIVIDUAL")
+    prefix = data.get("unitPrefix", asset.unit_prefix if asset else None)
+    prefix = (prefix or "").strip().upper() or None
+    if prefix and (len(prefix) > 10 or not prefix.replace("-", "").isalnum()):
+        raise ValueError("Tag prefix: up to 10 letters / digits")
+    serial = data.get("serialRequired", asset.serial_required if asset else False)
+    return mode, prefix, bool(serial)
 
+
+def _asset_tracking_fields(asset):
+    from app.modules.asset_management.registration import has_receipts
+    return {
+        "trackingMode": asset.tracking_mode or "BATCH",
+        "unitPrefix": asset.unit_prefix,
+        "serialRequired": bool(asset.serial_required),
+        "hasReceipts": has_receipts(asset.asset_code),
+    }
+
+
+def create_asset(data):
+    try:
+        tracking_mode, unit_prefix, serial_required = _asset_tracking(data)
+    except ValueError as e:
+        return res(str(e), [], 400)
 
     asset = Asset(
         asset_code=generate_asset_code(),
@@ -1327,6 +1354,9 @@ def create_asset(data):
         unit_id=data.get("unit"),
         hsn_sac=data.get("hsnSac"),
         gst_percentage=data.get("gstPercentage"),
+        tracking_mode=tracking_mode,
+        unit_prefix=unit_prefix,
+        serial_required=serial_required,
     )
 
     if hasattr(g, "current_user"):
@@ -1382,7 +1412,10 @@ def get_all_assets():
             "assetDisplayCode": (
                 f"{asset.cc_code.cc_code}{asset.asset_code}"
                 if asset.cc_code else None
-            )
+            ),
+            "trackingMode": asset.tracking_mode or "BATCH",
+            "unitPrefix": asset.unit_prefix,
+            "serialRequired": bool(asset.serial_required),
         })
 
     return res("Asset list fetched successfully", data, 200)
@@ -1413,6 +1446,7 @@ def get_asset_by_id(assetId):
             f"{asset.cc_code.cc_code}{asset.asset_code}"
             if asset.cc_code else None
         ),
+        **_asset_tracking_fields(asset),
         **_audit(asset),
     }]
 
@@ -1427,6 +1461,32 @@ def update_asset(assetId, data):
     if not asset:
         return res("Asset not found", [], 404)
 
+    try:
+        tracking_mode, unit_prefix, serial_required = _asset_tracking(data, asset)
+    except ValueError as e:
+        return res(str(e), [], 400)
+
+    # Once assets of this code are registered, what classifies them is locked
+    # (changing it would re-classify history) — name / description stay editable.
+    from app.modules.asset_management.registration import has_receipts
+    if has_receipts(asset.asset_code):
+        def _changed(key, current):
+            return key in data and data.get(key) not in (None, "") and str(data.get(key)) != str(current)
+        locked = [label for key, current, label in (
+            ("itemCategoryId", asset.category_code, "category"),
+            ("ccCodeId", asset.cc_code_id, "CC code"),
+        ) if _changed(key, current)]
+        if tracking_mode != (asset.tracking_mode or "BATCH"):
+            locked.append("tracking mode")
+        if unit_prefix != asset.unit_prefix:
+            locked.append("tag prefix")
+        if locked:
+            return res("Assets of this code are already registered, so its "
+                       + ", ".join(locked) + " cannot be changed", [], 400)
+
+    asset.tracking_mode = tracking_mode
+    asset.unit_prefix = unit_prefix
+    asset.serial_required = serial_required
     asset.category_code = data.get("itemCategoryId", asset.category_code)
     asset.cc_code_id = data.get("ccCodeId", asset.cc_code_id)
     asset.asset_name = data.get("assetName", asset.asset_name)
@@ -1457,6 +1517,10 @@ def delete_asset(assetId):
 
     if not asset:
         return res("Asset not found", [], 404)
+
+    from app.modules.asset_management.registration import has_receipts
+    if has_receipts(asset.asset_code):
+        return res("Assets of this code are registered in Asset Management — it cannot be deleted", [], 400)
 
     db.session.delete(asset)
     db.session.commit()

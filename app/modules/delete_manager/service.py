@@ -253,6 +253,9 @@ def _run_special_checks(module_code: str, record_id: int, config: dict) -> list[
             blocking.extend(_check_docket_in_bulk_docket(record_id))
         elif check_name == "advance_payment_adjusted":
             blocking.extend(_check_advance_payment_adjusted(record_id))
+        elif check_name == "grn_asset_usage":
+            from app.modules.asset_management.registration import grn_blocker_dicts
+            blocking.extend(grn_blocker_dicts(record_id))
     return blocking
 
 

@@ -46,6 +46,9 @@ RULES = {
     "/resource/bss":          (("bill_receive_register",), "bssMaster:BssMaster", "project_code"),
     "/resource/dc":           (("delivery_challan",), "dcMaster:DcMaster", "to_project_code"),
     "/resource/dlr":          (("dlr",), "dlrMaster:DlrMaster", "project_code"),
+    # ---- Asset Management ----
+    "/asset-management/opening": (("am_opening_registration",), "assetMgmt:AssetOpeningRegistration", "project_code"),
+    "/asset-management/batches": (("am_tag_units",), "assetMgmt:AssetBatch", "origin_project_code"),
     "/resource/batching":     (("batching_plant",), "batchingPlant:BatchingPlantMaster", "project_code"),
     "/resource/machinery/log-book":  (("log_sheet",), "machineryLogBook:MachineryLogBook", "project_code"),
     "/resource/machinery/log-entry": (("log_sheet",), "machineryLogBook:LogBookEntry", "project_code"),

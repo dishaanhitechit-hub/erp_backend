@@ -715,6 +715,15 @@ def submit_grn(grn_id, submitted_by=None):
                 import logging
                 logging.getLogger(__name__).warning(f"Posting failed for GRN {grn.id}: {e}")
 
+            # Asset Code lines → asset register (failure stops the approval)
+            from app.modules.asset_management.registration import on_grn_approved
+            from app.modules.asset_management.common import AssetError
+            try:
+                on_grn_approved(grn, user_id=submitted_by)
+            except AssetError as e:
+                db.session.rollback()
+                return res(f"Approval failed — asset registration: {e.msg}", [], e.code)
+
         db.session.commit()
 
         try:
@@ -837,6 +846,15 @@ def approve_grn(grn_id, approved_by=None, comments=None):
                 post_document("grn", grn.id, user_id=approved_by)
             except Exception as e:
                 logger.warning(f"Accounting posting failed for GRN {grn.id}: {e}")
+
+            # Asset Code lines → asset register (failure stops the approval)
+            from app.modules.asset_management.registration import on_grn_approved
+            from app.modules.asset_management.common import AssetError
+            try:
+                on_grn_approved(grn, user_id=approved_by)
+            except AssetError as e:
+                db.session.rollback()
+                return res(f"Approval failed — asset registration: {e.msg}", [], e.code)
 
         grn.updated_by = approved_by
         grn.updated_at = datetime.utcnow()

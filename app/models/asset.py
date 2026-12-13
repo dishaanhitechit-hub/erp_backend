@@ -88,6 +88,33 @@ class Asset(db.Model):
     )
 
     # ==================================
+    # ASSET MANAGEMENT (see ASSET_MANAGEMENT_PLAN.md)
+    # ==================================
+
+    # INDIVIDUAL: every unit gets its own tag / serial; BATCH: quantity only.
+    # Locked once the code has a receipt (asset_batches row).
+    tracking_mode = db.Column(
+        db.String(10),
+        nullable=False,
+        default="BATCH",
+        server_default="BATCH"
+    )
+
+    # Tag prefix for INDIVIDUAL units (LAP → LAP-0001); asset_code when empty
+    unit_prefix = db.Column(
+        db.String(10),
+        nullable=True
+    )
+
+    # Serial number required when units are tagged (never on the GRN)
+    serial_required = db.Column(
+        db.Boolean,
+        nullable=False,
+        default=False,
+        server_default=db.false()
+    )
+
+    # ==================================
     # RELATIONSHIPS
     # ==================================
 

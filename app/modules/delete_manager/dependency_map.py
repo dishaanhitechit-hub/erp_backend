@@ -200,7 +200,8 @@ DEPENDENCY_MAP = {
         "children": [],
         # BRG items and BRB items reference GRN at the item level.
         # Handled via special_checks to find parent BRG/BRB docs.
-        "special_checks": ["grn_billing"],
+        # grn_asset_usage: its registered assets were moved / loaned since.
+        "special_checks": ["grn_billing", "grn_asset_usage"],
     },
 
     "SRN": {
