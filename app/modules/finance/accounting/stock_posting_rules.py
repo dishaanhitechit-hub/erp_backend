@@ -58,9 +58,36 @@ def _resolve_cc_id(cc_code_str):
     return (cc.id if cc else None), cc_code_str.upper().strip()
 
 
-def _item_cc(item_code_str, cc_map=None):
+def _asset_code_of(*rows):
+    """Asset Code of the first row (GRN / order line) that is an asset line, else None."""
+    for row in rows:
+        if row is not None and getattr(row, "is_asset", False) and getattr(row, "asset_code", None):
+            return row.asset_code
+    return None
+
+
+def _asset_cc(asset_code_str):
+    """CC of an Asset Code (its Fixed-Asset CC), else DRMC."""
+    from app.models.asset import Asset
+    from app.models.cc_code import CCCode
+    asset = Asset.query.filter_by(asset_code=asset_code_str).first()
+    if asset and asset.cc_code_id:
+        cc = CCCode.query.get(asset.cc_code_id)
+        if cc:
+            return cc.id, cc.cc_code
+    return _resolve_cc_id("DRMC")
+
+
+def _item_cc(item_code_str, cc_map=None, asset_code=None):
     """Resolve CC from Item master's cc_code_id. Returns (cc_id, cc_code_str).
-    When cc_map is provided (from _build_item_cc_map), uses it for O(1) lookup."""
+    When cc_map is provided (from _build_item_cc_map), uses it for O(1) lookup.
+
+    An asset line (asset_code given) is charged to its Asset Code's CC — the
+    Fixed-Asset CC it is capitalised under. Before Dec 2026 such lines fell
+    through to DRMC; postings made then are left as they are."""
+    if asset_code:
+        hit = cc_map.get(("asset", asset_code)) if cc_map is not None else None
+        return hit or _asset_cc(asset_code)
     if cc_map is not None:
         return cc_map.get(item_code_str) or _resolve_cc_id("DRMC")
     if not item_code_str:
@@ -75,20 +102,30 @@ def _item_cc(item_code_str, cc_map=None):
     return _resolve_cc_id("DRMC")
 
 
-def _build_item_cc_map(item_codes):
-    """Batch-load Item → CCCode mapping. Returns {item_code: (cc_id, cc_code)}."""
-    if not item_codes:
+def _build_item_cc_map(item_codes, asset_codes=None):
+    """Batch-load Item → CCCode mapping. Returns {item_code: (cc_id, cc_code)}.
+    Asset Codes (asset_codes) are added under the key ("asset", asset_code) so
+    they never collide with an item code of the same text."""
+    item_codes = {c for c in (item_codes or ()) if c}
+    asset_codes = {c for c in (asset_codes or ()) if c}
+    if not item_codes and not asset_codes:
         return {}
     from app.models.item import Item
+    from app.models.asset import Asset
     from app.models.cc_code import CCCode
-    items = Item.query.filter(Item.item_code.in_(list(item_codes))).all()
-    cc_ids = {i.cc_code_id for i in items if i.cc_code_id}
+    items = Item.query.filter(Item.item_code.in_(list(item_codes))).all() if item_codes else []
+    assets = Asset.query.filter(Asset.asset_code.in_(list(asset_codes))).all() if asset_codes else []
+    cc_ids = {i.cc_code_id for i in items if i.cc_code_id} | {a.cc_code_id for a in assets if a.cc_code_id}
     cc_objs = {cc.id: cc for cc in CCCode.query.filter(CCCode.id.in_(list(cc_ids))).all()} if cc_ids else {}
     result = {}
     for i in items:
         cc = cc_objs.get(i.cc_code_id)
         if cc:
             result[i.item_code] = (cc.id, cc.cc_code)
+    for a in assets:
+        cc = cc_objs.get(a.cc_code_id)
+        if cc:
+            result[("asset", a.asset_code)] = (cc.id, cc.cc_code)
     return result
 
 
@@ -147,7 +184,8 @@ def post_grn_accounting(source_id):
             oi_map[oi.id] = oi
     codes = {item.item_code or (oi_map[item.order_item_id].item_code if item.order_item_id in oi_map else None)
              for item in grn.items}
-    cc_map = _build_item_cc_map({c for c in codes if c})
+    asset_codes = {_asset_code_of(item, oi_map.get(item.order_item_id)) for item in grn.items}
+    cc_map = _build_item_cc_map(codes, asset_codes)
 
     lines = []
     total = Decimal("0")
@@ -165,19 +203,21 @@ def post_grn_accounting(source_id):
             rate = _d(oi.rate)
             if not item_code:
                 item_code = oi.item_code
+        asset_code = _asset_code_of(item, oi)
 
         amt = (qty * rate).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
 
         if on_receipt:
-            dr_cc_id, dr_cc_code = _item_cc(item_code, cc_map)
+            dr_cc_id, dr_cc_code = _item_cc(item_code, cc_map, asset_code=asset_code)
             if dr_cc_id is None:
                 from .posting_engine import PostingError
-                raise PostingError(f"GRN {grn.grn_no}: item {item_code} has no CC code and DRMC is missing")
+                raise PostingError(f"GRN {grn.grn_no}: item {item_code or asset_code} has no CC code and DRMC is missing")
         else:
             dr_cc_id, dr_cc_code = sih_cc_id, sih_cc_code
 
+        item_code = item_code or asset_code
         item_label = f"{item_code} {item_name}" if item_name else (item_code or "")
         lines.append({
             "account_type": "CC",
@@ -310,7 +350,9 @@ def post_gin_accounting(source_id):
         resolved[item.id] = (key, item_code, item_name)
 
     all_item_codes = {code for _, code, _ in resolved.values() if code}
-    cc_map = _build_item_cc_map(all_item_codes)
+    # GIN lines carry no asset fields — an asset line is a PO line of an asset
+    asset_of = {item.id: _asset_code_of(oi_map.get(item.order_item_id)) for item in gin.items}
+    cc_map = _build_item_cc_map(all_item_codes, asset_of.values())
 
     # The GL value of an issue must equal its stock-ledger value, otherwise
     # STIH drifts from the stock ledger. Use the stock-out entry when the GIN
@@ -358,7 +400,7 @@ def post_gin_accounting(source_id):
         if amt <= 0:
             continue
 
-        cc_id, cc_code = _item_cc(item_code, cc_map)
+        cc_id, cc_code = _item_cc(item_code, cc_map, asset_code=asset_of.get(item.id))
 
         if not perpetual:
             # Legacy direct-expense model: PB already posted the expense.
@@ -533,9 +575,10 @@ def _gin_return_before_billing(gin):
     grnc_id, grnc_code = _cc(GRNC_CC_CODE)
     if grnc_id is None:
         return None, []
-    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values() if o.item_code})
+    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values()},
+                                {_asset_code_of(o) for o in oi_map.values()})
     lines, total = [], Decimal("0")
-    left = {oid: max(_d(received.get(oid)) - _d(billed.get(oid)) - _d(earlier.get(oid)), Decimal("0"))
+    left ={oid: max(_d(received.get(oid)) - _d(billed.get(oid)) - _d(earlier.get(oid)), Decimal("0"))
             for oid in oi_ids}
     for it in gin.items:
         oi = oi_map.get(it.order_item_id)
@@ -548,9 +591,10 @@ def _gin_return_before_billing(gin):
         amt = (qty * _d(oi.rate)).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
-        cc_id, cc_code = _item_cc(oi.item_code, cc_map)
+        asset_code = _asset_code_of(oi)
+        cc_id, cc_code = _item_cc(oi.item_code, cc_map, asset_code=asset_code)
         lines.append(_line(cc_id, cc_code, "Cr", amt, gin.project_code,
-                           f"Returned to vendor before billing: {oi.item_code} qty={qty}", it.id))
+                           f"Returned to vendor before billing: {oi.item_code or asset_code} qty={qty}", it.id))
         total += amt
     if total <= 0:
         return None, []
@@ -573,7 +617,8 @@ def _gin_site_transfer_out(gin):
         source_type="gin", source_id=gin.id, is_reversal=False).all()}
     oi_ids = [i.order_item_id for i in gin.items if i.order_item_id]
     oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
-    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values() if o.item_code})
+    cc_map = _build_item_cc_map({o.item_code for o in oi_map.values()},
+                                {_asset_code_of(o) for o in oi_map.values()})
     lines, total = [], Decimal("0")
     for it in gin.items:
         qty = _d(it.issue_qty)
@@ -586,8 +631,9 @@ def _gin_site_transfer_out(gin):
         amt = Decimal(amt).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
-        code = oi.item_code if oi else None
-        cc_id, cc_code = _item_cc(code, cc_map)
+        asset_code = _asset_code_of(oi)
+        code = (oi.item_code if oi else None) or asset_code
+        cc_id, cc_code = _item_cc(code, cc_map, asset_code=asset_code)
         lines.append(_line(cc_id, cc_code, "Cr", amt, gin.project_code,
                            f"Transferred out to another site: {code or ''} qty={qty}", it.id))
         total += amt
@@ -632,7 +678,8 @@ def _grn_site_transfer_in(grn):
             if _d(qty) > 0 and _d(val) > 0:
                 rates[oid] = _d(val) / _d(qty)
     cc_map = _build_item_cc_map({(i.item_code or (oi_map[i.order_item_id].item_code
-                                  if i.order_item_id in oi_map else None)) for i in grn.items} - {None})
+                                  if i.order_item_id in oi_map else None)) for i in grn.items},
+                                {_asset_code_of(i, oi_map.get(i.order_item_id)) for i in grn.items})
     lines, total = [], Decimal("0")
     for it in grn.items:
         qty = _d(it.current_received_qty)
@@ -643,8 +690,9 @@ def _grn_site_transfer_in(grn):
         amt = (qty * rate).quantize(Decimal("0.01"))
         if amt <= 0:
             continue
-        code = it.item_code or (oi.item_code if oi else None)
-        cc_id, cc_code = _item_cc(code, cc_map)
+        asset_code = _asset_code_of(it, oi)
+        code = it.item_code or (oi.item_code if oi else None) or asset_code
+        cc_id, cc_code = _item_cc(code, cc_map, asset_code=asset_code)
         lines.append(_line(cc_id, cc_code, "Dr", amt, grn.project_code,
                            f"Received from another site: {code or ''} qty={qty}", it.id))
         total += amt
