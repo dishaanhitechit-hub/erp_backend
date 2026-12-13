@@ -58,8 +58,9 @@ def _send(t, kind):
     when = _local_text(t.remind_at)
     title = f"Connect in {BEFORE_MIN} min: {t.contact_name}" if kind == "before" else f"Time to connect: {t.contact_name}"
     about = (t.description or "").strip()
-    linked = User.query.get(t.linked_user_id) if t.linked_user_id else None
-    body = f"{who} at {when}" + (f" — {about[:200]}" if about else "") + (f" (linked: {linked.username})" if linked else "")
+    linked_user = User.query.get(t.linked_user_id) if t.linked_user_id else None
+    linked = linked_user.username if linked_user else t.linked_name
+    body = f"{who} at {when}" + (f" — {about[:200]}" if about else "") + (f" (linked: {linked})" if linked else "")
 
     try:
         from app.modules.communication.chatting.notification_service import push_notification

@@ -4,7 +4,7 @@ Connect To-Do — /connect-todo   (every logged-in user, own items only)
 
   GET    /items?status=open|done|all     list (open: soonest first; done/all: latest first)
   GET    /users                          ERP people for the "Linked person" pick
-  POST   /items                          { contactName, contactPhone?, description? (purpose), linkedUserId?, remindAt }
+  POST   /items                          { contactName, contactPhone?, description? (purpose), linkedUserId? | linkedName?, remindAt }
   PUT    /items/<id>                     same fields (only while OPEN)
   POST   /items/<id>/status              { status: DONE|CANCELLED|OPEN, updateNote?, nextAt? }
                                          DONE + nextAt → a new OPEN item for the same person
@@ -68,7 +68,8 @@ def to_dict(t, names=None):
         "contactPhone": t.contact_phone,
         "description": t.description,
         "linkedUserId": t.linked_user_id,
-        "linkedUserName": names.get(t.linked_user_id),
+        "linkedName": t.linked_name,
+        "linkedUserName": names.get(t.linked_user_id) or t.linked_name,  # what the list shows
         "remindAt": _iso(t.remind_at),
         "status": t.status,
         "updateNote": t.update_note,
@@ -99,10 +100,12 @@ def _fields(body, partial=False):
     if "description" in body:
         desc = (body.get("description") or "").strip()
         out["description"] = desc[:MAX_TEXT] or None
-    if "linkedUserId" in body:
+    if "linkedUserId" in body or "linkedName" in body:
         lid = body.get("linkedUserId")
+        out["linked_name"] = None
         if lid in (None, "", 0):
             out["linked_user_id"] = None
+            out["linked_name"] = (body.get("linkedName") or "").strip()[:150] or None
         else:
             try:
                 lid = int(lid)
@@ -203,7 +206,8 @@ def set_status(item_id):
     if next_at:
         nxt = ConnectTodo(
             user_id=t.user_id, contact_name=t.contact_name, contact_phone=t.contact_phone,
-            description=t.description, linked_user_id=t.linked_user_id, remind_at=next_at, status="OPEN", parent_id=t.id,
+            description=t.description, linked_user_id=t.linked_user_id, linked_name=t.linked_name,
+            remind_at=next_at, status="OPEN", parent_id=t.id,
         )
         db.session.add(nxt)
     db.session.commit()
