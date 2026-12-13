@@ -293,6 +293,10 @@ def create_app():
     from .modules.issue_tracker.routes import issue_tracker_bp
     app.register_blueprint(issue_tracker_bp, url_prefix="/issue-tracker")
 
+    # Connect To-Do: personal "whom to call, when" list with WhatsApp reminders
+    from .modules.connect_todo.routes import connect_todo_bp
+    app.register_blueprint(connect_todo_bp, url_prefix="/connect-todo")
+
     from .models import pettyCashBudget        # noqa — registers PettyCashBudget, PettyCashBudgetDetail, PettyCashBudgetRevision
     from .models import pettyCashDocketVoucher  # noqa — registers PettyCashDocketVoucher, PettyCashDocketVoucherDetail
 

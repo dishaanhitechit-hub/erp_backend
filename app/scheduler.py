@@ -227,6 +227,22 @@ def _add_mis_clock_job(scheduler, app):
     )
 
 
+def _connect_todo_tick():
+    """Connect To-Do: WhatsApp + in-app reminder 5 min before and at the set time."""
+    from app.modules.connect_todo.reminder import send_due_reminders
+    before, on_time = send_due_reminders()
+    if before or on_time:
+        logger.info("Connect To-Do reminders: %s before, %s on time", before, on_time)
+
+
+def _add_connect_todo_job(scheduler, app):
+    scheduler.add_job(
+        func=_single_run, args=[app, "connect_todo_remind", _connect_todo_tick, 5 * 60],
+        trigger="interval", minutes=1, id="connect_todo_remind",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _bank_payout_poll():
     from app.modules.finance.bank_api.payout_service import poll_open_payouts
     n = poll_open_payouts()
@@ -297,6 +313,7 @@ def init_scheduler(app, force=False):
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
         _add_mis_clock_job(scheduler, app)
+        _add_connect_todo_job(scheduler, app)
         _add_journal_recurring_job(scheduler, app, tz)
         _add_bank_api_jobs(scheduler, app)
         scheduler.add_job(
