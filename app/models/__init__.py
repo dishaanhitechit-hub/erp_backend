@@ -72,6 +72,7 @@ from .pettyCashBudget import PettyCashBudget, PettyCashBudgetDetail, PettyCashBu
 from .pettyCashDocketVoucher import PettyCashDocketVoucher, PettyCashDocketVoucherDetail
 from .bankStatement import BankStatementBatch, BankTransaction, BankTransactionLog
 from .issueTracker import AppSetting, IssueTrackerMember, IssueTrackerItem
+from .guideFeedback import GuideFeedback
 from .connectTodo import ConnectTodo
 from .journalVoucher import PettyCashJournalVoucher, PettyCashJournalLine
 from .budget import BudgetMaster, BudgetItem, BudgetItemCCCode

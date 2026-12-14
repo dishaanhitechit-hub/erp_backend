@@ -296,6 +296,10 @@ def create_app():
     from .modules.issue_tracker.routes import issue_tracker_bp
     app.register_blueprint(issue_tracker_bp, url_prefix="/issue-tracker")
 
+    # Page guide (F1): "Was this helpful?" feedback
+    from .modules.guide.routes import guide_bp
+    app.register_blueprint(guide_bp, url_prefix="/guide")
+
     # Connect To-Do: personal "whom to call, when" list with WhatsApp reminders
     from .modules.connect_todo.routes import connect_todo_bp
     app.register_blueprint(connect_todo_bp, url_prefix="/connect-todo")
