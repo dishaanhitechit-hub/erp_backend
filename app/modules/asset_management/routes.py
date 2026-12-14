@@ -415,3 +415,71 @@ def asset_settings_save():
 def held_list():
     from .held import held_view
     return held_view(request.args)
+
+
+# ── reports & dashboards (P4) ───────────────────────────────────────────────
+def _admin():
+    from app.modules.workflow.unapprove import is_admin
+    return is_admin()
+
+
+def _report(fn):
+    from . import reports
+    return getattr(reports, fn)(request.args, _u(), _admin())
+
+
+@asset_bp.get("/dashboard")
+@login_required
+@wrap
+def dashboard():
+    return _report("project_dashboard")
+
+
+@asset_bp.get("/org-dashboard")
+@login_required
+@wrap
+def org_dashboard():
+    return _report("org_dashboard")
+
+
+@asset_bp.get("/reports/access")
+@login_required
+@wrap
+def reports_access():
+    from .reports import org_allowed
+    return res("Report access", {"org": org_allowed(_u(), _admin())}, 200)
+
+
+@asset_bp.get("/reports/holdings")
+@login_required
+@wrap
+def report_holdings():
+    return _report("holdings")
+
+
+@asset_bp.get("/reports/outstanding")
+@login_required
+@wrap
+def report_outstanding():
+    return _report("outstanding")
+
+
+@asset_bp.get("/reports/maintenance")
+@login_required
+@wrap
+def report_maintenance():
+    return _report("maintenance")
+
+
+@asset_bp.get("/reports/disposals")
+@login_required
+@wrap
+def report_disposals():
+    return _report("disposals")
+
+
+@asset_bp.get("/reports/reconciliation")
+@login_required
+@wrap
+def report_reconciliation():
+    return _report("reconciliation")

@@ -211,6 +211,29 @@ def _add_journal_recurring_job(scheduler, app, tz):
     )
 
 
+def _asset_alerts_once(app, tz):
+    """Daily: asset overdue digest (loans, custody, service due, receipts waiting)."""
+    from app.modules.asset_management import alerts
+
+    def job():
+        logger.info("Asset alerts: %s", alerts.run_daily(datetime.now(ZoneInfo(tz)).date()))
+
+    def run(app_):
+        _single_run(app_, "asset_alerts", job, lease_seconds=30 * 60)
+
+    day = datetime.now(ZoneInfo(tz)).strftime("%Y-%m-%d")
+    _run_once_per_period(app, "asset_alerts", day, run, keep_seconds=3 * 86400)
+
+
+def _add_asset_alerts_job(scheduler, app, tz):
+    hour = int(os.getenv("ASSET_ALERTS_HOUR") or 9)
+    scheduler.add_job(
+        func=_asset_alerts_once, args=[app, tz],
+        trigger=CronTrigger(hour=hour, minute=5, timezone=tz), id="asset_alerts",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _mis_task_clock_tick():
     """Task clock vs working hours: end-of-day overtime reminder, auto-stop after hours."""
     from app.modules.mis.task.service import auto_tick
@@ -315,6 +338,7 @@ def init_scheduler(app, force=False):
         _add_mis_clock_job(scheduler, app)
         _add_connect_todo_job(scheduler, app)
         _add_journal_recurring_job(scheduler, app, tz)
+        _add_asset_alerts_job(scheduler, app, tz)
         _add_bank_api_jobs(scheduler, app)
         scheduler.add_job(
             func=_single_run, args=[app, "runtime_store_purge", _purge_runtime_store, 15 * 60],

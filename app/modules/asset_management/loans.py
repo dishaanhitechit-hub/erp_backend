@@ -469,6 +469,11 @@ def pending_receipts(args):
     project = args.get("projectCode")
     if not project:
         raise AssetError("projectCode required")
+    return res("Pending receipts", pending_receipt_items(project), 200)
+
+
+def pending_receipt_items(project):
+    """Loans coming in and approved returns coming back that `project` has to confirm."""
     out = []
     loans = (AssetLoan.query.filter(AssetLoan.borrower_project_code == project, AssetLoan.status.in_(LIVE))
              .order_by(AssetLoan.id).all())
@@ -496,7 +501,7 @@ def pending_receipts(args):
             "lines": [{"lineId": x.id, **_line_label(x), "mode": x.mode, "damaged": bool(x.damaged),
                        "qtyPending": f(d(x.qty) - d(x.qty_received))} for x in lines],
         })
-    return res("Pending receipts", out, 200)
+    return out
 
 
 def receipt_out(rc):
