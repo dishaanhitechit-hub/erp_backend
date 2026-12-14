@@ -103,6 +103,9 @@ def _on_final(inc, user_id):
             raise AssetError(f"Only {d(inc.qty) - left:g} of this loan line is still with {b}", 409)
         if txn == "WRITE_OFF":
             ll.qty_lost = d(ll.qty_lost) + d(inc.qty)
+            # the lender books the loss: a Draft disposal (accounting only) for its approvers
+            from .disposals import draft_from_incident
+            draft_from_incident(inc, user_id)
     refresh_status(loan)
 
 
@@ -162,6 +165,11 @@ def undo_incident(record, user_id=None, remarks=None):
                                        is_reversal=False, is_reversed=False).all()
     reverse_rows(rows, user_id, remarks or f"{record.incident_no} undone")
     if record.kind == "LOST" and record.resolution == "WRITE_OFF":
+        from .disposals import cancel_incident_draft, incident_blocker
+        why = incident_blocker(record)
+        if why:
+            raise AssetError(why, 409)
+        cancel_incident_draft(record, user_id)
         ll = lock_line(record.loan_line_id)
         ll.qty_lost = d(ll.qty_lost) - d(record.qty)
     refresh_status(loan)

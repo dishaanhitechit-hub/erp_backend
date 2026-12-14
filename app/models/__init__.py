@@ -84,4 +84,6 @@ from .cashFlow import CashFlowWeek
 from .asset import Asset
 from .assetMgmt import (AssetBatch, AssetUnit, AssetPosition, AssetLedger, AssetOpeningRegistration, AssetOpeningLine,
                         AssetLoan, AssetLoanLine, AssetEarmark, AssetLoanReturn, AssetLoanReturnLine,
-                        AssetReceipt, AssetReceiptLine, AssetLoanIncident, GinItemUnit)
+                        AssetReceipt, AssetReceiptLine, AssetLoanIncident, GinItemUnit,
+                        AssetCustody, AssetCustodyLine, AssetCustodyReturn, AssetCustodyReturnLine,
+                        AssetMaintenance, AssetDisposal, AssetDisposalLine)

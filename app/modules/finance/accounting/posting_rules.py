@@ -1554,7 +1554,15 @@ _POSTING_RULES = {
     "sale_claim_bill": _post_sale_claim_bill,
     "sale_certified_bill": _post_sale_certified_bill,
     "uncertified_statement": _post_uncertified_statement,
+    "asset_disposal": lambda source_id: _post_asset_disposal(source_id),
 }
+
+
+def _post_asset_disposal(source_id):
+    """Asset disposal at batch cost: Dr disposal-loss CC / Cr Asset Code CC
+    (rule lives with the asset module: asset_management/disposals.py)."""
+    from app.modules.asset_management.disposals import posting_lines
+    return posting_lines(source_id)
 
 
 def get_posting_rules(source_type):

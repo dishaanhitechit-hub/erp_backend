@@ -179,6 +179,8 @@ def _unit_row(u, batch=None):
         "assetCode": u.asset_code, "batchId": u.batch_id, "batchNo": (batch or u.batch).batch_no,
         "ownerProjectCode": u.owner_project_code, "holderProjectCode": u.holder_project_code,
         "bucket": u.bucket, "isActive": bool(u.is_active), "location": u.location, "condition": u.condition,
+        "custodianType": u.custodian_type, "custodianEmployeeId": u.custodian_employee_id,
+        "custodianName": u.custodian_name,
         "taggedAt": ts(u.tagged_at),
         "createdTs": u.created_at.isoformat() + "Z" if u.created_at else None,
     }
@@ -261,6 +263,18 @@ def unit_detail(unit_id):
                                          (AssetLedger.batch_id == u.batch_id) & AssetLedger.unit_id.is_(None)))
             .order_by(AssetLedger.id).all())
     out["ledger"] = _ledger_rows(rows)
+    from .maintenance import out as maint_out
+    from app.models.assetMgmt import AssetCustody, AssetCustodyLine, AssetMaintenance
+    out["maintenance"] = [maint_out(m) for m in AssetMaintenance.query.filter_by(unit_id=u.id)
+                          .order_by(AssetMaintenance.id.desc()).all()]
+    out["custody"] = [{"id": c.id, "custodyNo": c.custody_no, "custodianName": c.custodian_name,
+                       "issueDate": c.issue_date.isoformat(), "status": c.status,
+                       "returned": float(ln.qty_returned or 0) >= float(ln.qty),
+                       "damaged": float(ln.qty_damaged or 0) > 0}
+                      for ln, c in (db.session.query(AssetCustodyLine, AssetCustody)
+                                    .join(AssetCustody, AssetCustody.id == AssetCustodyLine.custody_id)
+                                    .filter(AssetCustodyLine.unit_id == u.id)
+                                    .order_by(AssetCustody.id.desc()).all())]
     return res("Unit", out, 200)
 
 

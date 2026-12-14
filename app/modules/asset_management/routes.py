@@ -286,3 +286,132 @@ def loan_return_suggest():
 @wrap
 def loan_return_earmark(ret_id):
     return returns.release_earmark(ret_id, _body(), _u())
+
+
+# ── P3: custody, maintenance, disposal ──────────────────────────────────────
+from . import custody, disposals, maintenance  # noqa: E402
+from app.models.assetMgmt import AssetDisposal  # noqa: E402
+
+
+@asset_bp.get("/custody")
+@login_required
+@wrap
+def custody_list():
+    return custody.list_(request.args)
+
+
+@asset_bp.get("/custody/custodians")
+@login_required
+@wrap
+def custody_custodians():
+    return custody.custodians(request.args)
+
+
+@asset_bp.post("/custody")
+@login_required
+@wrap
+def custody_create():
+    return custody.create(_body(), _u())
+
+
+@asset_bp.get("/custody/<int:custody_id>")
+@login_required
+@wrap
+def custody_get(custody_id):
+    return custody.get(custody_id)
+
+
+@asset_bp.post("/custody/<int:custody_id>/return")
+@login_required
+@wrap
+def custody_return(custody_id):
+    return custody.return_(custody_id, _body(), _u())
+
+
+@asset_bp.post("/custody/<int:custody_id>/returns/<int:ret_id>/reverse")
+@login_required
+@wrap
+def custody_return_reverse(custody_id, ret_id):
+    return custody.reverse_return(custody_id, ret_id, _body(), _u())
+
+
+@asset_bp.post("/custody/<int:custody_id>/cancel")
+@login_required
+@wrap
+def custody_cancel(custody_id):
+    return custody.cancel(custody_id, _body(), _u())
+
+
+@asset_bp.get("/maintenance")
+@login_required
+@wrap
+def maint_list():
+    return maintenance.list_(request.args)
+
+
+@asset_bp.post("/maintenance")
+@login_required
+@wrap
+def maint_open():
+    return maintenance.open_(_body(), _u())
+
+
+@asset_bp.get("/maintenance/<int:mid>")
+@login_required
+@wrap
+def maint_get(mid):
+    return maintenance.get(mid)
+
+
+@asset_bp.put("/maintenance/<int:mid>")
+@login_required
+@wrap
+def maint_edit(mid):
+    return maintenance.edit(mid, _body(), _u())
+
+
+@asset_bp.post("/maintenance/<int:mid>/close")
+@login_required
+@wrap
+def maint_close(mid):
+    return maintenance.close(mid, _body(), _u())
+
+
+@asset_bp.post("/maintenance/<int:mid>/reopen")
+@login_required
+@wrap
+def maint_reopen(mid):
+    return maintenance.reopen(mid, _body(), _u())
+
+
+@asset_bp.post("/maintenance/<int:mid>/cancel")
+@login_required
+@wrap
+def maint_cancel(mid):
+    return maintenance.cancel(mid, _body(), _u())
+
+
+_doc_routes("/disposals", disposals, AssetDisposal, "Disposal")
+
+
+@asset_bp.get("/settings")
+@login_required
+@wrap
+def asset_settings():
+    return disposals.get_settings()
+
+
+@asset_bp.put("/settings")
+@login_required
+@wrap
+def asset_settings_save():
+    from app.modules.workflow.unapprove import is_admin
+    return disposals.save_settings(_body(), _u(), is_admin())
+
+
+@asset_bp.get("/held")
+@login_required
+@wrap
+def held_list():
+    from .held import held_view
+    return held_view(request.args)

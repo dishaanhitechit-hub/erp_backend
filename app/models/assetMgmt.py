@@ -90,6 +90,10 @@ class AssetUnit(db.Model):
 
     location = db.Column(db.String(150), nullable=True)
     condition = db.Column(db.String(20), nullable=True)
+    # who has it now (set by an open Custody issue, cleared on return)
+    custodian_type = db.Column(db.String(10), nullable=True)            # EMPLOYEE | OTHER
+    custodian_employee_id = db.Column(db.Integer, db.ForeignKey("employees.id"), nullable=True)
+    custodian_name = db.Column(db.String(150), nullable=True)
 
     tagged_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     tagged_at = db.Column(db.DateTime, nullable=True)
@@ -534,4 +538,213 @@ class GinItemUnit(db.Model):
 
     __table_args__ = (
         db.UniqueConstraint("gin_item_id", "unit_id", name="uq_gin_item_unit"),
+    )
+
+
+
+# ── Phase 3: in-project lifecycle ──────────────────────────────────────────
+
+CUSTODY_STATUSES = ("OPEN", "PARTIALLY_RETURNED", "CLOSED", "CANCELLED")
+
+
+class AssetCustody(db.Model):
+    """
+    Custody slip: assets held at a project handed to a custodian (an employee or
+    a named outside party: gang, sub-contractor…). AVAILABLE → IN_USE; returns
+    bring them back to AVAILABLE or DAMAGED. No approval — recorded by the
+    store, audited in the asset ledger, reversible while nothing moved on.
+    No expected return date = a long-term site allocation.
+    """
+    __tablename__ = "asset_custody"
+
+    id = db.Column(db.Integer, primary_key=True)
+    custody_no = db.Column(db.String(30), nullable=False, unique=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False, index=True)
+    issue_date = db.Column(db.Date, nullable=False)
+    custodian_type = db.Column(db.String(10), nullable=False)           # EMPLOYEE | OTHER
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id"), nullable=True)
+    custodian_name = db.Column(db.String(150), nullable=False)
+    location = db.Column(db.String(150), nullable=True)
+    purpose = db.Column(db.String(500), nullable=True)
+    expected_return_date = db.Column(db.Date, nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="OPEN")
+    remarks = db.Column(db.Text, nullable=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    cancelled_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    cancelled_at = db.Column(db.DateTime, nullable=True)
+    cancel_remarks = db.Column(db.Text, nullable=True)
+
+    employee = db.relationship("Employee", foreign_keys=[employee_id])
+    creator = db.relationship("User", foreign_keys=[created_by])
+
+    __table_args__ = (
+        db.CheckConstraint("custodian_type IN ('EMPLOYEE', 'OTHER')", name="ck_asset_custody_type"),
+        db.CheckConstraint("custodian_type <> 'EMPLOYEE' OR employee_id IS NOT NULL",
+                           name="ck_asset_custody_employee"),
+    )
+
+
+class AssetCustodyLine(db.Model):
+    __tablename__ = "asset_custody_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    custody_id = db.Column(db.Integer, db.ForeignKey("asset_custody.id", ondelete="CASCADE"), nullable=False,
+                           index=True)
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=False)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    owner_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    qty_returned = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
+    qty_damaged = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")  # part of returned
+
+    custody = db.relationship("AssetCustody", backref=db.backref("lines", order_by="AssetCustodyLine.id"))
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_custody_line_qty"),
+        db.CheckConstraint("qty_returned >= 0 AND qty_returned <= qty", name="ck_asset_custody_line_ret"),
+        db.CheckConstraint("qty_damaged >= 0 AND qty_damaged <= qty_returned", name="ck_asset_custody_line_dmg"),
+    )
+
+
+class AssetCustodyReturn(db.Model):
+    """One return event against a custody slip (partial returns allowed)."""
+    __tablename__ = "asset_custody_returns"
+
+    id = db.Column(db.Integer, primary_key=True)
+    custody_id = db.Column(db.Integer, db.ForeignKey("asset_custody.id"), nullable=False, index=True)
+    return_date = db.Column(db.Date, nullable=False)
+    remarks = db.Column(db.Text, nullable=True)
+    is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    custody = db.relationship("AssetCustody", backref=db.backref("returns", order_by="AssetCustodyReturn.id"))
+    creator = db.relationship("User", foreign_keys=[created_by])
+
+
+class AssetCustodyReturnLine(db.Model):
+    __tablename__ = "asset_custody_return_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    return_id = db.Column(db.Integer, db.ForeignKey("asset_custody_returns.id", ondelete="CASCADE"),
+                          nullable=False, index=True)
+    custody_line_id = db.Column(db.Integer, db.ForeignKey("asset_custody_lines.id"), nullable=False)
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    damaged = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    remark = db.Column(db.String(500), nullable=True)
+
+    ret = db.relationship("AssetCustodyReturn", backref="lines")
+    custody_line = db.relationship("AssetCustodyLine")
+
+    __table_args__ = (db.CheckConstraint("qty > 0", name="ck_asset_custody_ret_line_qty"),)
+
+
+class AssetMaintenance(db.Model):
+    """
+    Maintenance / repair of one batch quantity or one tagged unit held at a
+    project. Open: AVAILABLE or DAMAGED → MAINTENANCE. Close: → AVAILABLE
+    (repaired) or DAMAGED (beyond repair). Cost is information only — the
+    vendor's PO / SRN / bill posts the expense.
+    """
+    __tablename__ = "asset_maintenance"
+
+    id = db.Column(db.Integer, primary_key=True)
+    maint_no = db.Column(db.String(30), nullable=False, unique=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False, index=True)
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=False, index=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True, index=True)
+    owner_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    from_bucket = db.Column(db.String(20), nullable=False)               # AVAILABLE | DAMAGED
+    maint_type = db.Column(db.String(20), nullable=False)                 # PREVENTIVE | BREAKDOWN
+    done_by = db.Column(db.String(10), nullable=False, default="IN_HOUSE")  # IN_HOUSE | VENDOR
+    vendor_name = db.Column(db.String(200), nullable=True)
+    order_ref = db.Column(db.String(100), nullable=True)                  # PO / SRN no. that pays for it
+    start_date = db.Column(db.Date, nullable=False)
+    problem = db.Column(db.Text, nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="OPEN")    # OPEN | CLOSED | CANCELLED
+    end_date = db.Column(db.Date, nullable=True)
+    outcome = db.Column(db.String(20), nullable=True)                     # REPAIRED | BEYOND_REPAIR
+    work_done = db.Column(db.Text, nullable=True)
+    downtime_hours = db.Column(db.Numeric(10, 2), nullable=True)
+    cost = db.Column(db.Numeric(14, 2), nullable=True)
+    next_service_due = db.Column(db.Date, nullable=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    closed_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    closed_at = db.Column(db.DateTime, nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+    creator = db.relationship("User", foreign_keys=[created_by])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_maint_qty"),
+        db.CheckConstraint("from_bucket IN ('AVAILABLE', 'DAMAGED')", name="ck_asset_maint_from"),
+        db.CheckConstraint("maint_type IN ('PREVENTIVE', 'BREAKDOWN')", name="ck_asset_maint_type"),
+        db.CheckConstraint("done_by IN ('IN_HOUSE', 'VENDOR')", name="ck_asset_maint_by"),
+    )
+
+
+class AssetDisposal(WorkflowColumns, db.Model):
+    """
+    Scrap / sale / write-off of a project's OWN assets. Approval path
+    am_depreciation_disposal of the project. On final approval the quantity
+    leaves the register (DISPOSAL) and the batch cost is posted:
+    Dr disposal-loss CC (app setting) / Cr the Asset Code's CC.
+    A disposal made from an approved loan write-off (source_incident_id) is
+    accounting-only — the quantity already left at the incident.
+    """
+    __tablename__ = "asset_disposals"
+
+    id = db.Column(db.Integer, primary_key=True)
+    disposal_no = db.Column(db.String(30), nullable=False, unique=True)
+    disposal_uuid = db.Column(db.String(36), nullable=False, unique=True, index=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False, index=True)
+    disposal_date = db.Column(db.Date, nullable=False)
+    disposal_type = db.Column(db.String(20), nullable=False)             # SCRAP | SALE | WRITE_OFF
+    reason = db.Column(db.Text, nullable=True)
+    buyer_name = db.Column(db.String(200), nullable=True)
+    expected_proceeds = db.Column(db.Numeric(14, 2), nullable=True)
+    source_incident_id = db.Column(db.Integer, db.ForeignKey("asset_loan_incidents.id"), nullable=True,
+                                   index=True)
+    total_value = db.Column(db.Numeric(14, 2), nullable=True)            # batch cost, set on approval
+
+    incident = db.relationship("AssetLoanIncident", foreign_keys=[source_incident_id])
+
+    __table_args__ = (
+        db.CheckConstraint("disposal_type IN ('SCRAP', 'SALE', 'WRITE_OFF')", name="ck_asset_disposal_type"),
+    )
+
+
+class AssetDisposalLine(db.Model):
+    __tablename__ = "asset_disposal_lines"
+
+    id = db.Column(db.Integer, primary_key=True)
+    disposal_id = db.Column(db.Integer, db.ForeignKey("asset_disposals.id", ondelete="CASCADE"), nullable=False,
+                            index=True)
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=False)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    from_bucket = db.Column(db.String(20), nullable=True)                # AVAILABLE | DAMAGED; NULL = already out
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    unit_cost = db.Column(db.Numeric(14, 2), nullable=True)
+    amount = db.Column(db.Numeric(14, 2), nullable=True)
+    remarks = db.Column(db.String(500), nullable=True)
+
+    disposal = db.relationship("AssetDisposal", backref=db.backref("lines", order_by="AssetDisposalLine.id"))
+    batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
+    unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+
+    __table_args__ = (
+        db.CheckConstraint("qty > 0", name="ck_asset_disposal_line_qty"),
+        db.CheckConstraint("from_bucket IS NULL OR from_bucket IN ('AVAILABLE', 'DAMAGED')",
+                           name="ck_asset_disposal_line_from"),
     )

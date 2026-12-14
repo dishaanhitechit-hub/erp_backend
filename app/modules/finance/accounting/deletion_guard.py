@@ -34,6 +34,7 @@ _SOURCE_TYPE_MAP = {
     "PettyCashDocketVoucher": "petty_cash_docket",
     "GrnMaster": "grn",
     "GinMaster": "gin",
+    "AssetDisposal": "asset_disposal",
     "BillingMaster": lambda record: getattr(record, "mode", None),
     "UncertainAllocationMaster": "uncertified_statement",
 }

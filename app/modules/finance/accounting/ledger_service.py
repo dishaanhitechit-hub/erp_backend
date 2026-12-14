@@ -120,6 +120,7 @@ SOURCE_TYPE_LABELS = {
     "sale_claim_bill": "Sale Claim Bill",
     "sale_certified_bill": "Sale Certified Bill",
     "uncertified_statement": "Uncertified Statement",
+    "asset_disposal": "Asset Disposal",
 }
 
 
@@ -142,6 +143,7 @@ SOURCE_DOC_ROUTES = {
     "sale_claim_bill": "/project-management/customer-billing/sale-bill-claim",
     "sale_certified_bill": "/project-management/customer-billing/sale-bill-certified",
     "uncertified_statement": "/project-management/customer-billing/uncertified-statement",
+    "asset_disposal": "/asset-management/depreciation-disposal",
 }
 
 

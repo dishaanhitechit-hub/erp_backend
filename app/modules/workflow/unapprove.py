@@ -92,7 +92,12 @@ UNAPPROVE_MODULES = {
     "asset_loan_incident": {"model": "app.models.assetMgmt:AssetLoanIncident",
                         "history": "am_loan_incident", "doc": "incident_no",
                         "project": lambda r: r.lender_project_code,
+                        "checks": ["asset_incident_disposal"],
                         "asset_undo": "app.modules.asset_management.incidents:undo_incident"},
+    "asset_disposal":  {"model": "app.models.assetMgmt:AssetDisposal",
+                        "history": "am_depreciation_disposal", "doc": "disposal_no",
+                        "project": lambda r: r.project_code, "posting": "asset_disposal",
+                        "asset_undo": "app.modules.asset_management.disposals:undo_disposal"},
     "srn":             {"model": "app.models.srnMaster:SrnMaster", "dep": "SRN",
                         "history": "service_received_note", "wa": "srn", "doc": "srn_no"},
     "dc":              {"model": "app.models.dcMaster:DcMaster", "dep": "DC",
@@ -286,7 +291,14 @@ def _check_asset_loan_return(record):
     return return_blocker_strings(record)
 
 
+def _check_asset_incident_disposal(record):
+    from app.modules.asset_management.disposals import incident_blocker
+    why = incident_blocker(record)
+    return [why] if why else []
+
+
 _CHECKS = {"asset_opening_usage": _check_asset_opening_usage,
+           "asset_incident_disposal": _check_asset_incident_disposal,
            "asset_loan_return_receipt": _check_asset_loan_return,
            "jv_linked_journal": _check_jv_linked_journal,
            "bank_payout": _check_bank_payout,

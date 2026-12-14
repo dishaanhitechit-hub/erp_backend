@@ -29,6 +29,11 @@ TXN_LABELS = {
     "BACKFILL": "Registered from earlier GRN",
     "BACKFILL_ISSUE": "Issued before registration",
     "TAG": "Tagged",
+    "ASSIGN": "Issued (custody)",
+    "ASSIGN_RETURN": "Returned (custody)",
+    "MAINTENANCE_IN": "Sent to maintenance",
+    "MAINTENANCE_OUT": "Back from maintenance",
+    "DISPOSAL": "Disposed",
 }
 
 
