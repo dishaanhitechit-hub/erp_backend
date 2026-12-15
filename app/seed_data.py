@@ -24,7 +24,7 @@ def seed_data():
         # ROLES (super_admin must exist)
         # =================================================
 
-        role_names = ["super_admin", "admin", "user"]
+        role_names = ["super_admin", "admin", "user", "guest"]
         roles = {}
 
         for role_name in role_names:

@@ -54,6 +54,10 @@ def create_app():
     from .utils.pagination import register_pagination
     register_pagination(app)
 
+    # GUEST users: mask company identity + contact details (app/utils/guest_mask.py)
+    from .utils.guest_mask import register_guest_mask
+    register_guest_mask(app)
+
     # /health/live, /health/ready, /health/modules
     from .health import health_bp
     app.register_blueprint(health_bp, url_prefix="/health")
