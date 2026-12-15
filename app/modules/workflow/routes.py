@@ -3,6 +3,7 @@ from flask import Blueprint, g, request
 from app.middleware.auth_middleware import login_required
 from app.modules.workflow.service import get_my_pending_approvals
 from app.modules.workflow.bulk import find_eligible, list_bulk_modules, run_bulk_action
+from app.response import res
 
 workflow_bp = Blueprint("workflow", __name__)
 
@@ -26,6 +27,22 @@ def api_my_approvals(module_code):
         project_code=user["projectId"],
         user_id=user["id"]
     )
+
+
+# ==========================================
+# MY APPROVALS — ALL MY PROJECTS (user dashboard)
+# GET /workflow/my-dashboard
+# ==========================================
+
+@workflow_bp.route("/my-dashboard", methods=["GET"])
+@login_required
+def api_my_dashboard():
+    from app.modules.workflow.my_dashboard import summary
+    user = g.current_user
+    try:
+        return res("My approvals", summary(user["id"], user.get("role")), 200)
+    except Exception as e:                                  # noqa: BLE001 — report, never 500 the dashboard
+        return res(str(e), {}, 500)
 
 
 # ==========================================
