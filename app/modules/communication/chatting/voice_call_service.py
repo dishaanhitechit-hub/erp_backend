@@ -13,13 +13,36 @@ RING_TIMEOUT = timedelta(seconds=45)
 TURN_CRED_TTL = 12 * 3600
 
 
+def turn_urls() -> list:
+    """TURN URLs for the browser/app, from env (see .env.turn.example).
+
+    Without a TURN relay, calls only connect when both sides can reach each
+    other through STUN; behind mobile-data/CGNAT or office firewalls ICE fails
+    ("Connection failed"). TURN_TLS_PORT adds a `turns:` URL (e.g. 443) for
+    networks that block UDP and odd ports."""
+    import os
+
+    host = os.getenv("TURN_HOST")
+    if not host:
+        return []
+    port     = os.getenv("TURN_PORT", "3478")
+    tls_port = os.getenv("TURN_TLS_PORT")
+    urls = [
+        f"turn:{host}:{port}?transport=udp",
+        f"turn:{host}:{port}?transport=tcp",
+    ]
+    if tls_port:
+        urls.append(f"turns:{os.getenv('TURN_TLS_HOST') or host}:{tls_port}?transport=tcp")
+    return urls
+
+
 def turn_credentials(user_id: int) -> dict:
     """Short-lived TURN credentials for coturn's `use-auth-secret` mode."""
     import base64, hashlib, hmac, os, time
 
     secret = os.getenv("TURN_SECRET")
-    host   = os.getenv("TURN_HOST")
-    if not secret or not host:
+    urls   = turn_urls()
+    if not secret or not urls:
         return {"iceServers": []}
 
     username   = f"{int(time.time()) + TURN_CRED_TTL}:{user_id}"
@@ -28,10 +51,7 @@ def turn_credentials(user_id: int) -> dict:
     ).decode()
     return {
         "iceServers": [{
-            "urls": [
-                f"turn:{host}:3478?transport=udp",
-                f"turn:{host}:3478?transport=tcp",
-            ],
+            "urls":       urls,
             "username":   username,
             "credential": credential,
         }]
