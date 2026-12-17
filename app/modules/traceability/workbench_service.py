@@ -31,6 +31,10 @@ from app.modules.traceability.registry import (
 
 ZERO = Decimal("0")
 SEARCH_LIMIT_PER_TYPE = 8
+# One type chosen: rows per page. The client asks for the next page with
+# beforeId = the last (smallest) id it has, so paging is an index range scan on
+# the primary key, never OFFSET. Keep in step with PAGE_SIZE in WorkbenchSearch.jsx.
+SEARCH_PAGE_SIZE = 20
 
 
 def _d(v):
@@ -93,7 +97,7 @@ def _as_date(col):
     return func.date(col, type_=Date) if isinstance(col.type, DateTime) else col
 
 
-def _doc_select(dt, pattern, allowed, limit):
+def _doc_select(dt, pattern, allowed, limit, before_id=None):
     """
     One SELECT for a document type, normalised to the same columns so all types
     can be UNION ALL-ed into a single round trip. Each part keeps its own
@@ -124,7 +128,14 @@ def _doc_select(dt, pattern, allowed, limit):
     if vendor_join_fk is not None:
         stmt = stmt.select_from(model).outerjoin(Vendor, Vendor.id == vendor_join_fk)
     if pattern:
-        stmt = stmt.where(no_col.ilike(pattern, escape="\\"))
+        # document number, or the party's name ("all bills of Tata Steel")
+        if vendor_join_fk is not None:
+            stmt = stmt.where(or_(no_col.ilike(pattern, escape="\\"),
+                                  Vendor.ledger_name.ilike(pattern, escape="\\")))
+        else:
+            stmt = stmt.where(no_col.ilike(pattern, escape="\\"))
+    if before_id:
+        stmt = stmt.where(model.id < before_id)
     # Shared-table doc types (Claim vs Certified bill) restrict rows by their mode filter.
     row_filter = meta.get("row_filter")
     if row_filter is not None:
@@ -135,7 +146,7 @@ def _doc_select(dt, pattern, allowed, limit):
     return stmt.order_by(model.id.desc()).limit(limit).subquery()
 
 
-def _item_lines(pattern, allowed, limit):
+def _item_lines(pattern, allowed, limit, before_id=None):
     """Indent lines whose item / asset matches (or the newest ones when no pattern), names joined in."""
     ItemUnit, AssetUnit = aliased(Unit), aliased(Unit)
     q = (db.session.query(
@@ -156,10 +167,12 @@ def _item_lines(pattern, allowed, limit):
             Asset.asset_code.ilike(pattern, escape="\\"), Asset.asset_name.ilike(pattern, escape="\\")))
     if allowed is not None:
         q = q.filter(IndentMaster.project_code.in_(allowed or ["__none__"]))
+    if before_id:
+        q = q.filter(IndentItem.id < before_id)
     return q.order_by(IndentItem.id.desc()).limit(limit).all()
 
 
-def search_documents(user_id, q, doc_type=None, project_code=None):
+def search_documents(user_id, q, doc_type=None, project_code=None, before_id=None):
     """
     Search (q given) or suggest (q empty: newest documents) in at most two
     queries: one UNION ALL over every permitted document type, and one for
@@ -177,7 +190,8 @@ def search_documents(user_id, q, doc_type=None, project_code=None):
                                                           [t for t, m in DOC_TYPES.items() if not m.get("legacy")])
         pattern = _like(q) if q else None
         # more rows when one type is chosen; a few per type when browsing all
-        per_type = (SEARCH_LIMIT_PER_TYPE * 2 if single else SEARCH_LIMIT_PER_TYPE) if q else (15 if single else 3)
+        per_type = SEARCH_PAGE_SIZE if single else (SEARCH_LIMIT_PER_TYPE if q else 3)
+        before_id = before_id if single else None
 
         def allowed_for(pages):
             allowed = access.projects_for_pages(pages)
@@ -190,7 +204,7 @@ def search_documents(user_id, q, doc_type=None, project_code=None):
             allowed = allowed_for(DOC_TYPES[dt]["pages"])
             if allowed is not None and not allowed:
                 continue
-            parts.append(_doc_select(dt, pattern, allowed, per_type))
+            parts.append(_doc_select(dt, pattern, allowed, per_type, before_id))
 
         rows = []
         if parts:
@@ -214,8 +228,8 @@ def search_documents(user_id, q, doc_type=None, project_code=None):
         if doc_type in (None, "INDENT_ITEM"):
             allowed = allowed_for(DOC_TYPES["INDENT"]["pages"])
             if allowed is None or allowed:
-                limit = 15 if single else (12 if q else 5)
-                for ii in _item_lines(pattern, allowed, limit):
+                limit = SEARCH_PAGE_SIZE if single else (12 if q else 5)
+                for ii in _item_lines(pattern, allowed, limit, before_id):
                     code = ii.asset_code if ii.is_asset else (ii.item_display_code or ii.item_code)
                     out.append({
                         "docType": "INDENT_ITEM", "typeLabel": "Indent Item", "docId": ii.id,
