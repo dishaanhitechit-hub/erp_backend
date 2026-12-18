@@ -328,7 +328,9 @@ class AssetLoan(db.Model):
 
 class AssetLoanLine(db.Model):
     """
-    One (GIN line, batch[, unit]) of a loan. Counters move together with their
+    One (GIN line, batch[, unit]) of a loan — or one Item master line (item_id set,
+    no batch): material lent from stock, repaid in kind; its quantity lives in
+    stock_ledger and its cost moves through ITRC (see item_loans.py). Counters move together with their
     ledger rows, under this row's lock:
       outstanding = received − returned − lost
       still with the lender's in-transit = issued − received − cancelled − transit_lost
@@ -339,9 +341,14 @@ class AssetLoanLine(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     loan_id = db.Column(db.Integer, db.ForeignKey("asset_loans.id"), nullable=False, index=True)
     gin_item_id = db.Column(db.Integer, db.ForeignKey("gin_items.id"), nullable=False)
-    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=False)
-    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    asset_code = db.Column(db.String(50), db.ForeignKey("assets.asset_code"), nullable=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=True)
     unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    # item line: stock_ledger key (items.id), code, lender's location, transfer rate
+    item_id = db.Column(db.Integer, db.ForeignKey("items.id"), nullable=True)
+    item_code = db.Column(db.String(100), nullable=True)
+    stock_location = db.Column(db.String(150), nullable=True)
+    rate = db.Column(db.Numeric(14, 4), nullable=True)
 
     qty_issued = db.Column(db.Numeric(14, 3), nullable=False)
     qty_received = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
@@ -353,9 +360,17 @@ class AssetLoanLine(db.Model):
 
     batch = db.relationship("AssetBatch", foreign_keys=[batch_id])
     unit = db.relationship("AssetUnit", foreign_keys=[unit_id])
+    item = db.relationship("Item", foreign_keys=[item_id])
+
+    @property
+    def is_item(self):
+        return self.item_id is not None and self.batch_id is None
 
     __table_args__ = (
         db.CheckConstraint("qty_issued > 0", name="ck_asset_loan_line_issued"),
+        db.CheckConstraint("(batch_id IS NOT NULL AND asset_code IS NOT NULL AND item_id IS NULL) "
+                           "OR (item_id IS NOT NULL AND batch_id IS NULL AND unit_id IS NULL)",
+                           name="ck_asset_loan_line_kind"),
         db.CheckConstraint("qty_received + qty_disputed + qty_cancelled + qty_transit_lost <= qty_issued",
                            name="ck_asset_loan_line_transit"),
         db.CheckConstraint("qty_returned + qty_lost <= qty_received", name="ck_asset_loan_line_back"),
@@ -424,6 +439,8 @@ class AssetLoanReturnLine(db.Model):
     ORIGINAL   = the borrowed units / quantity go back (batch = the loan line's batch)
     EQUIVALENT = the borrower sends its own quantity of the same Asset Code
                  (batch = borrower's batch); ownership of the borrowed quantity swaps (C3)
+    ITEM       = an item loan line repaid in kind from the borrower's stock at
+                 stock_location (no batch)
     """
     __tablename__ = "asset_loan_return_lines"
 
@@ -432,8 +449,9 @@ class AssetLoanReturnLine(db.Model):
                           nullable=False, index=True)
     loan_line_id = db.Column(db.Integer, db.ForeignKey("asset_loan_lines.id"), nullable=False)
     mode = db.Column(db.String(12), nullable=False, default="ORIGINAL")
-    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=False)
+    batch_id = db.Column(db.Integer, db.ForeignKey("asset_batches.id"), nullable=True)
     unit_id = db.Column(db.Integer, db.ForeignKey("asset_units.id"), nullable=True)
+    stock_location = db.Column(db.String(150), nullable=True)     # ITEM: borrower's location
     earmark_id = db.Column(db.Integer, db.ForeignKey("asset_earmarks.id"), nullable=True)
     damaged = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     qty = db.Column(db.Numeric(14, 3), nullable=False)
@@ -448,7 +466,7 @@ class AssetLoanReturnLine(db.Model):
     __table_args__ = (
         db.CheckConstraint("qty > 0", name="ck_asset_return_line_qty"),
         db.CheckConstraint("qty_received >= 0 AND qty_received <= qty", name="ck_asset_return_line_received"),
-        db.CheckConstraint("mode IN ('ORIGINAL', 'EQUIVALENT')", name="ck_asset_return_line_mode"),
+        db.CheckConstraint("mode IN ('ORIGINAL', 'EQUIVALENT', 'ITEM')", name="ck_asset_return_line_mode"),
     )
 
 
@@ -486,6 +504,7 @@ class AssetReceiptLine(db.Model):
     qty_short = db.Column(db.Numeric(14, 3), nullable=False, default=0, server_default="0")
     unit_ids = db.Column(db.JSON, nullable=True)
     remark = db.Column(db.Text, nullable=True)
+    stock_location = db.Column(db.String(150), nullable=True)     # item line: where it went into stock
 
 
 class AssetLoanIncident(WorkflowColumns, db.Model):

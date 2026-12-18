@@ -1,5 +1,5 @@
 """Read-only loan views: list, detail, Loan Ledger, per-project statement, picker."""
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from app.extensions import db
@@ -47,8 +47,10 @@ def _overdue(loan):
 
 
 def _loan_out(loan, project=None):
-    codes = sorted({x.asset_code for x in loan.lines})
+    codes = sorted({x.asset_code for x in loan.lines if x.asset_code})
     names = {a.asset_code: a.asset_name for a in Asset.query.filter(Asset.asset_code.in_(codes)).all()} if codes else {}
+    item_labels = sorted({f"{x.item_code} {x.item.item_name if x.item else ''}".strip()
+                          for x in loan.lines if x.is_item})
     return {
         "id": loan.id, "loanNo": loan.loan_no, "ginId": loan.gin_id,
         "ginNo": loan.gin.gin_no if loan.gin else None, "ginUuid": loan.gin.gin_uuid if loan.gin else None,
@@ -57,7 +59,8 @@ def _loan_out(loan, project=None):
                  "BORROWER" if project == loan.borrower_project_code else None),
         "issueDate": iso(loan.issue_date), "expectedReturnDate": iso(loan.expected_return_date),
         "status": loan.status, "overdue": _overdue(loan),
-        "assets": ", ".join(f"{c} {names.get(c) or ''}".strip() for c in codes),
+        "assets": ", ".join([f"{c} {names.get(c) or ''}".strip() for c in codes] + item_labels),
+        "hasItems": bool(item_labels),
         "createdTs": loan.created_at.isoformat() + "Z" if loan.created_at else None,
         **_totals(loan.lines),
     }
@@ -90,6 +93,20 @@ def loan_detail(loan_id):
     o = _loan_out(loan)
     lines = []
     for x in loan.lines:
+        if x.is_item:
+            lines.append({
+                "id": x.id, "isItem": True, "itemId": x.item_id, "itemCode": x.item_code,
+                "itemName": x.item.item_name if x.item else None,
+                "unit": x.item.unit.unit_name if x.item and x.item.unit else None,
+                "stockLocation": x.stock_location, "rate": f(x.rate),
+                "issued": f(x.qty_issued), "received": f(x.qty_received), "disputed": f(x.qty_disputed),
+                "cancelled": f(x.qty_cancelled), "transitLost": f(x.qty_transit_lost),
+                "returned": f(x.qty_returned), "lost": f(x.qty_lost),
+                "inTransit": f(pending_transit(x)), "outstanding": f(outstanding(x)),
+                "returnInFlight": f(in_flight(x.id)), "earmarked": 0,
+                "outstandingValue": f((outstanding(x) * d(x.rate)).quantize(Decimal("0.01"))),
+            })
+            continue
         asset = x.batch.asset if x.batch else None
         lines.append({
             "id": x.id, "assetCode": x.asset_code, "assetName": asset.asset_name if asset else None,
@@ -123,9 +140,21 @@ def loan_ledger(loan_id):
     if not loan:
         raise AssetError("Loan not found", 404)
     rows = AssetLedger.query.filter_by(loan_id=loan.id).order_by(AssetLedger.id).all()
+    # item lines move stock_ledger, not the asset ledger: their events come from the loan's documents
+    events = [(r.created_at, 0, r) for r in rows] + [(e.created_at, 1, e) for e in item_events(loan)]
     running, out = Decimal(0), []
-    for r in rows:
+    for _, _, r in sorted(events, key=lambda t: (t[0] or datetime.min, t[1])):
         running += _effect(r) * d(r.qty)
+        if getattr(r, "item_code", None):
+            out.append({
+                "id": r.id, "date": iso(r.txn_date), "txnType": r.txn_type,
+                "label": ("Reversal: " if r.is_reversal else "") + TXN_LABEL.get(r.txn_type, r.txn_type),
+                "assetCode": None, "itemCode": r.item_code, "batchNo": None, "unitTag": None, "qty": f(r.qty),
+                "from": r.from_, "to": r.to, "refType": r.ref_type, "refId": r.ref_id, "refNo": r.ref_no,
+                "remarks": r.remarks, "isReversal": r.is_reversal, "isReversed": r.is_reversed,
+                "outstanding": f(running), "by": r.by, "createdAt": ts(r.created_at),
+            })
+            continue
         out.append({
             "id": r.id, "date": iso(r.txn_date), "txnType": r.txn_type,
             "label": ("Reversal: " if r.is_reversal else "") + TXN_LABEL.get(r.txn_type, r.txn_type),
@@ -139,6 +168,69 @@ def loan_ledger(loan_id):
             "createdAt": ts(r.created_at),
         })
     return res("Loan ledger", {"loanNo": loan.loan_no, "rows": out}, 200)
+
+
+def item_events(loan):
+    """Item-line movements of a loan, shaped like asset-ledger rows (for the Loan
+    Ledger and the statement): issue, receipts, disputes, returns, reversals."""
+    from types import SimpleNamespace as NS
+    from app.models.assetMgmt import AssetLoanReturnLine, AssetReceiptLine
+    lines = {x.id: x for x in loan.lines if x.is_item}
+    if not lines:
+        return []
+    a, b = loan.lender_project_code, loan.borrower_project_code
+    gin_no = f"GIN {loan.gin.gin_no}" if loan.gin else None
+
+    def ev(n, txn, ll, qty, when, created, ref_type, ref_id, ref_no, frm, to_, remarks=None, by=None,
+           reversal=False, reversed_=False):
+        return NS(id=f"i{n}", txn_type=txn, item_code=ll.item_code, asset_code=None, qty=d(qty), txn_date=when,
+                  created_at=created, ref_type=ref_type, ref_id=ref_id, ref_no=ref_no, from_=frm, to=to_,
+                  remarks=remarks, by=by, is_reversal=reversal, is_reversed=reversed_)
+
+    out, n = [], 0
+    for ll in lines.values():
+        n += 1
+        out.append(ev(n, "LOAN_ISSUE", ll, ll.qty_issued, loan.issue_date, loan.created_at, "GIN", loan.gin_id,
+                      gin_no, f"{a} stock", f"in transit to {b}", reversed_=loan.status == "CANCELLED"))
+        if loan.status == "CANCELLED":
+            n += 1
+            out.append(ev(n, "LOAN_ISSUE", ll, ll.qty_issued, loan.issue_date, loan.updated_at, "GIN",
+                          loan.gin_id, gin_no, f"in transit to {b}", f"{a} stock", reversal=True))
+    rls = (AssetReceiptLine.query.filter(AssetReceiptLine.loan_line_id.in_(list(lines))).all())
+    for rl in rls:
+        rc, ll = rl.receipt, lines[rl.loan_line_id]
+        by = rc.confirmer.username if rc.confirmer else None
+        moves = []
+        if rc.kind == "LOAN_IN":
+            if d(rl.qty_received):
+                moves.append(("LOAN_RECEIPT", rl.qty_received, "in transit", f"{b} stock"))
+            if d(rl.qty_short):
+                moves.append(("LOAN_DISPUTE", rl.qty_short, "in transit", "reported short"))
+        elif rc.kind == "RETURN_IN":
+            moves.append(("RETURN_RECEIPT", rl.qty_received, "in transit", f"{a} stock"))
+        else:
+            action = (rl.remark or "").split(":", 1)[0]
+            moves.append({"RECEIVED": ("LOAN_RECEIPT", rl.qty_received, "disputed", f"{b} stock"),
+                          "BACK_TO_STOCK": ("DISPUTE_BACK", rl.qty_received, "disputed", f"{a} stock"),
+                          "LOST": ("TRANSIT_LOST", rl.qty_received, "disputed", "lost")}[action])
+        for txn, q, frm, to_ in moves:
+            n += 1
+            out.append(ev(n, txn, ll, q, rc.receipt_date, rc.created_at, "ASSET_RECEIPT", rc.id, rc.receipt_no,
+                          frm, to_, rl.remark, by, reversed_=bool(rc.is_reversed)))
+            if rc.is_reversed:
+                n += 1
+                out.append(ev(n, txn, ll, q, rc.receipt_date, rc.created_at, "ASSET_RECEIPT", rc.id,
+                              rc.receipt_no, to_, frm, rl.remark, by, reversal=True))
+    for x in (AssetLoanReturnLine.query.filter(AssetLoanReturnLine.loan_line_id.in_(list(lines)),
+                                               AssetLoanReturnLine.mode == "ITEM").all()):
+        ret = x.ret
+        if ret.workflow_status != "Approved":
+            continue
+        n += 1
+        out.append(ev(n, "RETURN_ISSUE", lines[x.loan_line_id], x.qty, ret.return_date,
+                      ret.final_approved_at or ret.updated_at, "LOAN_RETURN", ret.id, ret.return_no,
+                      f"{b} stock{' / ' + x.stock_location if x.stock_location else ''}", f"in transit to {a}"))
+    return out
 
 
 STATEMENT_COLS = {"LOAN_ISSUE": "issued", "LOAN_RECEIPT": "received", "RETURN_RECEIPT": "returned",
@@ -159,13 +251,21 @@ def statement(args):
         q = q.filter(AssetLedger.asset_code == args["assetCode"])
     if to:
         q = q.filter(AssetLedger.txn_date <= to)
+    pairs = q.order_by(AssetLedger.id).all()
+    if not args.get("assetCode"):
+        loans_q = AssetLoan.query.filter(db.or_(AssetLoan.lender_project_code == p,
+                                                AssetLoan.borrower_project_code == p))
+        for loan in loans_q.all():
+            for e in item_events(loan):
+                if not to or e.txn_date <= to:
+                    pairs.append((e, loan))
     groups = {}
-    for row, loan in q.order_by(AssetLedger.id).all():
+    for row, loan in pairs:
         lent = loan.lender_project_code == p
         cp = loan.borrower_project_code if lent else loan.lender_project_code
         if args.get("counterparty") and cp != args["counterparty"]:
             continue
-        key = ("LENT" if lent else "BORROWED", cp, row.asset_code)
+        key = ("LENT" if lent else "BORROWED", cp, row.asset_code or f"ITEM:{row.item_code}")
         g = groups.setdefault(key, {"opening": Decimal(0), "issued": Decimal(0), "received": Decimal(0),
                                     "returned": Decimal(0), "lost": Decimal(0), "transitLost": Decimal(0),
                                     "loans": set()})
@@ -180,11 +280,17 @@ def statement(args):
             g[col] += q_
     names = {a.asset_code: a.asset_name for a in Asset.query.filter(
         Asset.asset_code.in_({k[2] for k in groups})).all()} if groups else {}
+    from app.models.item import Item
+    icodes = {k[2][5:] for k in groups if k[2].startswith("ITEM:")}
+    names.update({f"ITEM:{i.item_code}": i.item_name for i in Item.query.filter(Item.item_code.in_(icodes)).all()}
+                 if icodes else {})
     out = []
     for (direction, cp, code), g in sorted(groups.items()):
         closing = g["opening"] + g["received"] - g["returned"] - g["lost"]
+        is_item = code.startswith("ITEM:")
         out.append({
-            "direction": direction, "counterparty": cp, "assetCode": code, "assetName": names.get(code),
+            "direction": direction, "counterparty": cp, "assetCode": code[5:] if is_item else code,
+            "assetName": names.get(code), "isItem": is_item,
             "loans": ", ".join(sorted(g["loans"])), "opening": f(g["opening"]), "issued": f(g["issued"]),
             "received": f(g["received"]), "returned": f(g["returned"]), "lost": f(g["lost"]),
             "transitLost": f(g["transitLost"]), "closing": f(closing),

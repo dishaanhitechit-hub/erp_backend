@@ -87,6 +87,8 @@ UNAPPROVE_MODULES = {
     "asset_loan_return": {"model": "app.models.assetMgmt:AssetLoanReturn",
                         "history": "am_loan_return", "doc": "return_no",
                         "project": lambda r: r.borrower_project_code,
+                        # item lines: B's stock-out + Dr ITRC / Cr item CC (none for asset-only returns)
+                        "posting": "asset_loan_return", "stock": "asset_loan_return",
                         "checks": ["asset_loan_return_receipt"],
                         "asset_undo": "app.modules.asset_management.returns:undo_return"},
     "asset_loan_incident": {"model": "app.models.assetMgmt:AssetLoanIncident",

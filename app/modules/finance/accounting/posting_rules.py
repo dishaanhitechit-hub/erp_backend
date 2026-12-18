@@ -1555,7 +1555,15 @@ _POSTING_RULES = {
     "sale_certified_bill": _post_sale_certified_bill,
     "uncertified_statement": _post_uncertified_statement,
     "asset_disposal": lambda source_id: _post_asset_disposal(source_id),
+    # item loans on the inter-project loan GIN: cost moves through ITRC (asset_management/item_loans.py)
+    "asset_receipt": lambda source_id: _item_loan_rule("receipt_lines", source_id),
+    "asset_loan_return": lambda source_id: _item_loan_rule("return_lines", source_id),
 }
+
+
+def _item_loan_rule(fn, source_id):
+    from app.modules.asset_management import item_loans
+    return getattr(item_loans, fn)(source_id)
 
 
 def _post_asset_disposal(source_id):

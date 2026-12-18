@@ -85,8 +85,9 @@ def is_asset_row(row):
 
 
 def check_item_row(gin):
-    if gin.issue_category == LOAN:
-        raise AssetError("An inter-project loan GIN takes Asset Code lines only")
+    """Item master lines are allowed on a loan GIN too (item loans, repaid in kind);
+    check_lines() makes sure each one names a stock item."""
+    return None
 
 
 def _unit_rows(gi, unit_ids):
@@ -212,8 +213,9 @@ def check_lines(gin):
     db.session.flush()
     items = GinItem.query.filter_by(gin_id=gin.id).all()
     if gin.issue_category == LOAN:
-        if any(not gi.is_asset for gi in items):
-            raise AssetError("An inter-project loan GIN takes Asset Code lines only")
+        for gi in items:
+            if not gi.is_asset and (not gi.item_id or gi.order_item_id):
+                raise AssetError("A loan GIN line is either an Asset Code or a stock item (pick the item)")
         if not gin.to_project_code:
             raise AssetError("To Project is required for an inter-project loan")
     seen = set()
@@ -247,9 +249,10 @@ def clear_units(gin_id):
 def on_gin_approved(gin, user_id=None):
     lines = [gi for gi in gin.items if gi.is_asset and gi.asset_code]
     if gin.issue_category == LOAN:
-        if not lines:
-            raise AssetError("An inter-project loan GIN needs Asset Code lines")
-        return issue_loan(gin, lines, user_id)
+        items = [gi for gi in gin.items if not gi.is_asset and gi.item_id]
+        if not lines and not items:
+            raise AssetError("An inter-project loan GIN needs Asset Code or item lines")
+        return issue_loan(gin, lines + items, user_id)
     if gin.issue_category == SITE_TRANSFER and lines:
         return _transfer_out(gin, lines, user_id)
     if gin.issue_category in VENDOR_RETURN and lines:

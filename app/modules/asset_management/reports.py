@@ -166,7 +166,15 @@ def _age(due, today):
 
 
 def _label(codes):
-    """"001 Scaffold Pipe 3m, 002 Laptop" for a set of Asset Codes."""
+    """"001 Scaffold Pipe 3m, 002 Laptop" for a set of Asset Codes — or for loan
+    lines, whose item lines show "CEM-01 Cement (item)"."""
+    codes = list(codes)
+    if codes and hasattr(codes[0], "loan_id"):
+        lines = codes
+        items = sorted({f"{x.item_code} {x.item.item_name if x.item else ''}".strip() + " (item)"
+                        for x in lines if x.is_item})
+        assets = _label(x.asset_code for x in lines if x.asset_code)
+        return ", ".join(([assets] if assets else []) + items)
     codes = set(codes)
     names = _assets(codes)
     return ", ".join(f"{c} {names[c].asset_name if c in names else ''}".strip() for c in sorted(codes))
@@ -186,10 +194,11 @@ def outstanding_rows(project=None, today=None):
         out_qty = d(t["outstanding"]) + d(t["inTransit"])
         if out_qty <= 0:
             continue
-        cost.update(_costs({x.batch_id for x in loan.lines} - set(cost)))
+        cost.update(_costs({x.batch_id for x in loan.lines if x.batch_id} - set(cost)))
         # still away from the lender = issued − cancelled − lost in transit − returned − written off
         value = sum(((d(x.qty_issued) - d(x.qty_cancelled) - d(x.qty_transit_lost) - d(x.qty_returned)
-                      - d(x.qty_lost)) * cost.get(x.batch_id, Z) for x in loan.lines), Z)
+                      - d(x.qty_lost)) * (d(x.rate) if x.is_item else cost.get(x.batch_id, Z))
+                     for x in loan.lines), Z)
         days, bucket = _age(loan.expected_return_date, today)
         for side, mine, other in (("LENT", loan.lender_project_code, loan.borrower_project_code),
                                   ("BORROWED", loan.borrower_project_code, loan.lender_project_code)):
@@ -197,7 +206,7 @@ def outstanding_rows(project=None, today=None):
                 continue
             rows.append({
                 "kind": f"LOAN_{side}", "id": loan.id, "docNo": loan.loan_no, "projectCode": mine,
-                "counterparty": other, "assets": _label(x.asset_code for x in loan.lines),
+                "counterparty": other, "assets": _label(loan.lines),
                 "since": iso(loan.issue_date), "due": iso(loan.expected_return_date), "qty": f(out_qty),
                 "value": f(value.quantize(Decimal("0.01"))), "daysOverdue": days, "ageing": bucket,
                 "status": loan.status,

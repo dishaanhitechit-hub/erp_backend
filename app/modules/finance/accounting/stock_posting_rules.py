@@ -293,6 +293,10 @@ def post_gin_accounting(source_id):
     from .perpetual_inventory_config import material_cost_on_receipt
 
     category = (gin.issue_category or "").strip()
+    if category == "Inter_Project_Loan":
+        # item lines lent to another project: Dr ITRC / Cr item CC (asset lines: no GL)
+        from app.modules.asset_management.item_loans import gin_loan_out
+        return gin_loan_out(gin)
     # on_receipt: material was costed to the project when received, so an
     # issue only moves quantity (stock ledger). Only a return to the vendor
     # changes money: it reverses that cost (handled by the legacy branch).

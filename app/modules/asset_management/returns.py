@@ -26,6 +26,7 @@ from .doc_flow import EDITABLE, Flow
 from .loans import RETURNABLE, check_units, lock_line, lock_loan, refresh_status, returnable
 from .positions import Slot, move, reverse_rows, slot
 from .registration import is_individual
+from . import item_loans
 
 MODULE = "am_loan_return"
 
@@ -91,6 +92,12 @@ def _apply_lines(ret, rows, user_id):
         ll = AssetLoanLine.query.get(int(row.get("loanLineId") or 0))
         if not ll or ll.loan_id != loan.id:
             raise AssetError(f"Line {i}: not a line of loan {loan.loan_no}")
+        if ll.is_item:
+            # repaid in kind from B's stock: same item, any lot, at a location of B's
+            db.session.add(AssetLoanReturnLine(
+                return_id=ret.id, loan_line_id=ll.id, mode="ITEM", qty=parse_qty(row.get("qty"), f"Line {i} qty"),
+                stock_location=row.get("stockLocation") or None, remarks=row.get("remarks")))
+            continue
         mode = (row.get("mode") or "ORIGINAL").upper()
         if mode not in ("ORIGINAL", "EQUIVALENT"):
             raise AssetError(f"Line {i}: mode must be ORIGINAL or EQUIVALENT")
@@ -151,7 +158,16 @@ def _check(ret):
         ll = AssetLoanLine.query.get(ll_id)
         can = returnable(ll, exclude_return_id=ret.id)
         if q > can:
-            raise AssetError(f"{ll.asset_code}: only {can:g} still to return on this loan line; return has {q:g}")
+            raise AssetError(f"{ll.asset_code or ll.item_code}: only {can:g} still to return on this loan line; "
+                             f"return has {q:g}")
+    # item lines: B must hold the quantity at the chosen location
+    need = {}
+    for x in ret.lines:
+        if x.mode == "ITEM":
+            k = (x.loan_line.item_id, x.stock_location)
+            need[k] = (x.loan_line, need.get(k, (None, Decimal(0)))[1] + d(x.qty))
+    for (_, loc), (ll, q) in need.items():
+        item_loans.need_stock(ll, loan.borrower_project_code, loc, q, "this return")
 
 
 def _held(batch_id, owner, holder, bucket):
@@ -166,9 +182,17 @@ def _on_final(ret, user_id):
     transit = Slot(a, a, "IN_TRANSIT")
     common = dict(ref_type="LOAN_RETURN", ref_id=ret.id, ref_no=ret.return_no, txn_date=ret.return_date,
                   user_id=user_id, approved_by=user_id, loan_id=loan.id)
+    items = False
     for x in sorted(ret.lines, key=lambda x: x.id):
         ll = lock_line(x.loan_line_id)
         units = [x.unit_id] if x.unit_id else None
+        if x.mode == "ITEM":
+            # out of B's stock now; into A's when A confirms (RETURN_IN)
+            item_loans.need_stock(ll, b, x.stock_location, d(x.qty), f"return {ret.return_no}")
+            item_loans.stock_move(item_loans.RETURN_SRC, ret.id, x.id, ret.return_date, ll, b,
+                                  x.stock_location, -d(x.qty), user_id)
+            items = True
+            continue
         if x.mode == "ORIGINAL":
             move(ll.batch, x.qty, txn_type="RETURN_ISSUE", ref_line_id=x.id,
                  src=Slot(a, b, "DAMAGED" if x.damaged else "AVAILABLE"), dst=transit, unit_ids=units,
@@ -194,6 +218,13 @@ def _on_final(ret, user_id):
                 move(ll.batch, take, txn_type=txn, ref_line_id=x.id, src=Slot(a, b, bucket),
                      dst=Slot(b, b, bucket), remarks=f"Now owned by {b} (equivalent returned)", **common)
                 left -= take
+    if items:
+        from app.modules.finance.accounting.posting_engine import PostingError
+        db.session.flush()
+        try:
+            item_loans.post(item_loans.RETURN_SRC, ret.id, user_id)
+        except PostingError as e:
+            raise AssetError(f"Accounting: {e}", 409)
     refresh_status(loan)
 
 
@@ -284,6 +315,16 @@ def suggest(args):
         if can <= 0:
             continue
         b, a = loan.borrower_project_code, loan.lender_project_code
+        if ll.is_item:
+            out.append({
+                "loanLineId": ll.id, "isItem": True, "itemId": ll.item_id, "itemCode": ll.item_code,
+                "itemName": ll.item.item_name if ll.item else None,
+                "unit": ll.item.unit.unit_name if ll.item and ll.item.unit else None,
+                "returnable": f(can), "rate": f(ll.rate),
+                "stockAtBorrower": f(item_loans.balance(ll.item_id, b, None)),
+                "locations": item_loans.locations(ll.item_id, b),
+            })
+            continue
         out.append({
             "loanLineId": ll.id, "assetCode": ll.asset_code,
             "assetName": ll.batch.asset.asset_name if ll.batch and ll.batch.asset else None,
@@ -341,6 +382,9 @@ def out(ret, full=True):
         o["lines"] = [{
             "id": x.id, "loanLineId": x.loan_line_id, "mode": x.mode, "qty": f(x.qty),
             "qtyReceived": f(x.qty_received), "damaged": bool(x.damaged), "remarks": x.remarks,
+            "isItem": x.mode == "ITEM", "stockLocation": x.stock_location,
+            "itemCode": x.loan_line.item_code if x.loan_line else None,
+            "itemName": x.loan_line.item.item_name if x.loan_line and x.loan_line.item else None,
             "assetCode": x.batch.asset_code if x.batch else None,
             "assetName": x.batch.asset.asset_name if x.batch and x.batch.asset else None,
             "batchId": x.batch_id, "batchNo": x.batch.batch_no if x.batch else None,

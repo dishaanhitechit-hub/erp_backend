@@ -29,6 +29,7 @@ from app.response import res
 from .common import LOCK_LOAN_NO, LOCK_RECEIPT_NO, AssetError, d, f, iso, next_no, parse_date, parse_qty, ts
 from .positions import Slot, move, reverse_rows, slot
 from .registration import is_individual
+from . import item_loans
 
 LIVE = ("IN_TRANSIT", "OPEN", "PARTIALLY_RETURNED")
 RETURNABLE = ("OPEN", "PARTIALLY_RETURNED")
@@ -201,6 +202,14 @@ def issue_loan(gin, lines, user_id=None):
     db.session.add(loan)
     db.session.flush()
     for gi in sorted(lines, key=lambda x: x.id):
+        if not gi.is_asset:
+            # item line: the GIN's own stock-out already left A's stock (post_gin_stock)
+            from .item_loans import issue_rate
+            db.session.add(AssetLoanLine(
+                loan_id=loan.id, gin_item_id=gi.id, item_id=gi.item_id,
+                item_code=gi.item.item_code if gi.item else None, stock_location=gi.stock_location,
+                rate=issue_rate(gi), qty_issued=d(gi.issue_qty)))
+            continue
         asset = Asset.query.filter_by(asset_code=gi.asset_code).first()
         if not asset:
             raise AssetError(f"Asset Code {gi.asset_code} not found")
@@ -250,6 +259,18 @@ def loan_cancel_blocker(loan):
 
 
 # ── receipts ────────────────────────────────────────────────────────────────
+
+def _post_receipt(rc, user_id):
+    """Journal of a receipt's item lines (cost through ITRC); asset lines post nothing."""
+    if not any(AssetLoanLine.query.get(rl.loan_line_id).is_item for rl in rc.lines if rl.loan_line_id):
+        return
+    from app.modules.finance.accounting.posting_engine import PostingError
+    db.session.flush()
+    try:
+        item_loans.post(item_loans.RECEIPT_SRC, rc.id, user_id)
+    except PostingError as e:
+        raise AssetError(f"Accounting: {e}", 409)
+
 
 def _new_receipt(kind, project_code, receipt_date, user_id, remarks=None, **refs):
     r = AssetReceipt(receipt_no=next_no(AssetReceipt, "receipt_no", "ARC-", LOCK_RECEIPT_NO, width=5),
@@ -306,9 +327,18 @@ def _confirm_loan_in(data, project, rdate, lines, user_id):
         if short and not (row.get("remark") or "").strip():
             raise AssetError("Say what is short (remark) — the lender has to resolve it")
         rl = AssetReceiptLine(receipt_id=rc.id, loan_line_id=ll.id, qty_received=got, qty_short=short,
-                              unit_ids=[ll.unit_id] if ll.unit_id else None, remark=row.get("remark"))
+                              unit_ids=[ll.unit_id] if ll.unit_id else None, remark=row.get("remark"),
+                              stock_location=(row.get("stockLocation") or None) if ll.is_item else None)
         db.session.add(rl)
         db.session.flush()
+        if ll.is_item:
+            if got:
+                item_loans.stock_move(item_loans.RECEIPT_SRC, rc.id, rl.id, rdate, ll, borrower,
+                                      rl.stock_location, got, user_id)
+                ll.qty_received = d(ll.qty_received) + got
+            ll.qty_disputed = d(ll.qty_disputed) + short
+            done += 1
+            continue
         units = [ll.unit_id] if ll.unit_id else None
         transit = Slot(lender, borrower, "IN_TRANSIT")
         if got:
@@ -324,6 +354,7 @@ def _confirm_loan_in(data, project, rdate, lines, user_id):
         done += 1
     if not done:
         raise AssetError("Enter a received or short quantity on at least one line")
+    _post_receipt(rc, user_id)
     refresh_status(loan)
     db.session.commit()
     return res("Receipt confirmed", {"id": rc.id, "receiptNo": rc.receipt_no, "loanStatus": loan.status}, 200)
@@ -355,9 +386,17 @@ def _confirm_return_in(data, project, rdate, lines, user_id):
             raise AssetError(f"Only {open_:g} still to confirm on this line")
         ll = lock_line(line.loan_line_id)
         rl = AssetReceiptLine(receipt_id=rc.id, return_line_id=line.id, loan_line_id=ll.id, qty_received=got,
-                              unit_ids=[line.unit_id] if line.unit_id else None, remark=row.get("remark"))
+                              unit_ids=[line.unit_id] if line.unit_id else None, remark=row.get("remark"),
+                              stock_location=(row.get("stockLocation") or ll.stock_location) if ll.is_item else None)
         db.session.add(rl)
         db.session.flush()
+        if ll.is_item:
+            item_loans.stock_move(item_loans.RECEIPT_SRC, rc.id, rl.id, rdate, ll, lender, rl.stock_location,
+                                  got, user_id)
+            line.qty_received = d(line.qty_received) + got
+            ll.qty_returned = d(ll.qty_returned) + got
+            done += 1
+            continue
         move(line.batch, got, txn_type="RETURN_RECEIPT", ref_type="ASSET_RECEIPT", ref_id=rc.id, ref_line_id=rl.id,
              ref_no=rc.receipt_no, src=Slot(lender, lender, "IN_TRANSIT"),
              dst=Slot(lender, lender, "DAMAGED" if line.damaged else "AVAILABLE"),
@@ -368,6 +407,7 @@ def _confirm_return_in(data, project, rdate, lines, user_id):
         done += 1
     if not done:
         raise AssetError("Enter a received quantity on at least one line")
+    _post_receipt(rc, user_id)
     refresh_status(loan)
     db.session.commit()
     return res("Return received", {"id": rc.id, "receiptNo": rc.receipt_no, "loanStatus": loan.status}, 200)
@@ -403,6 +443,22 @@ def resolve_dispute(loan_id, data, user_id):
                           unit_ids=[ll.unit_id] if ll.unit_id else None, remark=f"{action}: {remark}")
     db.session.add(rl)
     db.session.flush()
+    if ll.is_item:
+        # RECEIVED → into B's stock; BACK_TO_STOCK → back into A's; LOST → no stock (cost stays with A)
+        if action == "RECEIVED":
+            rl.stock_location = data.get("stockLocation") or None
+            item_loans.stock_move(item_loans.RECEIPT_SRC, rc.id, rl.id, rc.receipt_date, ll, b,
+                                  rl.stock_location, qty, user_id)
+        elif action == "BACK_TO_STOCK":
+            rl.stock_location = ll.stock_location
+            item_loans.stock_move(item_loans.RECEIPT_SRC, rc.id, rl.id, rc.receipt_date, ll, a,
+                                  rl.stock_location, qty, user_id)
+        ll.qty_disputed = d(ll.qty_disputed) - qty
+        setattr(ll, counter, d(getattr(ll, counter)) + qty)
+        _post_receipt(rc, user_id)
+        refresh_status(loan)
+        db.session.commit()
+        return res("Dispute resolved", {"loanStatus": loan.status, "receiptNo": rc.receipt_no}, 200)
     move(ll.batch, qty, txn_type=txn, ref_type="ASSET_RECEIPT", ref_id=rc.id, ref_line_id=rl.id,
          ref_no=rc.receipt_no, src=Slot(a, b, "IN_TRANSIT"), dst=dst_of(a, b),
          unit_ids=[ll.unit_id] if ll.unit_id else None, user_id=user_id, approved_by=user_id,
@@ -430,6 +486,22 @@ def reverse_receipt(receipt_id, data, user_id):
     rows = AssetLedger.query.filter_by(ref_type="ASSET_RECEIPT", ref_id=rc.id,
                                        is_reversal=False, is_reversed=False).all()
     reverse_rows(rows, user_id, remark)
+    # item lines: the stock that came in must still be there; then undo stock + journal
+    item_lines = [(rl, AssetLoanLine.query.get(rl.loan_line_id)) for rl in rc.lines if rl.loan_line_id]
+    item_lines = [(rl, ll) for rl, ll in item_lines if ll.is_item]
+    if item_lines:
+        checks = []
+        for rl, ll in item_lines:
+            action = (rl.remark or "").split(":", 1)[0] if rc.kind == "DISPUTE" else None
+            if rc.kind == "LOAN_IN" or action == "RECEIVED":
+                where = loan.borrower_project_code          # it went into B's stock
+            elif rc.kind == "RETURN_IN" or action == "BACK_TO_STOCK":
+                where = loan.lender_project_code            # it went into A's stock
+            else:
+                continue                                    # LOST: no stock moved
+            checks.append((ll, where, rl.stock_location, d(rl.qty_received)))
+        item_loans.reverse_stock(item_loans.RECEIPT_SRC, rc.id, checks, user_id)
+        item_loans.reverse_post(item_loans.RECEIPT_SRC, rc.id, user_id, remark)
     for rl in rc.lines:
         ll = lock_line(rl.loan_line_id) if rl.loan_line_id else None
         if rc.kind == "LOAN_IN":
@@ -455,6 +527,14 @@ def reverse_receipt(receipt_id, data, user_id):
 # ── pending inbox ───────────────────────────────────────────────────────────
 
 def _line_label(ll_or_line):
+    ll = getattr(ll_or_line, "loan_line", None) or ll_or_line
+    if getattr(ll, "is_item", False):
+        it = ll.item
+        return {"assetCode": None, "assetName": None, "batchId": None, "batchNo": None, "unitId": None,
+                "unitTag": None, "serialNo": None, "isItem": True, "itemId": ll.item_id,
+                "itemCode": ll.item_code, "itemName": it.item_name if it else None,
+                "unit": it.unit.unit_name if it and it.unit else None,
+                "stockLocation": ll.stock_location}
     b, u = ll_or_line.batch, ll_or_line.unit
     asset = Asset.query.filter_by(asset_code=b.asset_code).first() if b else None
     return {
@@ -485,7 +565,9 @@ def pending_receipt_items(project):
             "kind": "LOAN_IN", "loanId": loan.id, "loanNo": loan.loan_no, "docId": loan.gin_id,
             "docNo": f"GIN {loan.gin.gin_no}" if loan.gin else None, "fromProject": loan.lender_project_code,
             "date": iso(loan.issue_date), "expectedReturnDate": iso(loan.expected_return_date),
-            "lines": [{"lineId": ll.id, **_line_label(ll), "qtyPending": f(undisputed_transit(ll))} for ll in lines],
+            "lines": [{"lineId": ll.id, **_line_label(ll), "qtyPending": f(undisputed_transit(ll)),
+                       **({"locations": item_loans.locations(ll.item_id, project)} if ll.is_item else {})}
+                      for ll in lines],
         })
     rets = (AssetLoanReturn.query.filter(AssetLoanReturn.lender_project_code == project,
                                          AssetLoanReturn.workflow_status == "Approved")
@@ -510,6 +592,7 @@ def receipt_out(rc):
         "receiptDate": iso(rc.receipt_date), "remarks": rc.remarks, "isReversed": bool(rc.is_reversed),
         "confirmedBy": rc.confirmer.username if rc.confirmer else None, "createdAt": ts(rc.created_at),
         "lines": [{"id": x.id, "loanLineId": x.loan_line_id, "returnLineId": x.return_line_id,
-                   "qtyReceived": f(x.qty_received), "qtyShort": f(x.qty_short), "remark": x.remark}
+                   "qtyReceived": f(x.qty_received), "qtyShort": f(x.qty_short), "remark": x.remark,
+                   "stockLocation": x.stock_location}
                   for x in rc.lines],
     }

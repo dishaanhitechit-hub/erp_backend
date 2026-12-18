@@ -57,6 +57,9 @@ def _apply(inc, data):
     ll = AssetLoanLine.query.get(int(data.get("loanLineId") or inc.loan_line_id or 0))
     if not ll or ll.loan_id != inc.loan_id:
         raise AssetError("Pick a line of this loan")
+    if ll.is_item:
+        raise AssetError(f"{ll.item_code} is an item loan — it is repaid in kind with a Loan Return "
+                         f"(damaged or used up material is replaced from new stock)")
     qty = Decimal(1) if ll.unit_id else parse_qty(data.get("qty"), "qty")
     remarks = (data.get("remarks") or "").strip()
     if not remarks:
