@@ -39,7 +39,7 @@ def workbench_context():
     return get_workbench_context(g.current_user["id"])
 
 
-# GET /traceability/workbench/search?q=&type=&projectCode=
+# GET /traceability/workbench/search?q=&type=&projectCode=&beforeId=
 @traceability_bp.route("/workbench/search", methods=["GET"])
 @login_required
 def workbench_search():
@@ -48,6 +48,7 @@ def workbench_search():
         request.args.get("q"),
         request.args.get("type"),
         request.args.get("projectCode"),
+        request.args.get("beforeId", type=int),
     )
 
 

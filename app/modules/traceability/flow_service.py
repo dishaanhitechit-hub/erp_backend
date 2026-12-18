@@ -49,10 +49,17 @@ from app.models.saleBill import SaleBillMaster, SaleBillSource
 from app.models.saleReceipt import SaleReceiptMaster
 from app.models.saleReceiptBilling import SaleReceiptBillingMaster
 from app.models.billingMaster import BillingMaster
+from app.models.accounting import AccountingLedger
+from app.models.debitNote import DebitNoteMaster
+from app.models.creditNote import CreditNoteMaster
+from app.models.paymentRequest import PaymentRequestMaster
+from app.models.advanceAdjustment import AdvanceAdjustmentMaster
+from app.models.uncertainAllocation import UncertainAllocationMaster, UncertainAllocationLine
 
 from app.modules.traceability.access import TraceAccess
 from app.modules.traceability.registry import (
     DOC_TYPES, LINE_TYPES, LINE_LINKS, HEADER_LINKS, STAGES, STAGE_INDEX, doc_projects,
+    EXT_TYPES, EXT_HEADER_LINKS, EXT_ASSOC_LINKS, EXT_REF_LINKS,
 )
 
 MAX_DOCS = 400
@@ -157,6 +164,55 @@ class FlowGraph:
             rows = self.load_lines_by(lt, LINE_TYPES[lt]["header"], ids)
             self.add_line_rows(lt, rows, new_lines, new_docs)
 
+    # ── documents added later: generic walk over their links ────────
+    def _walk_ext(self, frontier, nd, down):
+        """Follow every link that involves a later-added document type, from the
+        documents in `frontier`. down=True: parent → children; False: child → parents.
+        The hand-written rules above (approved-only BRB etc.) are left untouched."""
+        def have(dt):
+            return {i for i in (frontier.get(dt) or set()) if i in self.docs[dt]}
+
+        for child, fk, parent, _kind, _m in EXT_HEADER_LINKS:
+            if down:
+                pids = have(parent)
+                if not pids:
+                    continue
+                model = DOC_TYPES[child]["model"]
+                q = model.query.with_entities(model.id).filter(getattr(model, fk).in_(list(pids)))
+                rf = DOC_TYPES[child].get("row_filter")
+                if rf is not None:
+                    q = q.filter(rf(model))
+                nd[child] |= self.add_docs(child, {r[0] for r in q.limit(MAX_DOCS).all()})
+            else:
+                cids = have(child)
+                if cids:
+                    nd[parent] |= self.add_docs(parent, {getattr(self.docs[child][c], fk, None) for c in cids})
+
+        for model, child, cfk, parent, pfk, _m in EXT_ASSOC_LINKS:
+            src, dst, sfk, dfk = (parent, child, pfk, cfk) if down else (child, parent, cfk, pfk)
+            ids = have(src)
+            if ids:
+                # only the two link columns are read: register rows can be many
+                rows = (model.query.with_entities(getattr(model, dfk))
+                        .filter(getattr(model, sfk).in_(list(ids))).distinct().limit(MAX_DOCS).all())
+                nd[dst] |= self.add_docs(dst, {r[0] for r in rows if r[0] is not None})
+
+        for child, tcol, icol, mapping, _m in EXT_REF_LINKS:
+            if down:
+                model = DOC_TYPES[child]["model"]
+                for tval, parent in mapping.items():
+                    pids = have(parent)
+                    if pids:
+                        q = model.query.with_entities(model.id).filter(
+                            getattr(model, tcol) == tval, getattr(model, icol).in_(list(pids)))
+                        nd[child] |= self.add_docs(child, {r[0] for r in q.limit(MAX_DOCS).all()})
+            else:
+                for c in have(child):
+                    row = self.docs[child][c]
+                    parent = mapping.get(getattr(row, tcol, None))
+                    if parent:
+                        nd[parent] |= self.add_docs(parent, {getattr(row, icol, None)})
+
     # ── downward ────────────────────────────────────────────────
     def expand_down(self, lines, docs, complete_mode=False):
         while any(lines.values()) or any(docs.values()):
@@ -245,6 +301,7 @@ class FlowGraph:
                     if i in self.docs["SALE_RECEIPT_BILLING"]
                     and self.docs["SALE_RECEIPT_BILLING"][i].receipt_id})
 
+            self._walk_ext(docs, nd, down=True)
             lines, docs = nl, nd
 
     # ── upward ──────────────────────────────────────────────────
@@ -346,6 +403,7 @@ class FlowGraph:
             if og_so_ids:
                 nd["OG_SALE_ORDER"] |= self.add_docs("OG_SALE_ORDER", og_so_ids)
 
+            self._walk_ext(docs, nd, down=False)
             lines, docs = nl, nd
 
 
@@ -506,6 +564,20 @@ def _build_edges(graph):
         has_cert_parent = cert and cert in graph.docs["CERTIFIED_BILL"]
         if not has_cert_parent and og and og in graph.docs["OG_SALE_ORDER"]:
             edge("OG_SALE_ORDER", og, "SALE_RECEIPT_BILLING", rid, "HEADER", "Receipt")
+
+    # later documents: bridge-table links (Logistics Bill ↔ Delivery Challan)
+    for model, child, cfk, parent, pfk, meaning in EXT_ASSOC_LINKS:
+        cids, pids = set(graph.docs[child]), set(graph.docs[parent])
+        if cids and pids:
+            for r in model.query.filter(getattr(model, cfk).in_(cids), getattr(model, pfk).in_(pids)).all():
+                edge(parent, getattr(r, pfk), child, getattr(r, cfk), "ASSOC", meaning)
+    # later documents: a journal that adjusts a bill named by type + id
+    for child, tcol, icol, mapping, meaning in EXT_REF_LINKS:
+        for cid, row in graph.docs[child].items():
+            parent = mapping.get(getattr(row, tcol, None))
+            pid = getattr(row, icol, None)
+            if parent and pid in graph.docs[parent]:
+                edge(parent, pid, child, cid, "HEADER", meaning)
 
     out = []
     for e in edges.values():
@@ -778,6 +850,37 @@ def _financials(graph, visible):
         if _live(pb.workflow_status):
             pb_count[pb.brr_id] += 1
 
+    # Debit notes raised against the BRR, and advances paid through Payment Requests
+    # on it (approved Bill Payments) and how much of them is already adjusted.
+    dn = defaultdict(lambda: ZERO)
+    adv_paid, adv_adj = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    if brr_ids:
+        for brr_id, status, total in (db.session.query(DebitNoteMaster.brr_id, DebitNoteMaster.workflow_status,
+                                                       func.sum(DebitNoteMaster.total_amount))
+                                      .filter(DebitNoteMaster.brr_id.in_(brr_ids))
+                                      .group_by(DebitNoteMaster.brr_id, DebitNoteMaster.workflow_status).all()):
+            if _live(status):
+                dn[brr_id] += _d(total)
+        prs = PaymentRequestMaster.query.filter(PaymentRequestMaster.brr_id.in_(brr_ids)).all()
+        pr_brr = {p.id: p.brr_id for p in prs if _live(p.workflow_status)}
+        if pr_brr:
+            for pr_id, status, total in (db.session.query(BillPaymentReceiptMaster.payment_request_id,
+                                                          BillPaymentReceiptMaster.workflow_status,
+                                                          func.sum(BillPaymentReceiptMaster.total_invoice_amount))
+                                         .filter(BillPaymentReceiptMaster.payment_request_id.in_(list(pr_brr)))
+                                         .group_by(BillPaymentReceiptMaster.payment_request_id,
+                                                   BillPaymentReceiptMaster.workflow_status).all()):
+                if status == APPROVED:
+                    adv_paid[pr_brr[pr_id]] += _d(total)
+            for pr_id, status, total in (db.session.query(AdvanceAdjustmentMaster.payment_request_id,
+                                                          AdvanceAdjustmentMaster.workflow_status,
+                                                          func.sum(AdvanceAdjustmentMaster.amount))
+                                         .filter(AdvanceAdjustmentMaster.payment_request_id.in_(list(pr_brr)))
+                                         .group_by(AdvanceAdjustmentMaster.payment_request_id,
+                                                   AdvanceAdjustmentMaster.workflow_status).all()):
+                if status == APPROVED:
+                    adv_adj[pr_brr[pr_id]] += _d(total)
+
     brr_rows = []
     for i in brr_ids:
         b = graph.docs["BRR"][i]
@@ -788,6 +891,9 @@ def _financials(graph, visible):
             "reconciled": _a(brb_tot[i]["billed"]), "reconciledApproved": _a(brb_tot[i]["approved"]),
             "unreconciled": _a(_d(b.total_amount) - brb_tot[i]["billed"]),
             "booked": _a(pb_tot[i]), "purchaseBillCount": pb_count[i],
+            "debitNotes": _a(dn[i]),
+            "advancePaid": _a(adv_paid[i]), "advanceAdjusted": _a(adv_adj[i]),
+            "advanceUnadjusted": _a(max(adv_paid[i] - adv_adj[i], ZERO)),
         })
 
     pb_rows = []
@@ -812,7 +918,12 @@ def _financials(graph, visible):
         "paid": _a(sum((_d(r["paid"]) for r in pb_rows), ZERO)),
         "inProcess": _a(sum((_d(r["inProcess"]) for r in pb_rows), ZERO)),
         "outstanding": _a(sum((_d(r["outstanding"]) for r in pb_rows if r["outstanding"] is not None), ZERO)),
+        "debitNotes": _a(sum((_d(r["debitNotes"]) for r in brr_rows), ZERO)),
+        "advancePaid": _a(sum((_d(r["advancePaid"]) for r in brr_rows), ZERO)),
+        "advanceUnadjusted": _a(sum((_d(r["advanceUnadjusted"]) for r in brr_rows), ZERO)),
     }
+    # what the vendor is still owed once debit notes are set off
+    totals["netPayable"] = _a(max(_d(totals["outstanding"]) - _d(totals["debitNotes"]), ZERO))
     return {"brrs": brr_rows, "purchaseBills": pb_rows, "totals": totals}
 
 
@@ -850,6 +961,47 @@ def _sales_financials(graph, visible):
         elif _live(status):
             received[og_id]["inProcess"] += _d(total)
 
+    # Claimed / certified per order (billing_master by mode). A certified bill with no
+    # order of its own takes the order of the claim it certifies.
+    claimed, certified = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    bills = BillingMaster.query.filter(BillingMaster.og_sale_order_id.in_(og_so_ids)).all()
+    claim_og = {b.id: b.og_sale_order_id for b in bills if b.mode == "sale_claim_bill"}
+    certs = [b for b in bills if b.mode == "sale_certified_bill"]
+    if claim_og:
+        certs += [c for c in BillingMaster.query.filter(
+            BillingMaster.mode == "sale_certified_bill", BillingMaster.og_sale_order_id.is_(None),
+            BillingMaster.claim_bill_id.in_(list(claim_og))).all()]
+    for b in bills:
+        if b.mode == "sale_claim_bill" and _live(b.workflow_status):
+            claimed[b.og_sale_order_id] += _d(b.total_claim)
+    for c in certs:
+        og = c.og_sale_order_id or claim_og.get(c.claim_bill_id)
+        if og and _live(c.workflow_status):
+            certified[og] += _d(c.total_claim)
+
+    # Uncertified statement: amount still held back (claim − certified) per order
+    held = defaultdict(lambda: ZERO)
+    for og, claim, cert in (db.session.query(UncertainAllocationLine.og_sale_order_id,
+                                             func.sum(UncertainAllocationLine.claim_amount),
+                                             func.sum(UncertainAllocationLine.certified_amount))
+                            .join(UncertainAllocationMaster, UncertainAllocationMaster.id == UncertainAllocationLine.ua_id)
+                            .filter(UncertainAllocationLine.og_sale_order_id.in_(og_so_ids),
+                                    UncertainAllocationMaster.workflow_status.notin_((REJECTED, "Cancelled")))
+                            .group_by(UncertainAllocationLine.og_sale_order_id).all()):
+        held[og] += max(_d(claim) - _d(cert), ZERO)
+
+    # Credit notes on this order's invoices reduce what the client owes
+    credit, credit_appr = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    for og, status, total in (db.session.query(SaleBillMaster.sale_order_id, CreditNoteMaster.workflow_status,
+                                               func.sum(CreditNoteMaster.total_amount))
+                              .join(SaleBillMaster, SaleBillMaster.id == CreditNoteMaster.sale_bill_id)
+                              .filter(SaleBillMaster.sale_order_id.in_(og_so_ids))
+                              .group_by(SaleBillMaster.sale_order_id, CreditNoteMaster.workflow_status).all()):
+        if _live(status):
+            credit[og] += _d(total)
+        if status == APPROVED:
+            credit_appr[og] += _d(total)
+
     rows = []
     for i in og_so_ids:
         o = graph.docs["OG_SALE_ORDER"][i]
@@ -864,24 +1016,73 @@ def _sales_financials(graph, visible):
             "date": _date(o.og_sale_order_date),
             "status": o.workflow_status,
             "orderAmount": _a(total),
+            "claimed": _a(claimed[i]),
+            "certified": _a(certified[i]),
+            "uncertifiedHeld": _a(held[i]),
+            "creditNotes": _a(credit[i]),
             "invoiced": _a(inv["invoiced"]),
             "invoicedApproved": _a(inv_approved),
             "received": _a(rec["received"]),
             "receivedApproved": _a(rec_approved),
             "inProcess": _a(rec["inProcess"]),
-            "outstanding": _a(max(inv_approved - rec_approved, ZERO))
+            # receivable: approved invoices − approved credit notes − approved receipts
+            "outstanding": _a(max(inv_approved - credit_appr[i] - rec_approved, ZERO))
                 if inv_approved > 0 else None,
         })
 
     live = [r for r in rows if _live(r["status"])]
     totals = {
         "orderAmount": _a(sum((_d(r["orderAmount"]) for r in live), ZERO)),
+        "claimed": _a(sum((_d(r["claimed"]) for r in live), ZERO)),
+        "certified": _a(sum((_d(r["certified"]) for r in live), ZERO)),
+        "uncertifiedHeld": _a(sum((_d(r["uncertifiedHeld"]) for r in live), ZERO)),
+        "creditNotes": _a(sum((_d(r["creditNotes"]) for r in live), ZERO)),
         "invoiced": _a(sum((_d(r["invoiced"]) for r in live), ZERO)),
         "received": _a(sum((_d(r["received"]) for r in live), ZERO)),
         "outstanding": _a(sum((_d(r["outstanding"]) for r in rows
                                if r["outstanding"] is not None), ZERO)),
     }
     return {"ogSaleOrders": rows, "totals": totals}
+
+
+# Which accounting-ledger source types each document posts under
+# (app/modules/finance/accounting/*posting_rules.py).
+POST_SOURCES = {
+    "GRN": ("grn",), "GIN": ("gin",), "PURCHASE_BILL": ("purchase_bill",),
+    "BILL_PAYMENT": ("bill_payment",), "SALE_BILL": ("sale_bill",),
+    "SALE_RECEIPT_BILLING": ("sale_receipt_billing",), "CONTRA_ENTRY": ("contra_entry",),
+    "PETTY_CASH_VOUCHER": ("petty_cash_docket", "petty_cash_docket_voucher"),
+    "JOURNAL_ENTRY": ("journal_entry",), "DEBIT_NOTE": ("debit_note",),
+    "CREDIT_NOTE": ("credit_note",), "ADVANCE_ADJUSTMENT": ("advance_adjustment",),
+}
+
+
+def _postings(graph, nodes, visible):
+    """Accounting vouchers each document in the flow posted. One query per document
+    type present (accounting_ledger has a unique index on source_type + source_id).
+    Adds node["postings"] = [{voucherNo, date, amount, reversal, reversed}]."""
+    by_key = {n["key"]: n for n in nodes}
+    for dt, sources in POST_SOURCES.items():
+        ids = [i for i in graph.docs.get(dt, {}) if _key(dt, i) in visible]
+        if not ids:
+            continue
+        rows = (AccountingLedger.query
+                .with_entities(AccountingLedger.source_id, AccountingLedger.voucher_no,
+                               AccountingLedger.posting_date, AccountingLedger.total_debit,
+                               AccountingLedger.is_reversal, AccountingLedger.is_reversed)
+                .filter(AccountingLedger.source_type.in_(sources), AccountingLedger.source_id.in_(ids))
+                .order_by(AccountingLedger.posting_date, AccountingLedger.id).all())
+        for sid, vno, pdate, debit, is_rev, is_reversed in rows:
+            n = by_key.get(_key(dt, sid))
+            if n is not None:
+                n.setdefault("postings", []).append({
+                    "voucherNo": vno, "date": _date(pdate), "amount": _a(debit),
+                    "reversal": bool(is_rev), "reversed": bool(is_reversed)})
+    for n in nodes:
+        if n.get("docType") in POST_SOURCES and not n.get("restricted"):
+            n.setdefault("postings", [])
+            # posted = an original voucher that has not been reversed
+            n["posted"] = any(not p["reversal"] and not p["reversed"] for p in n["postings"])
 
 
 def _fq(v):
@@ -947,6 +1148,12 @@ def _exceptions(graph, recon, fin, sales_fin, nodes, visible):
         if b["purchaseBillCount"] > 1:
             add("MULTIPLE_PURCHASE_BILLS", "warning", f"{b['brrNo']} has {b['purchaseBillCount']} active Purchase "
                 "Bills. Check it is not booked twice.", k)
+        if b.get("advanceUnadjusted", 0) > 0.01:
+            add("ADVANCE_UNADJUSTED", "warning", f"{b['brrNo']}: advance of {_fa(b['advanceUnadjusted'])} paid "
+                "through a Payment Request is not yet adjusted against a bill.", k)
+        if b.get("debitNotes", 0) > 0.01:
+            add("DEBIT_NOTE", "info", f"{b['brrNo']}: debit notes of {_fa(b['debitNotes'])} reduce what is owed "
+                "to the vendor.", k)
         if b["purchaseBillCount"] and b["reconciledApproved"] and abs(b["booked"] - b["reconciledApproved"]) > 1:
             add("BOOKED_VS_BILLED", "info", f"{b['brrNo']}: booked {_fa(b['booked'])} vs approved BRB billing "
                 f"{_fa(b['reconciledApproved'])} (difference may be discount / round-off / edits).", k)
@@ -969,10 +1176,25 @@ def _exceptions(graph, recon, fin, sales_fin, nodes, visible):
         if o["invoiced"] == 0 and o["status"] == APPROVED:
             add("SALE_NOT_INVOICED", "info",
                 f"{o['erpDocNo']}: approved OG Sale Order has no Sales Invoice yet.", k)
+        if o["orderAmount"] > 0 and o["claimed"] > o["orderAmount"] + 0.01:
+            add("OVER_CLAIMED", "error", f"{o['erpDocNo']}: claimed {_fa(o['claimed'])} exceeds the order value "
+                f"{_fa(o['orderAmount'])} (check amendments).", k)
+        if o["claimed"] - o["certified"] > 0.01:
+            add("CLAIM_NOT_CERTIFIED", "warning", f"{o['erpDocNo']}: {_fa(o['claimed'] - o['certified'])} claimed "
+                "but not yet certified by the client.", k)
+        if o["certified"] - o["invoiced"] > 0.01:
+            add("CERTIFIED_NOT_INVOICED", "warning", f"{o['erpDocNo']}: {_fa(o['certified'] - o['invoiced'])} "
+                "certified but not yet invoiced.", k)
+        if o.get("uncertifiedHeld", 0) > 0.01:
+            add("UNCERTIFIED_HELD", "info", f"{o['erpDocNo']}: {_fa(o['uncertifiedHeld'])} held back on the "
+                "uncertified statement.", k)
 
     for n in nodes:
         if n["restricted"]:
             continue
+        if n.get("docType") in POST_SOURCES and n["status"] == APPROVED and not n.get("posted"):
+            add("NOT_POSTED", "warning", f"{n['typeLabel']} {n['docNo']} is approved but has no accounting "
+                "voucher (not posted to the ledger).", n["key"])
         if n["status"] == REJECTED:
             add("REJECTED", "info", f"{n['typeLabel']} {n['docNo']} was rejected; excluded from quantities "
                 "and amounts.", n["key"])
@@ -1025,6 +1247,7 @@ def get_document_flow(user_id, start_type, start_id, mode="LINEAGE"):
         recon = _reconciliation(graph, items, visible)
         fin = _financials(graph, visible)
         sales_fin = _sales_financials(graph, visible)
+        _postings(graph, nodes, visible)
         exceptions = _exceptions(graph, recon, fin, sales_fin, nodes, visible)
 
         start_item = None
