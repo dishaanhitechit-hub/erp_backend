@@ -25,7 +25,26 @@ TXN_LABEL = {
 }
 
 
+def _unit_of(x):
+    """Assets count in Nos; items in their own unit (BAG, KG…) — never added together."""
+    if not x.is_item:
+        return "Nos"
+    u = x.item.unit if x.item else None
+    return (u.short_name or u.unit_name) if u else "Qty"
+
+
 def _totals(lines):
+    lines = list(lines)
+    t = _sum(lines)
+    groups = {}
+    for x in lines:
+        groups.setdefault(_unit_of(x), []).append(x)
+    # one entry per unit; the UI shows "2 Nos + 30 BAG" instead of one mixed sum
+    t["byUnit"] = [{"unit": u, **_sum(g)} for u, g in groups.items()] if len(groups) > 1 else []
+    return t
+
+
+def _sum(lines):
     z = Decimal(0)
     t = {k: z for k in ("issued", "received", "disputed", "returned", "lost", "cancelled", "transitLost")}
     for x in lines:

@@ -489,10 +489,17 @@ def get_indent_pending_qty_list(
 
         result=[]
 
+        from flask import current_app
         from app.models.asset import Asset as AssetModel
 
+        # Toggle (config PO_SHOW_ASSET_INDENT_ITEMS): when on, a non-asset PO also lists
+        # the fixed-asset indent lines. Asset-only POs still list asset lines only.
+        show_assets_too = bool(current_app.config.get("PO_SHOW_ASSET_INDENT_ITEMS", False))
+        include_normal = not asset_only
+        include_assets = asset_only or show_assets_too
+
         # ── normal items ──────────────────────────────────────────
-        if not asset_only:
+        if include_normal:
             normal_rows = (
                 db.session.query(
                     IndentMaster.indent_no,
@@ -548,7 +555,7 @@ def get_indent_pending_qty_list(
                 })
 
         # ── asset items ───────────────────────────────────────────
-        if asset_only:
+        if include_assets:
             asset_rows = (
                 db.session.query(
                     IndentMaster.indent_no,

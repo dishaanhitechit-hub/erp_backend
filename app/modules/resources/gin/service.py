@@ -96,6 +96,27 @@ def _stock_qty(order_item_id):
     return _total_received_qty(order_item_id) - _pre_issued_qty(order_item_id)
 
 
+def _line_stock_qty(gin, gi):
+    """Stock a saved GIN line can draw on, for the edit / view screen:
+    PO lines  — GRN received − issued on live GINs, this line's own qty added back;
+    stock lines — balance at the line's store location, plus whatever this line has
+    already taken out of the stock ledger (so an approved GIN still reads right)."""
+    if gi.is_asset:
+        return None
+    own = Decimal(str(gi.issue_qty or 0))
+    if gi.order_item_id:
+        live = gin.workflow_status not in ("Rejected", "Cancelled")
+        return _stock_qty(gi.order_item_id) + (own if live else Decimal("0"))
+    if not gi.item_id:
+        return None
+    from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
+    bal = get_stock_balance(gi.item_id, gin.project_code, gi.stock_location or None)[0]
+    taken = (db.session.query(func.coalesce(func.sum(StockLedger.quantity), 0))
+             .filter(StockLedger.source_type == "gin", StockLedger.source_id == gin.id,
+                     StockLedger.source_line_id == gi.id).scalar())
+    return Decimal(str(bal or 0)) - Decimal(str(taken or 0))
+
+
 def _gin_asset_header(gin):
     from app.modules.asset_management.gin_assets import gin_extras
     return gin_extras(gin)
@@ -685,6 +706,7 @@ def get_gin_details(gin_id):
                 "itemUnit": unit_name,
                 "note": oi.custom_note if oi else None,
                 "issueQty": float(gi.issue_qty or 0),
+                "stockQty": (lambda q: float(q) if q is not None else None)(_line_stock_qty(gin, gi)),
                 "rate": rate,
                 "amount": amount,
                 "stockLocation": gi.stock_location,

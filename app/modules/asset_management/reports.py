@@ -200,6 +200,9 @@ def outstanding_rows(project=None, today=None):
                       - d(x.qty_lost)) * (d(x.rate) if x.is_item else cost.get(x.batch_id, Z))
                      for x in loan.lines), Z)
         days, bucket = _age(loan.expected_return_date, today)
+        # mixed units (assets in Nos + items in BAG…) are shown per unit, never as one sum
+        qty_text = " + ".join(f"{d(u['outstanding']) + d(u['inTransit']):g} {u['unit']}"
+                              for u in t["byUnit"] if d(u["outstanding"]) + d(u["inTransit"]) > 0) or None
         for side, mine, other in (("LENT", loan.lender_project_code, loan.borrower_project_code),
                                   ("BORROWED", loan.borrower_project_code, loan.lender_project_code)):
             if project and mine != project:
@@ -207,7 +210,7 @@ def outstanding_rows(project=None, today=None):
             rows.append({
                 "kind": f"LOAN_{side}", "id": loan.id, "docNo": loan.loan_no, "projectCode": mine,
                 "counterparty": other, "assets": _label(loan.lines),
-                "since": iso(loan.issue_date), "due": iso(loan.expected_return_date), "qty": f(out_qty),
+                "since": iso(loan.issue_date), "due": iso(loan.expected_return_date), "qty": f(out_qty), "qtyText": qty_text,
                 "value": f(value.quantize(Decimal("0.01"))), "daysOverdue": days, "ageing": bucket,
                 "status": loan.status,
             })

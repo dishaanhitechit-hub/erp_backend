@@ -45,7 +45,7 @@ def collect(project=None, today=None):
     for r in outstanding_rows(project, today):
         if not r["daysOverdue"]:
             continue
-        q = f"{r['qty']:g}"
+        q = r.get("qtyText") or f"{r['qty']:g}"
         if r["kind"] == "CUSTODY":
             text = f"{r['docNo']}: {q} × {r['assets']} with {r['counterparty']}, due {r['due']}"
         elif r["kind"] == "LOAN_LENT":
