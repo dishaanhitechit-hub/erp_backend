@@ -69,3 +69,16 @@ def api_arrange():
 @jwt_required()
 def api_remove(node_id):
     return svc.remove_node(node_id, get_jwt_identity())
+
+
+@org_bp.route("/people", methods=["GET"])
+@jwt_required()
+def api_people():
+    return svc.list_people(request.args.get("projectCode"), get_jwt_identity())
+
+
+@org_bp.route("/designations", methods=["POST", "PUT", "DELETE"])
+@jwt_required()
+def api_designations():
+    change = {"POST": svc.add_designation, "PUT": svc.update_designation, "DELETE": svc.delete_designation}
+    return change[request.method](_body(), get_jwt_identity())
