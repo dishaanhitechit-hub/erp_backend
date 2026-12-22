@@ -96,7 +96,8 @@ def _tree(project, user_id):
         "projectCode": project.project_code, "projectName": project.project_name,
         "canEdit": has_perm(user_id, project.id, PAGE, "EDIT"),
         # inSettings False: the designation was removed from Role & Designation after it was placed
-        "nodes": [{"id": n.id, "parentId": n.parent_id, "inSettings": n.role_key in roles, **role(n.role_key)}
+        "nodes": [{"id": n.id, "parentId": n.parent_id, "inSettings": n.role_key in roles,
+                   "dx": n.offset_x, "dy": n.offset_y, **role(n.role_key)}
                   for n in nodes],
         "unplaced": unplaced,
     }
@@ -163,6 +164,8 @@ def add_node(data, user_id):
         raise MisError("This designation is already in the structure", 409)
     if placement == "parent":
         ref.parent_id, ref.updated_by = node.id, user_id
+        # the new card takes over the place, the branch stays where it was put
+        node.offset_x, node.offset_y, ref.offset_x, ref.offset_y = ref.offset_x, ref.offset_y, 0, 0
     db.session.commit()
     return res("Position added", _tree(project, user_id), 201)
 
@@ -183,8 +186,36 @@ def move_node(node_id, data, user_id):
     if parent_id != node.parent_id:
         node.sort_order = _next_order(project.id, parent_id)
         node.parent_id, node.updated_by = parent_id, user_id
+        node.offset_x = node.offset_y = 0                  # goes to its place under the new senior
         db.session.commit()
     return res("Reporting line changed", _tree(project, user_id))
+
+
+MAX_OFFSET = 20000
+
+
+@api
+def place_node(node_id, data, user_id):
+    """{ dx, dy } — card dragged on the canvas. Changes no reporting line."""
+    user_id = uid(user_id)
+    n = OrgNode.query.get(node_id)
+    if not n:
+        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
+    _allowed(Project.query.get(n.project_id), user_id, "EDIT")
+    dx, dy = (parse_int(data.get(k), k, minimum=-MAX_OFFSET, allow_none=False) for k in ("dx", "dy"))
+    n.offset_x, n.offset_y = min(dx, MAX_OFFSET), min(dy, MAX_OFFSET)
+    db.session.commit()
+    return res("Saved", {"id": n.id, "dx": n.offset_x, "dy": n.offset_y})
+
+
+@api
+def auto_arrange(data, user_id):
+    """{ projectCode } — every card back to its automatic place."""
+    user_id = uid(user_id)
+    project = _project(data.get("projectCode"), user_id, "EDIT")
+    OrgNode.query.filter_by(project_id=project.id).update({"offset_x": 0, "offset_y": 0})
+    db.session.commit()
+    return res("Structure arranged", _tree(project, user_id))
 
 
 @api
@@ -195,6 +226,7 @@ def remove_node(node_id, user_id):
     project, node = _node_for_edit(node_id, user_id)
     for child in OrgNode.query.filter_by(parent_id=node.id).all():
         child.parent_id, child.updated_by = node.parent_id, user_id
+        child.offset_x = child.offset_y = 0
     db.session.flush()
     db.session.delete(node)
     db.session.commit()

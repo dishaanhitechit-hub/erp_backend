@@ -1,7 +1,7 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
-from . import service as svc
+from . import daily, service as svc
 
 mis_task_bp = Blueprint("mis_task", __name__)
 
@@ -120,6 +120,41 @@ def api_work_hours():
 def api_work_hours_save():
     # mis_task_dashboard.EDIT or super admin
     return svc.save_work_hours(_body(), get_jwt_identity())
+
+
+# ── Daily Task Report ──
+@mis_task_bp.route("/daily-report", methods=["GET"])
+@jwt_required()
+def api_daily_report():
+    # ?date=YYYY-MM-DD (today) &userId=<id>|all (me) &open=1 (also my other open tasks, today only)
+    return daily.report(request.args, get_jwt_identity())
+
+
+@mis_task_bp.route("/daily-report", methods=["POST"])
+@jwt_required()
+def api_daily_add():
+    # a new task of my own + its first day record, in one go
+    return daily.add_row(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/daily-report/meta", methods=["GET"])
+@jwt_required()
+def api_daily_meta():
+    return daily.meta(get_jwt_identity())
+
+
+@mis_task_bp.route("/task-types", methods=["PUT"])
+@jwt_required()
+def api_task_types_save():
+    # { types: [{code, name}] } — mis_task_dashboard.EDIT or super admin
+    return daily.save_task_types(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/day-log", methods=["PUT"])
+@jwt_required()
+def api_day_log(task_id):
+    # { date, startTime?, endTime?, progress? } — own work only
+    return daily.save_row(task_id, _body(), get_jwt_identity())
 
 
 @mis_task_bp.route("/dashboard", methods=["GET"])

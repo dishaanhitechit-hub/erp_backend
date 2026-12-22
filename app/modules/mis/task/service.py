@@ -39,7 +39,7 @@ PERM_KEY = "self_task_all"
 DASH_KEY = wh.DASH_PERM
 ENTITY = "task"
 _EDITABLE = ("title", "description", "priority", "startDate", "startTime", "dueDate", "dueTime",
-             "estimatedHours", "tags", "handoverUserId")
+             "estimatedHours", "tags", "handoverUserId", "taskType", "jobQty", "jobUnit")
 LOCKED_MSG = "This task is Done and locked. Raise a reopen request to work on it again."
 
 
@@ -126,14 +126,19 @@ def _scope(user_id, action):
 
 def _covers(scope, task, tree_grants=True):
     """tree_grants=False: being above the owner is not enough (deleting needs the permission)."""
+    return covers_person(scope, task.owner_user_id, task.project_id, tree_grants)
+
+
+def covers_person(scope, person_id, project_id, tree_grants=True):
+    """Does the scope open this person's work in that project (None = company level)?"""
     if scope is None:
         return True
-    place = scope["tree"].verdict(task.owner_user_id, task.project_id)
-    if place is False:                                   # the owner is above me
+    place = scope["tree"].verdict(person_id, project_id)
+    if place is False:                                   # the person is above me
         return False
     if place and tree_grants:
         return True
-    return task.owner_user_id in scope["users"] or (task.project_id in scope["projects"])
+    return person_id in scope["users"] or project_id in scope["projects"]
 
 
 def scope_filter(scope):
@@ -289,6 +294,19 @@ def _apply_fields(task, data):
             raise _Err("Due time must be after start time on the same day")
     if "estimatedHours" in data:
         task.estimated_hours = _num(data["estimatedHours"], "estimatedHours")
+    if "taskType" in data:
+        code = (data.get("taskType") or "").strip() or None
+        if code and code != task.task_type:              # a type removed from the list stays on old tasks
+            from app.modules.mis.task.daily import task_types
+            if code not in {x["code"] for x in task_types()}:
+                raise _Err(f"Unknown task type {code}")
+        task.task_type = code
+    if "jobQty" in data:
+        task.job_qty = _num(data["jobQty"], "Job qty")
+    if "jobUnit" in data:
+        task.job_unit = (str(data.get("jobUnit") or "").strip() or None)
+        if task.job_unit and len(task.job_unit) > 50:
+            raise _Err("Job unit is too long (max 50)")
     if "tags" in data:
         tags = data.get("tags") or []
         if not isinstance(tags, list):
@@ -535,6 +553,17 @@ def get_task_by_uuid(task_uuid, user_id):
     return get_task(t.id, user_id)
 
 
+def _insert(t, user_id):
+    """Save a new task: number, default type, timeline."""
+    if not t.task_type:
+        from app.modules.mis.task.daily import task_types
+        t.task_type = task_types()[0]["code"]
+    db.session.add(t)
+    db.session.flush()
+    t.task_code = f"TSK-{date.today().year}-{t.id:05d}"
+    _log(t.id, user_id, "CREATED", new=t.title)
+
+
 @_wrap
 def create_task(data, user_id):
     user_id = _uid(user_id)
@@ -561,10 +590,7 @@ def create_task(data, user_id):
     if data.get("status") and data["status"] != "To Do":
         raise _Err("A new task starts as To Do — press Start when work begins")
 
-    db.session.add(t)
-    db.session.flush()
-    t.task_code = f"TSK-{date.today().year}-{t.id:05d}"
-    _log(t.id, user_id, "CREATED", new=t.title)
+    _insert(t, user_id)
     if owner_id != user_id:
         _log(t.id, user_id, "ASSIGNED", new=owner.username)
     added = _add_members(t, team, user_id)

@@ -34,6 +34,18 @@ def api_move(node_id):
     return svc.move_node(node_id, _body(), get_jwt_identity())
 
 
+@org_bp.route("/nodes/<int:node_id>/place", methods=["PUT"])
+@jwt_required()
+def api_place(node_id):
+    return svc.place_node(node_id, _body(), get_jwt_identity())
+
+
+@org_bp.route("/arrange", methods=["POST"])
+@jwt_required()
+def api_arrange():
+    return svc.auto_arrange(_body(), get_jwt_identity())
+
+
 @org_bp.route("/nodes/<int:node_id>", methods=["DELETE"])
 @jwt_required()
 def api_remove(node_id):

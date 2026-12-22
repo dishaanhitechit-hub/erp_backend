@@ -109,6 +109,10 @@ class MisTask(db.Model):
     reopen_count = db.Column(db.Integer, nullable=False, default=0)   # feeds performance "error" score
 
     tags = db.Column(db.JSON)
+    # Daily Task Report columns (app/modules/mis/task/daily.py): type code (DOT, GOT …) and job quantity
+    task_type = db.Column(db.String(20))
+    job_qty = db.Column(db.Numeric(12, 2))
+    job_unit = db.Column(db.String(50))
     # Team Task: the creator adds members (any user); each member does their own part
     # (mis_task_members). The task's status follows the parts. owner = creator.
     is_team = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false(), index=True)
@@ -227,6 +231,9 @@ class MisTask(db.Model):
             "actualHours": float(self.actual_hours) if self.actual_hours is not None else None,
             "reopenCount": self.reopen_count or 0,
             "tags": self.tags or [],
+            "taskType": self.task_type,
+            "jobQty": float(self.job_qty) if self.job_qty is not None else None,
+            "jobUnit": self.job_unit,
             "isTeam": bool(self.is_team),
             "isOverdue": self.is_overdue(today),
             "workItemType": self.work_item_type or "Task",
@@ -293,6 +300,27 @@ class MisTaskMember(db.Model):
             "addedBy": self.adder.username if self.adder else None,
             "addedAt": _d(self.added_at),
         }
+
+
+class MisTaskDayLog(db.Model):
+    """What one person reports for one task on one day (Daily Task Report): how much is finished, and
+    typed times for work done without the clock. Never read by the work clock or the scores."""
+    __tablename__ = "mis_task_day_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    task_id = db.Column(db.Integer, db.ForeignKey("mis_tasks.id", ondelete="CASCADE"), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    log_date = db.Column(db.Date, nullable=False)       # local date
+    start_time = db.Column(db.Time)                     # local, typed
+    end_time = db.Column(db.Time)
+    progress = db.Column(db.Integer)                    # 0–100, total finished at the end of that day
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint("task_id", "user_id", "log_date", name="uq_mis_task_day_log"),
+        db.Index("ix_mis_task_day_logs_user_date", "user_id", "log_date"),
+    )
 
 
 class MisActivity(db.Model):

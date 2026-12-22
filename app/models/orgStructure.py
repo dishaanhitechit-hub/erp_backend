@@ -22,6 +22,10 @@ class OrgNode(db.Model):
     team_id = db.Column(db.Integer, db.ForeignKey("teams.id", ondelete="CASCADE"), nullable=True)
     parent_id = db.Column(db.Integer, db.ForeignKey("org_nodes.id", ondelete="SET NULL"), nullable=True, index=True)
     sort_order = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    # how far the card was dragged from its automatic place on the canvas (px). Relative, so the
+    # branch below moves along and new positions still find room. Looks only, no meaning for access.
+    offset_x = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    offset_y = db.Column(db.Integer, nullable=False, default=0, server_default="0")
 
     updated_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
