@@ -116,6 +116,16 @@ class MisTask(db.Model):
     # Team Task: the creator adds members (any user); each member does their own part
     # (mis_task_members). The task's status follows the parts. owner = creator.
     is_team = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false(), index=True)
+    # Team Task as a handover chain: members work one after another in the order of their seq
+    is_sequential = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    # Organisation Task = given by someone else. assigned_by NULL = the creator gave it (older rows).
+    # accept_status: NULL = nothing to accept · Pending · Accepted (starting the work accepts it too)
+    assigned_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True, index=True)
+    accept_status = db.Column(db.String(10))
+    accepted_at = db.Column(db.DateTime)            # UTC
+    # made by a repeating task (mis_task_series) for that date
+    series_id = db.Column(db.Integer, db.ForeignKey("mis_task_series.id"), nullable=True)
+    occurrence_date = db.Column(db.Date)
     is_deleted = db.Column(db.Boolean, nullable=False, default=False, index=True)
 
     # ── Boards fields (all nullable / defaulted — existing rows = plain Task) ──
@@ -141,9 +151,27 @@ class MisTask(db.Model):
     owner = db.relationship("User", foreign_keys=[owner_user_id])
     creator = db.relationship("User", foreign_keys=[created_by])
     handover_user = db.relationship("User", foreign_keys=[handover_user_id])
+    assigner = db.relationship("User", foreign_keys=[assigned_by])
+    series = db.relationship("MisTaskSeries")
+
+    __table_args__ = (
+        db.UniqueConstraint("series_id", "occurrence_date", name="uq_mis_task_series_date"),
+    )
     project = db.relationship("Project")
     parent = db.relationship("MisTask", remote_side=[id], backref=db.backref("children", lazy="dynamic"))
     sprint = db.relationship("MisSprint", foreign_keys=[sprint_id])
+
+    @property
+    def giver_id(self):
+        """Who gave the task to its owner (the owner themself for a solo task)."""
+        return self.assigned_by or self.created_by
+
+    @property
+    def category(self):
+        """solo = my own · team = shared parts · org = given by someone else."""
+        if self.is_team:
+            return "team"
+        return "solo" if self.giver_id == self.owner_user_id else "org"
 
     @property
     def due_at(self):
@@ -235,6 +263,13 @@ class MisTask(db.Model):
             "jobQty": float(self.job_qty) if self.job_qty is not None else None,
             "jobUnit": self.job_unit,
             "isTeam": bool(self.is_team),
+            "isSequential": bool(self.is_sequential),
+            "category": self.category,
+            "assignedById": self.giver_id,
+            "assignedByName": (self.assigner or self.creator).username if (self.assigner or self.creator) else None,
+            "acceptStatus": self.accept_status,
+            "acceptedAt": _d(self.accepted_at),
+            "seriesId": self.series_id,
             "isOverdue": self.is_overdue(today),
             "workItemType": self.work_item_type or "Task",
             "parentId": self.parent_id,
@@ -267,6 +302,7 @@ class MisTaskMember(db.Model):
     task_id = db.Column(db.Integer, db.ForeignKey("mis_tasks.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
     part = db.Column(db.Text)                       # what this member has to do
+    seq = db.Column(db.Integer, nullable=False, default=0, server_default="0")   # order in a handover chain
     status = db.Column(db.String(20), nullable=False, default="Pending", server_default="Pending")
     started_at = db.Column(db.DateTime)             # UTC
     completed_at = db.Column(db.DateTime)           # UTC
@@ -292,6 +328,7 @@ class MisTaskMember(db.Model):
             "userName": self.user.username if self.user else None,
             "empCode": self.user.emp_code if self.user else None,
             "part": self.part,
+            "seq": self.seq or 0,
             "status": self.status,
             "startedAt": _d(self.started_at),
             "completedAt": _d(self.completed_at),
@@ -299,6 +336,69 @@ class MisTaskMember(db.Model):
             "reworkCount": self.rework_count or 0,
             "addedBy": self.adder.username if self.adder else None,
             "addedAt": _d(self.added_at),
+        }
+
+
+class MisTaskSeries(db.Model):
+    """A repeating Solo Task: what to create (template) and when (rule). The task of a date is created
+    on that date by app/modules/mis/task/recurring.py; later dates are only shown as planned."""
+    __tablename__ = "mis_task_series"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), nullable=True)
+    title = db.Column(db.String(200), nullable=False)
+    template = db.Column(db.JSON, nullable=False)       # other task fields, as the API sends them
+    rule = db.Column(db.JSON, nullable=False)           # { type, every, unit, weekdays, dates, skipDaysOff }
+    start_date = db.Column(db.Date, nullable=False)
+    end_date = db.Column(db.Date)                       # last possible date (NULL = no end)
+    max_count = db.Column(db.Integer)                   # stop after this many (NULL = no limit)
+    start_time = db.Column(db.Time)                     # local
+    due_time = db.Column(db.Time)
+    due_after_days = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    is_active = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    generated_to = db.Column(db.Date)                   # dates up to here are dealt with
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now(),
+                           onupdate=datetime.utcnow)
+
+    user = db.relationship("User")
+    project = db.relationship("Project")
+
+
+class MisTaskReschedule(db.Model):
+    """A change of an Organisation Task's time asked for by the person doing it.
+    kind: request = own proposal · auto = time found by the system.
+    status: Pending → Approved / Rejected · Applied (auto, no approval needed) · Closed (no longer needed)."""
+    __tablename__ = "mis_task_reschedules"
+
+    id = db.Column(db.Integer, primary_key=True)
+    task_id = db.Column(db.Integer, db.ForeignKey("mis_tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = db.Column(db.String(10), nullable=False)
+    requested_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    reason = db.Column(db.Text)
+    old_schedule = db.Column(db.JSON, nullable=False)   # { startDate, startTime, dueDate, dueTime }
+    new_schedule = db.Column(db.JSON, nullable=False)
+    status = db.Column(db.String(10), nullable=False, default="Pending", index=True)
+    decided_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    decided_at = db.Column(db.DateTime)                 # UTC
+    decision_note = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now())
+
+    task = db.relationship("MisTask")
+    requester = db.relationship("User", foreign_keys=[requested_by])
+    decider = db.relationship("User", foreign_keys=[decided_by])
+
+    def to_dict(self):
+        t = self.task
+        return {
+            "id": self.id, "taskId": self.task_id, "taskCode": t.task_code if t else None,
+            "taskTitle": t.title if t else None, "kind": self.kind,
+            "requestedBy": self.requested_by,
+            "requestedByName": self.requester.username if self.requester else None,
+            "reason": self.reason, "oldSchedule": self.old_schedule, "newSchedule": self.new_schedule,
+            "status": self.status, "decidedByName": self.decider.username if self.decider else None,
+            "decidedAt": _d(self.decided_at), "decisionNote": self.decision_note, "createdAt": _d(self.created_at),
         }
 
 

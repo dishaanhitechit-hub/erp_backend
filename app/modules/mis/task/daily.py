@@ -245,7 +245,7 @@ def _collect(user_ids, day, with_open=False):
                      MisTask.is_deleted.is_(False), MisTask.is_team.is_(True), MisTask.status != "Cancelled"))
     for m, t in parts:
         worked = m.started_at and m.started_at < hi and (m.completed_at is None or m.completed_at >= lo)
-        is_open = with_open and m.status in ("Pending", "In Progress")
+        is_open = with_open and m.status in ("Pending", "In Progress") and svc._turn_ok(t, m)
         reported = bool((t.id, m.user_id) in logs or worked)
         if reported or is_open:
             items.append((m.user_id, t, m, not reported))
@@ -412,6 +412,8 @@ def _save(t, user_id, day, data, team=False):
     if old == "To Do":                                      # done without the clock
         if not (log.start_time and log.end_time):
             raise _Err("Type the start and end time first, or press Start on the task")
+        svc._accept(t, user_id, "Done in the Daily Task Report")
+        svc._close_reschedules(t, user_id, "The task is Done")
         t.status, t.completed_at = "Done", datetime.utcnow()
         t.actual_hours = round(_typed_minutes(t.id, user_id, log) / 60, 2)
     else:
@@ -443,6 +445,8 @@ def save_row(task_id, data, user_id):
     svc._require_unlocked(t)
     if part and part.status in ("Done", "Closed"):
         raise _Err("Your part is finished", 409)
+    if part and not svc._turn_ok(t, part):
+        raise _Err("It is not your turn yet in this team task", 409)
     if t.status == "Cancelled":
         raise _Err("This task is cancelled", 409)
     fields = {k: data[k] for k in ("jobQty", "jobUnit") if k in data}

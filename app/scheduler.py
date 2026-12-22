@@ -250,6 +250,22 @@ def _add_mis_clock_job(scheduler, app):
     )
 
 
+def _mis_repeating_tasks():
+    """Create today's task of every repeating Self Task (safe to run again and again)."""
+    from app.modules.mis.task.recurring import generate_due
+    n = generate_due()
+    if n:
+        logger.info("Repeating tasks created: %s", n)
+
+
+def _add_mis_repeat_job(scheduler, app, tz):
+    scheduler.add_job(
+        func=_single_run, args=[app, "mis_repeating_tasks", _mis_repeating_tasks, 20 * 60],
+        trigger=CronTrigger(minute="2,32", timezone=tz), id="mis_repeating_tasks",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _connect_todo_tick():
     """Connect To-Do: WhatsApp + in-app reminder 5 min before and at the set time."""
     from app.modules.connect_todo.reminder import send_due_reminders
@@ -336,6 +352,7 @@ def init_scheduler(app, force=False):
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
         _add_mis_clock_job(scheduler, app)
+        _add_mis_repeat_job(scheduler, app, tz)
         _add_connect_todo_job(scheduler, app)
         _add_journal_recurring_job(scheduler, app, tz)
         _add_asset_alerts_job(scheduler, app, tz)

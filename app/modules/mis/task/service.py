@@ -11,6 +11,11 @@ Access rules
   * Organization Structure (HRMS, app/modules/hr/org/hierarchy.py) → people BELOW me: view, edit,
     assign, decide reopen (not delete). People ABOVE me: never, even with the permissions above.
   * super_admin → everything, company-wide.
+Kinds of task (MisTask.category)
+  * solo — my own (may repeat: recurring.py) · team — members with their own parts, side by side or
+    one after another (is_sequential) · org — given by a superior: accept / reschedule (schedule.py).
+  * Nobody gives a task to someone above them, and the members of a team task in a project are
+    people of that project.
 The permission is granted by super admin per project (Settings → Role & Designation).
 """
 from app.utils.pagination import set_pagination
@@ -41,6 +46,7 @@ DASH_KEY = wh.DASH_PERM
 ENTITY = "task"
 _EDITABLE = ("title", "description", "priority", "startDate", "startTime", "dueDate", "dueTime",
              "estimatedHours", "tags", "handoverUserId", "taskType", "jobQty", "jobUnit")
+_SCHEDULE = ("start_date", "start_time", "due_date", "due_time")
 LOCKED_MSG = "This task is Done and locked. Raise a reopen request to work on it again."
 
 
@@ -165,7 +171,7 @@ def scope_people(scope):
 
 def hidden_by_tree(task, user_id):
     """The owner is above me in the Organization Structure and I have no part in this task."""
-    if user_id in (task.owner_user_id, task.created_by) or _is_super(user_id):
+    if user_id in (task.owner_user_id, task.created_by, task.assigned_by) or _is_super(user_id):
         return False
     if relations(user_id).verdict(task.owner_user_id, task.project_id) is not False:
         return False
@@ -173,7 +179,7 @@ def hidden_by_tree(task, user_id):
 
 
 def _can(task, user_id, action):
-    if user_id in (task.owner_user_id, task.created_by):
+    if user_id in (task.owner_user_id, task.created_by, task.assigned_by):
         return True
     if action == "VIEW" and task.is_team and _member_row(task, user_id) is not None:
         return True                                  # team members see the whole task + chain
@@ -197,8 +203,9 @@ def _can_assign_to(user_id, target_id, project):
     scope = _scope(user_id, "EDIT")
     if scope is None:
         return True
-    if scope["tree"].verdict(target_id, project.id if project is not None else None):
-        return True                                      # below me in the Organization Structure
+    place = scope["tree"].verdict(target_id, project.id if project is not None else None)
+    if place is not None:                                # below me in the Organization Structure: yes · above: never
+        return place
     if project is not None:
         if project.id not in scope["projects"]:
             return False
@@ -385,9 +392,12 @@ def _set_status(task, new_status, overtime=None):
             raise _Err("Press Start first — the work time is measured from Start to Done")
         raise _Err(f"Cannot move from {old} to {new_status}")
     now = datetime.utcnow()
+    if new_status in ("Done", "Cancelled"):
+        _close_reschedules(task, task.owner_user_id, f"The task is {new_status}")
     if new_status == "In Progress":                      # start or resume → clock on
         if overtime is False and wh.calendar().state(now) == "after":
             raise _Err(OVERTIME_ASK, 409, {"needsOvertime": True})
+        _accept(task, task.owner_user_id, "Work started")
         task.started_at = task.started_at or now
         task.run_started_at = now
         task.run_overtime = bool(overtime)
@@ -400,6 +410,35 @@ def _set_status(task, new_status, overtime=None):
     return old
 
 
+# ── organisation tasks: given by a superior ──
+
+def _give(task, giver_id):
+    """The task was just handed to its owner by `giver_id` (themself = a solo task again)."""
+    own = task.owner_user_id == giver_id
+    task.assigned_by = giver_id
+    task.accept_status, task.accepted_at = None if own else "Pending", None
+
+
+def _accept(task, user_id, comment=None):
+    if task.accept_status == "Pending":
+        task.accept_status, task.accepted_at = "Accepted", datetime.utcnow()
+        _log(task.id, user_id, "ACCEPTED", comment=comment)
+
+
+def _close_reschedules(task, user_id, note):
+    if task.id and task.accept_status:
+        from app.modules.mis.task.schedule import close_requests
+        close_requests(task, user_id, note)
+
+
+def _keep_schedule(task, user_id, before):
+    """The person who received an Organisation Task does not move its time by hand: they accept, ask
+    for another time or use automatic rescheduling. before = tuple of the old times."""
+    if (task.accept_status and task.category == "org" and user_id == task.owner_user_id
+            and before != tuple(getattr(task, k) for k in _SCHEDULE)):
+        raise _Err("Your superior set the time of this task. Use Request rescheduling to change it", 403)
+
+
 def _require_unlocked(task):
     if task.is_locked:
         raise _Err(LOCKED_MSG, 409)
@@ -408,7 +447,9 @@ def _require_unlocked(task):
 # ─────────────────────────────── WhatsApp ──────────────────────────────
 
 def _notify_assigned(task, assigner_id):
-    """Fire-and-forget WhatsApp to the new owner. Never raises."""
+    """Tell the new owner at once: screen / phone notification + WhatsApp. Never raises."""
+    due = f"Due {task.due_date.strftime('%d-%m-%Y')}{task.due_time.strftime(' %H:%M') if task.due_time else ''}" if task.due_date else None
+    _alert(task.owner_user_id, task, "New task", assigner_id, "ASSIGNED", due)
     try:
         import os
         from app.modules.communication.whatsapp_service import send_template
@@ -444,13 +485,23 @@ def _notify_assigned(task, assigner_id):
 
 # ─────────────────────────────── queries ───────────────────────────────
 
+_GIVER = func.coalesce(MisTask.assigned_by, MisTask.created_by)      # SQL twin of MisTask.giver_id
+
+
 def _scoped_query(user_id, scope_name, project_code=None):
     q = MisTask.query.filter(MisTask.is_deleted.is_(False), MisTask.work_item_type == "Task")
     if scope_name == "mine":                             # my own (non-team) tasks — mobile + My Profile
         q = q.filter(MisTask.owner_user_id == user_id, MisTask.is_team.is_(False))
     elif scope_name == "my_all":                         # everything I am in: mine, given by me, my teams
         q = q.filter(or_(MisTask.owner_user_id == user_id, MisTask.created_by == user_id,
-                         MisTask.id.in_(_member_task_ids(user_id))))
+                         MisTask.assigned_by == user_id, MisTask.id.in_(_member_task_ids(user_id))))
+    elif scope_name == "solo":                           # my own tasks for myself
+        q = q.filter(MisTask.owner_user_id == user_id, MisTask.is_team.is_(False), _GIVER == user_id)
+    elif scope_name in ("org", "org_to_me", "org_by_me"):  # given to me by a superior / by me to my people
+        to_me = and_(MisTask.owner_user_id == user_id, _GIVER != user_id)
+        by_me = and_(MisTask.owner_user_id != user_id, or_(MisTask.created_by == user_id, MisTask.assigned_by == user_id))
+        q = q.filter(MisTask.is_team.is_(False),
+                     {"org": or_(to_me, by_me), "org_to_me": to_me, "org_by_me": by_me}[scope_name])
     elif scope_name == "self":                           # only tasks I created (not team tasks)
         q = q.filter(MisTask.created_by == user_id, MisTask.is_team.is_(False))
     elif scope_name == "team_task":                      # team tasks I created or am a member of
@@ -467,7 +518,7 @@ def _scoped_query(user_id, scope_name, project_code=None):
                      MisTask.id.in_(_member_task_ids(user_id)), scope_filter(scope)]
             q = q.filter(or_(*conds))
     else:
-        raise _Err("scope must be mine, my_all, self, team_task, assigned_by_me, team or all")
+        raise _Err("scope must be mine, my_all, solo, org, org_to_me, org_by_me, self, team_task, assigned_by_me, team or all")
 
     if project_code:
         if project_code.lower() == "company":
@@ -542,10 +593,21 @@ def get_task(task_id, user_id):
     out["canEdit"] = _can(t, user_id, "EDIT") and not t.is_locked
     out["canStart"] = _can(t, user_id, "EDIT") and t.status == "To Do" and not t.is_team
     if t.is_team:
-        members = (t.members.filter_by(is_removed=False).order_by(MisTaskMember.id.asc()).all())
-        out["members"] = [m.to_dict() for m in members]
+        members = _parts(t)
+        turn = _current_part(t, members)
+        out["members"] = [{**m.to_dict(), "isCurrent": turn is not None and m.id == turn.id,
+                           "isWaiting": not _turn_ok(t, m, turn)} for m in members]
         out["myPartId"] = next((m.id for m in members if m.user_id == user_id), None)
         out["canManageTeam"] = out["canEdit"] and t.status != "Cancelled"
+    if t.category == "org":
+        from app.models.misTask import MisTaskReschedule
+        from app.modules.mis.task.schedule import can_decide
+        moves = MisTaskReschedule.query.filter_by(task_id=t.id).order_by(MisTaskReschedule.id.desc()).all()
+        waiting = next((m for m in moves if m.status == "Pending"), None)
+        out["reschedules"] = [m.to_dict() for m in moves]
+        out["pendingReschedule"] = waiting.to_dict() if waiting else None
+        out["canDecideReschedule"] = bool(waiting) and can_decide(t, user_id, waiting.requested_by)
+        out["canReschedule"] = t.owner_user_id == user_id and t.status in OPEN_STATUSES and waiting is None
     reqs = (MisTaskReopenRequest.query.filter_by(task_id=t.id)
             .order_by(MisTaskReopenRequest.created_at.desc(), MisTaskReopenRequest.id.desc()).all())
     pending = next((r for r in reqs if r.status == "Pending"), None)
@@ -581,7 +643,7 @@ def create_task(data, user_id):
     user_id = _uid(user_id)
     project = _project(data.get("projectCode"))
     is_team = bool(data.get("isTeam"))
-    team = _parse_members(data.get("members"), user_id) if is_team else []
+    team = _parse_members(data.get("members"), user_id, project) if is_team else []
     owner_id = user_id if is_team else (data.get("ownerUserId") or user_id)
     try:
         owner_id = int(owner_id)
@@ -594,6 +656,7 @@ def create_task(data, user_id):
         raise _Err("You can only assign tasks to users you manage in this project", 403)
 
     t = MisTask(owner_user_id=owner_id, created_by=user_id, is_team=is_team,
+                is_sequential=is_team and bool(data.get("isSequential")),
                 project_id=project.id if project else None,
                 priority=data.get("priority") or DEFAULT_PRIORITY, status="To Do")
     if "title" not in data:
@@ -604,15 +667,14 @@ def create_task(data, user_id):
 
     _insert(t, user_id)
     if owner_id != user_id:
+        _give(t, user_id)
         _log(t.id, user_id, "ASSIGNED", new=owner.username)
     added = _add_members(t, team, user_id)
     db.session.commit()
 
     if owner_id != user_id:
         _notify_assigned(t, user_id)
-    for m in added:
-        if m.user_id != user_id:
-            _notify_user(m.user_id, t, "Team task – your part", user_id, "TEAM_MEMBER_ADDED")
+    _tell_members(t, added, user_id)
     return res("Team task created" if is_team else "Task created", t.to_dict(), 201)
 
 
@@ -631,8 +693,17 @@ def update_task(task_id, data, user_id):
 
     changes = []
     before = {k: getattr(t, k) for k in ("title", "priority", "due_date")}
+    times = tuple(getattr(t, k) for k in _SCHEDULE)
     old_handover = t.handover_user_id
     _apply_fields(t, {k: data[k] for k in _EDITABLE if k in data})
+    _keep_schedule(t, user_id, times)
+    if times != tuple(getattr(t, k) for k in _SCHEDULE):
+        _close_reschedules(t, user_id, "The time was changed by hand")
+    if t.is_team and "isSequential" in data and bool(data["isSequential"]) != t.is_sequential:
+        if any(m.status != "Pending" for m in _parts(t)):
+            raise _Err("The way of working can be changed only before anyone starts")
+        t.is_sequential = bool(data["isSequential"])
+        changes.append(("UPDATED", "way of working", "One after another" if t.is_sequential else "All together"))
 
     if "projectCode" in data:
         project = _project(data.get("projectCode"))
@@ -640,6 +711,8 @@ def update_task(task_id, data, user_id):
         if new_pid != t.project_id:
             if project and not _can_assign_to(user_id, t.owner_user_id, project):
                 raise _Err("Owner is not a member of that project, or you cannot manage it", 403)
+            if project and t.is_team:
+                _check_team([m.user for m in _parts(t)], project)
             t.project_id = new_pid
             changes.append(("UPDATED", "project", project.project_code if project else "Company"))
 
@@ -657,7 +730,9 @@ def update_task(task_id, data, user_id):
         if not _can_assign_to(user_id, new_owner.id, t.project):
             raise _Err("You can only assign tasks to users you manage in this project", 403)
         old_name = t.owner.username if t.owner else None
+        _close_reschedules(t, user_id, "The task was given to someone else")
         t.owner_user_id = new_owner.id
+        _give(t, user_id)
         _log(t.id, user_id, "ASSIGNED", old=old_name, new=new_owner.username)
         reassigned = new_owner.id != user_id
 
@@ -753,11 +828,17 @@ def task_stats(args, user_id):
         "doneThisWeek": done_week,
         "running": q.filter(MisTask.run_started_at.isnot(None)).count(),
         "reopenToDecide": len(_decidable_requests(user_id)),
+        "rescheduleToDecide": len(_reschedules_to_decide(user_id)),
         # Effort / Result / Productive Hour Ratio over tasks done this month
         "scores": score_summary(q.filter(
             MisTask.status == "Done",
             MisTask.completed_at >= datetime(today.year, today.month, 1)).all()),
     })
+
+
+def _reschedules_to_decide(user_id):
+    from app.modules.mis.task.schedule import decidable
+    return decidable(user_id)
 
 
 @_wrap
@@ -782,9 +863,12 @@ def assignable_users(args, user_id):
     user_id = _uid(user_id)
     project = _project(args.get("projectCode"))
     if args.get("purpose") == "team":
-        # team members: anyone active in the company
-        users = (User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
-                 .order_by(User.username.asc()).all())
+        # team members: people of the project (anyone active for a company task)
+        q = User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
+        if project is not None:
+            q = q.filter(User.id.in_(db.session.query(ProjectUserRole.user_id).filter(
+                ProjectUserRole.project_id == project.id)))
+        users = q.order_by(User.username.asc()).all()
         return res("ok", [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in users])
     if args.get("purpose") == "handover":
         # handover is informational: anyone active in the project (or anyone, for company tasks)
@@ -804,8 +888,10 @@ def assignable_users(args, user_id):
             members = db.session.query(ProjectUserRole.user_id).filter(
                 ProjectUserRole.project_id == project.id)
             q = q.filter(or_(User.id.in_(members), User.id == user_id))
+            if scope is not None and scope["tree"].above_any:
+                q = q.filter(User.id.notin_(scope["tree"].above_any))
     elif scope is not None:
-        q = q.filter(User.id.in_({user_id} | scope["users"] | scope["tree"].below_company))
+        q = q.filter(User.id.in_({user_id} | (scope["users"] - scope["tree"].above_any) | scope["tree"].below_company))
 
     users = q.order_by(User.username.asc()).all()
     return res("ok", [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in users])
@@ -888,8 +974,30 @@ def _reopen(task, user_id):
     task.reopen_count = (task.reopen_count or 0) + 1
 
 
-def _notify_user(user_id, task, state, actor_id, event):
-    """WhatsApp to one person about a task (reopen flow). Never raises."""
+def _tell(user_id, task, state, actor_id, event, body=None):
+    """Screen / phone notification and WhatsApp to one person. Call after the commit. Never raises."""
+    if user_id == actor_id:
+        return
+    _alert(user_id, task, state, actor_id, event, body)
+    _notify_user(user_id, task, state, actor_id, event, label="Task")
+
+
+def _alert(user_id, task, state, actor_id, event, body=None):
+    """In-app notification; TaskAlerts on the web shows it within half a minute, phones get a push."""
+    try:
+        from app.modules.communication.chatting.notification_service import push_notification
+        actor = User.query.get(actor_id)
+        text = f"{task.task_code} · {task.title[:80]}" + (f"\n{str(body)[:300]}" if body else "")
+        push_notification(user_id, "mis_task", f"{state} · {actor.username if actor else 'ERP'}", text,
+                          {"taskId": task.id, "uuid": task.task_uuid, "event": event,
+                           "link": f"/task-management/todo?task={task.task_uuid}"})
+    except Exception:
+        db.session.rollback()
+        log.warning("Task notification failed for %s", getattr(task, "id", None), exc_info=True)
+
+
+def _notify_user(user_id, task, state, actor_id, event, label="Task reopen"):
+    """WhatsApp to one person about a task. Never raises."""
     try:
         import os
         from app.modules.communication.whatsapp_service import send_template
@@ -903,7 +1011,7 @@ def _notify_user(user_id, task, state, actor_id, event):
             phone=phone,
             template_name=os.getenv("WA_TEMPLATE_TASK_ASSIGNED", "erp_action_required"),
             body_params={
-                "module_name": f"Task reopen – {task.title[:60]}",
+                "module_name": f"{label} – {task.title[:60]}",
                 "doc_no": task.task_code,
                 "project_code": task.project.project_code if task.project else "Company",
                 "actor_name": actor.username if actor else "ERP",
@@ -1006,13 +1114,62 @@ def reopen_direct(task_id, data, user_id):
 
 
 # ─────────────────────────────── team tasks ────────────────────────────
-# A Team Task belongs to its creator (owner = creator). Members (any active user) each have
-# their own part: Pending → In Progress → Done (with a note). The task's status follows:
+# A Team Task belongs to its creator (owner = creator). Members (people of the project; anyone for a
+# company task) each have their own part: Pending → In Progress → Done (with a note). The task's status follows:
 # no part started → To Do · some started → In Progress · every part Done → Done (locked).
 # The creator (or a manager with EDIT) adds / removes members, sends a Done part back,
 # or closes the task early (open parts → Closed). Every step lands in mis_activity — the chain.
+# is_sequential: the parts are done one after another in the order of seq. Finishing a part hands the
+# work over to the next member, who is told; nobody can start before their turn.
 
-def _parse_members(raw, creator_id):
+def _parts(t):
+    return t.members.filter_by(is_removed=False).order_by(MisTaskMember.seq.asc(), MisTaskMember.id.asc()).all()
+
+
+def _current_part(t, parts=None):
+    """Handover chain: the part the work is with now. None when finished or when all work together."""
+    if not t.is_sequential:
+        return None
+    return next((m for m in (_parts(t) if parts is None else parts) if m.status in ("Pending", "In Progress")), None)
+
+
+def _turn_ok(t, m, current=None):
+    """May this member work on their part now?"""
+    if not t.is_sequential or m.status != "Pending":
+        return True
+    current = current or _current_part(t)
+    return current is None or current.id == m.id
+
+
+def _tell_members(t, added, actor_id):
+    """New members hear about their part; in a handover chain only the one whose turn it is must act."""
+    current = _current_part(t)
+    for m in added:
+        if m.user_id != actor_id:
+            waits = current is not None and current.id != m.id
+            _tell(m.user_id, t, "Team task – wait for your turn" if waits else "Team task – your part", actor_id,
+                  "TEAM_MEMBER_ADDED", body=m.part)
+
+
+def _hand_over(t, from_name, actor_id, note=None):
+    """The next member's turn has come. Logs it and returns the member to tell (after the commit)."""
+    nxt = _current_part(t)
+    if nxt is None or nxt.status != "Pending":
+        return None
+    _log(t.id, actor_id, "HANDED_OVER", old=from_name, new=nxt.user.username if nxt.user else None, comment=note)
+    return nxt
+
+
+def _check_team(users, project):
+    if project is None:
+        return
+    ids = {u for (u,) in db.session.query(ProjectUserRole.user_id).filter(ProjectUserRole.project_id == project.id)}
+    out = [u.username for u in users if u and u.id not in ids]
+    if out:
+        raise _Err(f"Not in project {project.project_code}: {', '.join(out)}", 403)
+
+
+def _parse_members(raw, creator_id, project=None):
     if not isinstance(raw, list) or not raw:
         raise _Err("Add at least one team member")
     out, seen = [], set()
@@ -1031,13 +1188,15 @@ def _parse_members(raw, creator_id):
             raise _Err(f"Member {i}: user not found or inactive", 404)
         part = (m.get("part") or "").strip()[:2000] or None
         out.append((u, part))
+    _check_team([u for u, _ in out], project)
     return out
 
 
 def _add_members(task, members, actor_id):
     added = []
-    for u, part in members:
-        m = MisTaskMember(task_id=task.id, user_id=u.id, part=part, added_by=actor_id)
+    last = db.session.query(func.max(MisTaskMember.seq)).filter(MisTaskMember.task_id == task.id).scalar() or 0
+    for n, (u, part) in enumerate(members, last + 1):
+        m = MisTaskMember(task_id=task.id, user_id=u.id, part=part, added_by=actor_id, seq=n)
         db.session.add(m)
         added.append(m)
         _log(task.id, actor_id, "MEMBER_ADDED", new=u.username, comment=part)
@@ -1131,7 +1290,7 @@ def _team_set_status(t, user_id, status, comment):
 def add_team_members(task_id, data, user_id):
     user_id = _uid(user_id)
     t = _team_task(task_id, user_id, manage=True)
-    members = _parse_members(data.get("members"), user_id)
+    members = _parse_members(data.get("members"), user_id, t.project)
     existing = {m.user_id for m in t.members.filter_by(is_removed=False)}
     dup = [u.username for u, _ in members if u.id in existing]
     if dup:
@@ -1139,9 +1298,7 @@ def add_team_members(task_id, data, user_id):
     added = _add_members(t, members, user_id)
     _sync_team_status(t, user_id)
     db.session.commit()
-    for m in added:
-        if m.user_id != user_id:
-            _notify_user(m.user_id, t, "Team task – your part", user_id, "TEAM_MEMBER_ADDED")
+    _tell_members(t, added, user_id)
     return res(f"{len(added)} member{'s' if len(added) != 1 else ''} added", [m.to_dict() for m in added], 201)
 
 
@@ -1150,6 +1307,23 @@ def edit_team_part(task_id, member_id, data, user_id):
     user_id = _uid(user_id)
     t = _team_task(task_id, user_id, manage=True)
     m = _part(t, member_id)
+    if data.get("move") in ("up", "down"):               # order of a handover chain
+        waiting = [p for p in _parts(t) if p.status == "Pending"]
+        if not t.is_sequential or m not in waiting:
+            raise _Err("Only a member who has not started can change place")
+        was, i = _current_part(t), waiting.index(m)
+        j = i + (-1 if data["move"] == "up" else 1)
+        if not 0 <= j < len(waiting):
+            raise _Err("Already at the end of the waiting members")
+        other = waiting[j]
+        m.seq, other.seq = other.seq, m.seq
+        db.session.flush()
+        _log(t.id, user_id, "ORDER_CHANGED", old=other.user.username, new=m.user.username)
+        now_first = _current_part(t)
+        db.session.commit()
+        if now_first is not None and now_first.id != was.id and now_first.user_id != user_id:
+            _tell(now_first.user_id, t, "Team task – your turn", user_id, "TEAM_TURN", body=now_first.part)
+        return res("Order changed", m.to_dict())
     part = (data.get("part") or "").strip()[:2000] or None
     if part != m.part:
         m.part = part
@@ -1167,10 +1341,15 @@ def remove_team_member(task_id, member_id, user_id):
         raise _Err("Only a member who has not started can be removed")
     if t.members.filter_by(is_removed=False).count() <= 1:
         raise _Err("A team task needs at least one member")
+    was = _current_part(t)
     m.is_removed = True
+    db.session.flush()
     _log(t.id, user_id, "MEMBER_REMOVED", old=m.user.username if m.user else None)
     _sync_team_status(t, user_id)
+    nxt = _hand_over(t, None, user_id) if was is not None and was.id == m.id else None
     db.session.commit()
+    if nxt is not None and nxt.user_id != user_id:
+        _tell(nxt.user_id, t, "Team task – your turn", user_id, "TEAM_TURN", body=nxt.part)
     return res("Member removed", [])
 
 
@@ -1191,6 +1370,9 @@ def start_team_part(task_id, member_id, user_id):
     t, m = _own_part(task_id, member_id, user_id)
     if m.status != "Pending":
         raise _Err(f"Your part is already {m.status}")
+    if not _turn_ok(t, m):
+        cur = _current_part(t)
+        raise _Err(f"It is not your turn yet. The work is with {cur.user.username if cur.user else 'someone else'}", 409)
     m.status, m.started_at = "In Progress", datetime.utcnow()
     _log(t.id, user_id, "PART_STARTED", new=m.user.username if m.user else None)
     _sync_team_status(t, user_id)
@@ -1210,10 +1392,15 @@ def finish_team_part(task_id, member_id, data, user_id):
     m.status, m.completed_at, m.completion_note = "Done", datetime.utcnow(), note[:2000]
     _log(t.id, user_id, "PART_DONE", new=m.user.username if m.user else None, comment=m.completion_note)
     _sync_team_status(t, user_id)
+    nxt = _hand_over(t, m.user.username if m.user else None, user_id)
     db.session.commit()
+    if nxt is not None and nxt.user_id != user_id:
+        _tell(nxt.user_id, t, "Team task – your turn", user_id, "TEAM_TURN", body=m.completion_note)
     if t.created_by != user_id:
-        _notify_user(t.created_by, t, "Team part done" if t.status != "Done" else "Team task done",
-                     user_id, "TEAM_PART_DONE")
+        _tell(t.created_by, t, "Team part done" if t.status != "Done" else "Team task done",
+              user_id, "TEAM_PART_DONE", body=m.completion_note)
+    if nxt is not None:
+        return res(f"Your part is done. Handed over to {nxt.user.username if nxt.user else 'the next member'}", m.to_dict())
     return res("Team task done — all parts finished" if t.status == "Done" else "Your part is done", m.to_dict())
 
 
@@ -1227,13 +1414,20 @@ def send_back_team_part(task_id, member_id, data, user_id):
     reason = (data.get("reason") or "").strip()
     if not reason:
         raise _Err("Say what must be redone")
+    if t.is_sequential:                                   # the chain goes back to this member; later ones wait again
+        later = [p for p in _parts(t) if (p.seq, p.id) > (m.seq, m.id)]
+        if any(p.status == "Done" for p in later):
+            raise _Err("Someone after this member has already finished. Send the latest finished part back first")
+        for p in later:
+            if p.status == "In Progress":
+                p.status, p.started_at = "Pending", None
     m.status, m.completed_at = "In Progress", None
     m.rework_count = (m.rework_count or 0) + 1
     _log(t.id, user_id, "PART_SENT_BACK", new=m.user.username if m.user else None, comment=reason[:2000])
     _sync_team_status(t, user_id)
     db.session.commit()
     if m.user_id != user_id:
-        _notify_user(m.user_id, t, "Your part was sent back", user_id, "TEAM_PART_SENT_BACK")
+        _tell(m.user_id, t, "Your part was sent back", user_id, "TEAM_PART_SENT_BACK", body=reason)
     return res("Part sent back", m.to_dict())
 
 
@@ -1246,6 +1440,8 @@ def _with_team_summary(rows, user_id):
     by_task = {}
     for p in parts:
         by_task.setdefault(p.task_id, []).append(p)
+    for ps in by_task.values():
+        ps.sort(key=lambda p: (p.seq or 0, p.id))
     for r in rows:
         if not r.get("isTeam"):
             continue
@@ -1255,6 +1451,9 @@ def _with_team_summary(rows, user_id):
         r["teamNames"] = [p.user.username for p in ps if p.user]
         mine = next((p for p in ps if p.user_id == user_id), None)
         r["myPartStatus"] = mine.status if mine else None
+        cur = next((p for p in ps if p.status in ("Pending", "In Progress")), None) if r.get("isSequential") else None
+        r["withName"] = cur.user.username if cur and cur.user else None          # handover chain: who has the work now
+        r["myPartWaiting"] = bool(mine and cur and mine.status == "Pending" and mine.id != cur.id)
     return rows
 
 

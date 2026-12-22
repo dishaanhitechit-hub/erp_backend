@@ -217,6 +217,8 @@ def _log(t, user_id, action, old=None, new=None, comment=None):
 
 
 def _notify_assigned(t, actor_id, user_id=None, state=None, event="ASSIGNED"):
+    if t.work_item_type == "Task" and event == "ASSIGNED":
+        task_svc._alert(user_id or t.owner_user_id, t, "New task", actor_id, event)
     notify(user_id or t.owner_user_id, title=t.title, code=t.task_code, priority=t.priority,
            project=t.project, actor_id=actor_id, state=state or t.status,
            link_path=LINK_PATH.format(uuid=t.task_uuid), module_code="mis_work_item",
@@ -449,6 +451,8 @@ def create_item(data, user_id):
     if parent:
         _log(t, user_id, "PARENT", new=parent.task_code)
     if owner.id != user_id:
+        if typ == "Task":
+            task_svc._give(t, user_id)
         _log(t, user_id, "ASSIGNED", new=owner.username)
     db.session.commit()
     if owner.id != user_id:
@@ -482,8 +486,16 @@ def _apply_update(t, data, user_id):
 
     before = {k: getattr(t, k) for k in ("title", "priority", "due_date", "story_points",
                                           "remaining_hours", "is_blocked")}
+    times = tuple(getattr(t, k) for k in task_svc._SCHEDULE)
     _apply_common(t, data)
     _apply_board_fields(t, data)
+    if t.work_item_type == "Task":
+        try:
+            task_svc._keep_schedule(t, user_id, times)      # a superior's times change only through rescheduling
+        except task_svc._Err as e:
+            raise MisError(e.msg, e.code)
+        if times != tuple(getattr(t, k) for k in task_svc._SCHEDULE):
+            task_svc._close_reschedules(t, user_id, "The time was changed by hand")
 
     if "projectCode" in data:
         project = project_by_code(data.get("projectCode"))
@@ -527,7 +539,11 @@ def _apply_update(t, data, user_id):
         if new_owner.id != t.owner_user_id:
             _check_assignee(user_id, new_owner, t.work_item_type, t.project)
             _log(t, user_id, "ASSIGNED", old=t.owner.username if t.owner else None, new=new_owner.username)
+            if t.work_item_type == "Task":
+                task_svc._close_reschedules(t, user_id, "The task was given to someone else")
             t.owner_user_id = new_owner.id
+            if t.work_item_type == "Task":
+                task_svc._give(t, user_id)
             reassigned = new_owner.id != user_id
 
     if data.get("state"):

@@ -1,7 +1,7 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
-from . import daily, service as svc
+from . import daily, people, recurring, schedule, service as svc
 
 mis_task_bp = Blueprint("mis_task", __name__)
 
@@ -13,7 +13,7 @@ def _body():
 @mis_task_bp.route("", methods=["GET"])
 @jwt_required()
 def api_list():
-    # ?scope=mine|my_all|self|team_task|assigned_by_me|team|all &status=a,b &priority= &ownerUserId= &projectCode=<code>|company
+    # ?scope=mine|my_all|solo|team_task|org|org_to_me|org_by_me|self|assigned_by_me|team|all &status=a,b &priority= &ownerUserId= &projectCode=<code>|company
     # &fromDate= &toDate= &overdue=1 &search= &page= &perPage=
     return svc.list_tasks(request.args, get_jwt_identity())
 
@@ -174,6 +174,105 @@ def api_reopen_request(task_id):
 @jwt_required()
 def api_reopen(task_id):
     return svc.reopen_direct(task_id, _body(), get_jwt_identity())        # { note? } higher level only
+
+
+# ── dashboards ──
+@mis_task_bp.route("/my-dashboard", methods=["GET"])
+@jwt_required()
+def api_person_dashboard():
+    # ?userId=<me or someone below me> &projectCode=<code>|company
+    return people.person_dashboard(request.args, get_jwt_identity())
+
+
+@mis_task_bp.route("/people", methods=["GET"])
+@jwt_required()
+def api_people():
+    # ?projectCode= &days=30 — superiors: pending / delayed / completed per person, project and team
+    return people.people_overview(request.args, get_jwt_identity())
+
+
+@mis_task_bp.route("/alerts", methods=["GET"])
+@jwt_required()
+def api_alerts():
+    return people.alerts(get_jwt_identity())
+
+
+@mis_task_bp.route("/alerts/read", methods=["POST"])
+@jwt_required()
+def api_alerts_read():
+    return people.read_alerts(_body(), get_jwt_identity())                # { ids }
+
+
+# ── repeating solo tasks ──
+@mis_task_bp.route("/series", methods=["GET"])
+@jwt_required()
+def api_series():
+    return recurring.list_series(get_jwt_identity())
+
+
+@mis_task_bp.route("/series", methods=["POST"])
+@jwt_required()
+def api_series_create():
+    # task fields + { startDate, startTime?, dueTime?, dueAfterDays?, repeat: { type, every?, unit?, weekdays?, dates?,
+    #   skipDaysOff?, endDate?, count? } }
+    return recurring.create_series(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/series/preview", methods=["POST"])
+@jwt_required()
+def api_series_preview():
+    return recurring.preview(_body(), get_jwt_identity())                 # { startDate, repeat }
+
+
+@mis_task_bp.route("/series/<int:series_id>", methods=["PUT"])
+@jwt_required()
+def api_series_update(series_id):
+    return recurring.update_series(series_id, _body(), get_jwt_identity())   # the whole form, or { isActive }
+
+
+# ── organisation tasks: accept, conflicts, rescheduling ──
+@mis_task_bp.route("/schedule-check", methods=["POST"])
+@jwt_required()
+def api_schedule_check_new():
+    return schedule.api_check_new(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/schedule-check", methods=["GET"])
+@jwt_required()
+def api_schedule_check(task_id):
+    return schedule.api_check_task(task_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/accept", methods=["POST"])
+@jwt_required()
+def api_accept(task_id):
+    return schedule.accept(task_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/reschedule-request", methods=["POST"])
+@jwt_required()
+def api_reschedule_request(task_id):
+    # { startDate, startTime, dueDate, dueTime, reason }
+    return schedule.request_reschedule(task_id, _body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/<int:task_id>/auto-reschedule", methods=["POST"])
+@jwt_required()
+def api_auto_reschedule(task_id):
+    return schedule.auto_reschedule(task_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/reschedule-requests", methods=["GET"])
+@jwt_required()
+def api_reschedule_requests():
+    # ?scope=decide | mine
+    return schedule.list_requests(request.args, get_jwt_identity())
+
+
+@mis_task_bp.route("/reschedule-requests/<int:request_id>/decide", methods=["POST"])
+@jwt_required()
+def api_reschedule_decide(request_id):
+    return schedule.decide(request_id, _body(), get_jwt_identity())       # { approve: bool, note? }
 
 
 # ── team tasks: members and their parts ──
