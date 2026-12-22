@@ -31,6 +31,7 @@ from app.modules.mis.common import (
     MisError, api, uid, parse_int, parse_date, choice, project_by_code, is_all, is_member, is_super,
     member_project_ids, notify, is_supervisor,
 )
+from app.modules.hr.org.hierarchy import relations
 from app.modules.mis.task import service as task_svc
 
 ENTITY = "task"                       # same activity stream as Self Task (one row = one item)
@@ -49,7 +50,8 @@ def _can_view(t, user_id):
     if t.work_item_type in TEAM_TYPES and t.project_id is not None:
         if is_super(user_id) or is_member(user_id, t.project_id):
             return True
-    if t.work_item_type == "Task" and is_supervisor(user_id):   # Team view: supervisors open anyone's task
+    if (t.work_item_type == "Task" and is_supervisor(user_id)
+            and not task_svc.hidden_by_tree(t, user_id)):       # Team view: supervisors open anyone's task
         return True
     return task_svc._can(t, user_id, "VIEW")
 
@@ -62,7 +64,7 @@ def _can_edit(t, user_id):
 
 
 def _can_delete(t, user_id):
-    return t.created_by == user_id or task_svc._covers(task_svc._scope(user_id, "EDIT"), t)
+    return t.created_by == user_id or task_svc._covers(task_svc._scope(user_id, "EDIT"), t, tree_grants=False)
 
 
 def _get(item_id, user_id, edit=False):
@@ -79,11 +81,7 @@ def _visible_filter(q, user_id):
     if is_super(user_id):
         return q
     scope = task_svc._scope(user_id, "VIEW")
-    conds = [MisTask.owner_user_id == user_id, MisTask.created_by == user_id]
-    if scope["users"]:
-        conds.append(MisTask.owner_user_id.in_(scope["users"]))
-    if scope["projects"]:
-        conds.append(MisTask.project_id.in_(scope["projects"]))
+    conds = [MisTask.owner_user_id == user_id, MisTask.created_by == user_id, task_svc.scope_filter(scope)]
     pids = member_project_ids(user_id)
     if pids:
         conds.append(db.and_(MisTask.work_item_type.in_(TEAM_TYPES), MisTask.project_id.in_(pids)))
@@ -389,7 +387,8 @@ def get_item(item_id, user_id):
     t = _get(item_id, user_id)
     out = _out(t, user_id)
     out["parent"] = _summary(t.parent) if t.parent and not t.parent.is_deleted else None
-    out["children"] = [_summary(c) for c in _live_children(t).order_by(MisTask.backlog_rank.asc().nullslast())]
+    out["children"] = [_summary(c) for c in _live_children(t).order_by(MisTask.backlog_rank.asc().nullslast())
+                       if not (c.work_item_type == "Task" and task_svc.hidden_by_tree(c, user_id))]
     out["links"] = [_link_out(l) for l in MisWorkItemLink.query.filter_by(work_item_id=t.id)
                     .order_by(MisWorkItemLink.id.asc()).all()]
     out["activity"] = [a.to_dict() for a in MisActivity.query.filter_by(entity_type=ENTITY, entity_id=t.id)
@@ -709,7 +708,8 @@ def my_access(user_id):
         "projects": [{"code": p.project_code, "name": p.project_name} for p in projects],
         "manageSprintProjects": [p.project_code for p in projects if can_manage_sprints(user_id, p.id)],
         "canManageCompanySprints": can_manage_sprints(user_id, None),
-        "canEditOthersTasks": bool(sup or task_svc._scope(user_id, "EDIT")["projects"]),
+        "canEditOthersTasks": bool(sup or task_svc._scope(user_id, "EDIT")["projects"]
+                                   or relations(user_id).below_any),
     })
 
 
@@ -752,7 +752,8 @@ def _local_day_start_utc(day):
 def team(args, user_id):
     """Who is doing what — one card per person, every Task (self-created or assigned, any sprint or none).
     Supervisors (common.is_supervisor) see ALL active users, including people with no work yet;
-    everyone else sees only themselves. ?projectCode=all|<code>|company &search="""
+    everyone else sees themselves and the people below them in the Organization Structure. Nobody
+    sees people above them there (super admin does). ?projectCode=all|<code>|company &search="""
     from app.models.misTask import APP_TZ
     from datetime import timedelta
     user_id = uid(user_id)
@@ -760,8 +761,11 @@ def team(args, user_id):
     pc = args.get("projectCode") or "all"
 
     uq = User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
+    tree = None if is_super(user_id) else relations(user_id)
     if not sup:
-        uq = uq.filter(User.id == user_id)
+        uq = uq.filter(User.id.in_({user_id} | tree.below_any))
+    elif tree and tree.above_any - tree.below_any:
+        uq = uq.filter(User.id.notin_(tree.above_any - tree.below_any))
     search = (args.get("search") or "").strip()
     if search:
         like = f"%{search}%"
@@ -781,6 +785,13 @@ def team(args, user_id):
         p = project_by_code(pc)
         q = q.filter(MisTask.project_id.is_(None) if p is None else MisTask.project_id == p.id)
     rows = q.all()
+    if tree:
+        def shown(t):
+            if t.owner_user_id == user_id:
+                return True
+            place = tree.verdict(t.owner_user_id, t.project_id)
+            return place is not False if sup else place is True
+        rows = [t for t in rows if shown(t)]
 
     def brief(t):
         return {"id": t.id, "code": t.task_code, "title": t.title, "type": t.work_item_type, "state": t.status,
@@ -832,7 +843,7 @@ def team(args, user_id):
     order = {"working": 0, "blocked": 1, "onHold": 2, "toDo": 3, "idle": 4}
     out = sorted(cards.values(), key=lambda c: (order[c["status"]], (c["name"] or "").lower()))
     return res("ok", {
-        "isSupervisor": sup,
+        "isSupervisor": bool(sup or tree.below_any),
         "today": today.isoformat(),
         "summary": {
             "people": len(out),

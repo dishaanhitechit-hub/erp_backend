@@ -191,7 +191,8 @@ def can_manage_sprints(user_id, project_id):
 def is_supervisor(user_id):
     """Sees EVERYONE's work on the Boards Team view: super admin, or anyone who holds Self Task view-all
     (self_task_all VIEW/EDIT), Task Dashboard (mis_task_dashboard VIEW/EDIT), Follow-up Board edit (task_tracker EDIT) or Sprint manage
-    (sprint_admin EDIT) in any project. Seeing is all it grants — editing keeps its own rules."""
+    (sprint_admin EDIT) in any project. Seeing is all it grants — editing keeps its own rules.
+    People above the user in the Organization Structure are still hidden (task_svc.hidden_by_tree)."""
     cache = g.setdefault("_mis_supervisor", {})
     if user_id not in cache:
         cache[user_id] = is_super(user_id) or any(

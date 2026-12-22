@@ -373,6 +373,10 @@ def create_app():
     from .modules.hr.dashboard.routes import hr_dashboard_bp
     app.register_blueprint(hr_dashboard_bp, url_prefix="/hr/dashboard")
 
+    from .models import orgStructure  # noqa — registers OrgNode with Alembic
+    from .modules.hr.org.routes import org_bp
+    app.register_blueprint(org_bp, url_prefix="/hr/org-structure")
+
     from .models import gang_tracker  # noqa — registers GangMember & GangFollowupLog with Alembic
     from .modules.hr.gang_tracker.routes import gang_tracker_bp
     app.register_blueprint(gang_tracker_bp, url_prefix="/hr/gang-tracker")
