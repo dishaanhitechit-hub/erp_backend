@@ -306,70 +306,6 @@ def delete_role(roleId):
     return res("Role deleted successfully")
 
 
-# Delete Designation
-def delete_project_designation(
-        projectId,
-        teamId,
-        designationId
-):
-
-    try:
-
-        pt = ProjectTeam.query.filter_by(
-
-            project_id=projectId,
-            designation_id=designationId,
-            team_id=teamId
-
-        ).first()
-
-        if not pt:
-
-            return res(
-                "Designation not found in this project",
-                code=404
-            )
-
-
-        ProjectDesignationPermission.query.filter_by(
-
-            project_id=projectId,
-            designation_id=designationId,
-            team_id=teamId
-
-        ).delete(
-            synchronize_session=False
-        )
-
-
-        ProjectUserRole.query.filter_by(
-
-            project_id=projectId,
-            designation_id=designationId,
-            team_id=teamId
-
-        ).delete(
-            synchronize_session=False
-        )
-
-
-        db.session.delete(pt)
-
-        db.session.commit()
-
-        return res(
-            "Designation removed from project"
-        )
-
-    except Exception as e:
-
-        db.session.rollback()
-
-        return res(
-            str(e),
-            code=500
-        )
-
 # Get Roles by Project
 def get_roles_by_project_code(projectCode):
     # Step 1: Get project using projectCode
@@ -761,66 +697,6 @@ def update_roles_by_project_code(projectCode, data):
 #     db.session.commit()
 #
 #     return res("Designation added", code=201)
-
-
-def add_designation_to_project(request):
-    data = request.get_json()
-
-    designation_name = data.get("designationName")
-    project_id = data.get("projectId")
-    team_id = data.get("teamId")
-
-    if not designation_name or not project_id or not team_id:
-        return res("Missing required fields", code=400)
-
-    # designation_name = designation_name.strip().lower()
-
-    designation = Designation.query.filter_by(name=designation_name).first()
-
-    if not designation:
-        designation = Designation(name=designation_name)
-        db.session.add(designation)
-        db.session.flush()
-
-    exists = ProjectTeam.query.filter_by(
-        project_id=project_id,
-        designation_id=designation.id,
-        team_id=team_id
-    ).first()
-
-    if exists:
-        return res("Designation already added in this team", code=400)
-
-    # table 1
-    pt = ProjectTeam(
-        project_id=project_id,
-        designation_id=designation.id,
-        team_id=team_id,
-        user_id=None
-    )
-    db.session.add(pt)
-
-    # table 2
-    pur = ProjectUserRole(
-        user_id=None,
-        project_id=project_id,
-        designation_id=designation.id,
-        team_id=team_id
-    )
-    db.session.add(pur)
-
-    db.session.commit()
-
-    team = Team.query.get(team_id)
-
-    data = [{
-        "designationName": designation.name,
-        "designationId": designation.id,
-        "teamId": team_id,
-        "teamName": team.team_type if team else None
-    }]
-
-    return res("Designation added to project", data, code=201)
 
 
 #  Get All Users

@@ -38,11 +38,6 @@ def _load_user_permissions(
         user_id=user_id
     ).all()
 
-    designation_ids=[
-        r.designation_id
-        for r in roles
-    ]
-
     role_ids=[r.id for r in roles]
 
     designation_permissions=(
@@ -65,13 +60,24 @@ def _load_user_permissions(
             ProjectDesignationPermission.action_id
         )
 
+        # designation AND section: "Guest" in SITE and "Guest" in HO share the
+        # designation row but each has its own rights
+        .join(
+            ProjectUserRole,
+            (ProjectUserRole.project_id
+             ==ProjectDesignationPermission.project_id)
+            & (ProjectUserRole.designation_id
+               ==ProjectDesignationPermission.designation_id)
+            & (ProjectUserRole.team_id
+               ==ProjectDesignationPermission.team_id)
+        )
+
         .filter(
-            ProjectDesignationPermission.project_id
+            ProjectUserRole.project_id
             ==project_id,
 
-            ProjectDesignationPermission
-            .designation_id
-            .in_(designation_ids)
+            ProjectUserRole.user_id
+            ==user_id
         )
 
         .all()
