@@ -5,12 +5,12 @@ from app.middleware.auth_middleware import login_required
 from app.response import res
 from flask import send_from_directory
 from app.middleware.role_middleware import require_super_admin
-from .service import ( create_user,create_project,delete_role,
-                       create_approval_path,get_approval_paths,get_roles_by_project_code,
+from .service import ( create_user,create_project,
+                       create_approval_path,get_approval_paths,
                        get_all_users,get_all_project,get_edit_users,
                        get_user_by_id,
                        update_user,get_project_by_id,update_project,
-                       update_roles_by_project_code,delete_project_location,
+                       delete_project_location,
                        create_project_location,update_project_location,get_project_locations,
                        employee_options,user_employee_sync,
                        )
@@ -96,117 +96,25 @@ def create_project_route():
 #     return res("Role updated successfully", result)
 
 
-@setting_bp.route("/delete-role/<int:role_id>", methods=["DELETE"])
-@login_required
-@require_super_admin
-def delete_role_route(role_id):
-    result = delete_role(role_id)
-
-    if "error" in result:
-        return res(result["error"], code=400)
-
-    return res("Role deleted successfully", result)
-
-
-@setting_bp.route("/project-role/<string:projectCode>", methods=["GET", "PUT"])
-@login_required
-@require_super_admin
-def handle_project_roles(projectCode):
-
-    if request.method == "GET":
-        return get_roles_by_project_code(projectCode)
-
-    if request.method == "PUT":
-        data = request.get_json()
-
-        if not data:
-            return res("No data provided", [], 400)
-
-        return update_roles_by_project_code(projectCode, data)
-
-# DESIGNATION
-
-@setting_bp.route("/designation", methods=["POST"])
-@login_required
-@require_super_admin
-def add_designation_route():
-    # {designationName, projectId, teamId, placement?: moves as in PUT /hr/org-structure}
-    return designation_service.create_node(request.get_json(silent=True) or {})
-
+# DESIGNATION — page rights only. Names and people: HR, /hr/org-structure/designations
 
 @setting_bp.route("/project-designations/<string:projectCode>", methods=["GET"])
 @login_required
 @require_super_admin
 def project_designations_route(projectCode):
-    # designations, people and rights counts of one project (hierarchy: /hr/org-structure)
-    return designation_service.get_tree(projectCode)
+    # designations, people and rights counts of one project
+    return designation_service.get_project_designations(projectCode)
 
 
-@setting_bp.route("/designation-node/<int:nodeId>", methods=["PUT", "DELETE"])
-@login_required
-@require_super_admin
-def designation_node_route(nodeId):
-    # PUT = any of {designationName, userId, permissions: ["<page>.VIEW", ...]}
-    if request.method == "DELETE":
-        return designation_service.delete_node(nodeId)
-    return designation_service.update_node(nodeId, request.get_json(silent=True) or {})
-
-
-@setting_bp.route("/designation-node/<int:nodeId>/permissions", methods=["GET"])
+@setting_bp.route("/designation-node/<int:nodeId>/permissions", methods=["GET", "PUT"])
 @login_required
 @require_super_admin
 def designation_permissions_route(nodeId):
+    # PUT = {permissions: ["<page>.VIEW", ...]} — the full list this designation should have
+    if request.method == "PUT":
+        data = request.get_json(silent=True) or {}
+        return designation_service.update_node(nodeId, {"permissions": data.get("permissions")})
     return designation_service.get_permissions(nodeId)
-
-
-@setting_bp.route("/user-options", methods=["GET"])
-@login_required
-@require_super_admin
-def user_options_route():
-    return designation_service.user_options()
-
-
-@setting_bp.route(
-    "/delete-project-designation",
-    methods=["DELETE"]
-)
-@login_required
-@require_super_admin
-def delete_project_designation_route():
-
-    data = request.get_json()
-
-    if not data:
-
-        return res(
-            "No data provided",
-            code=400
-        )
-
-    projectId = data.get(
-        "ProjectId"
-    )
-
-    teamId = data.get(
-        "TeamId"
-    )
-
-    designationId = data.get(
-        "DesignationId"
-    )
-
-    if not all([
-        projectId,
-        teamId,
-        designationId
-    ]):
-
-        return res(
-            "ProjectId, TeamId and DesignationId required",
-            code=400
-        )
-
-    return designation_service.delete_node_by_slot(projectId, teamId, designationId)
 
 
 # @setting_bp.route("/designations", methods=["GET"])

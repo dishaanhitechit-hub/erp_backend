@@ -24,14 +24,13 @@ class ProjectTeam(db.Model):
     # already duplicated before this rule hold "<key>#dup<id>" until they are renamed.
     name_key = db.Column(db.String(160), nullable=True)
 
-    # ── reporting hierarchy ──
-    # The designation this one reports to (may be in the other section).
+    # NOT USED: reporting lines live in org_nodes (app/models/orgStructure.py). The two
+    # columns were created by migration b8d4e1f7a3c6 and are kept until they are dropped.
     parent_id = db.Column(
         db.Integer,
         db.ForeignKey("project_teams.id", name="fk_project_teams_parent", ondelete="SET NULL"),
         nullable=True,
     )
-    # Position among siblings, left to right. NULL = not placed in the hierarchy yet.
     sort_order = db.Column(db.Integer, nullable=True)
 
     # relationships

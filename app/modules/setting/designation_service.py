@@ -1,8 +1,8 @@
 # app/modules/setting/designation_service.py
 """
-Designations of one project: who holds them and their page rights
-(Settings > Role & Designation), and the reporting hierarchy between them
-(HR > Organization Structure).
+Designations of one project: names and people are set by HR (HR > Organization
+Structure, app/modules/hr/org), page rights by super admin (Settings > Role & Designation). Who reports to whom is NOT kept here: that is
+org_nodes, HR > Organization Structure (app/modules/hr/org).
 
 A "node" is a project_teams row: one designation in the HO or SITE section of one
 project. Its person lives in project_user_roles (what the permission check reads)
@@ -12,9 +12,8 @@ Rules
   * a name is used once per project + section (case and spacing ignored); the same
     name is fine in the other section and in other projects. The database enforces
     it too (uq_project_team_name), so two people adding at once cannot get past it.
-  * the hierarchy is one chart per project; a SITE designation may report to an HO
-    one. sort_order NULL = not placed in the chart yet.
-  * the hierarchy is descriptive: it grants no rights.
+  * renaming moves this project's rows to another designations row, so its place in
+    the organization structure moves along (_rename).
 """
 
 from collections import Counter
@@ -27,6 +26,7 @@ from app.models.approval_path import ApprovalPath
 from app.models.designation import Designation
 from app.models.feature_page import FeaturePage
 from app.models.og_team import Team
+from app.models.orgStructure import OrgNode
 from app.models.permission_action import PermissionAction
 from app.models.project import Project
 from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
@@ -135,7 +135,7 @@ def _shares_slot(node):
 
 # ── read ─────────────────────────────────────────────────────────────────
 
-def get_tree(project_code, with_rights=True, extra=None):
+def get_project_designations(project_code):
     """The whole page in a fixed number of queries, whatever the project size.
     Rights are only counted here; the panel loads one designation's rights when opened."""
     project = Project.query.filter_by(project_code=project_code).first()
@@ -146,7 +146,7 @@ def get_tree(project_code, with_rights=True, extra=None):
         db.session.query(ProjectTeam, Designation.name)
         .outerjoin(Designation, Designation.id == ProjectTeam.designation_id)
         .filter(ProjectTeam.project_id == project.id)
-        .order_by(ProjectTeam.sort_order, ProjectTeam.id)
+        .order_by(ProjectTeam.id)
         .all()
     )
 
@@ -160,10 +160,9 @@ def get_tree(project_code, with_rights=True, extra=None):
         .order_by(ProjectUserRole.id)
     ):
         people.setdefault((desig_id, team_id), []).append({
-            "id": user_id, "name": username, "empCode": emp_code, "active": bool(active),
-            **({"loginName": login} if with_rights else {})})
+            "id": user_id, "name": username, "empCode": emp_code, "active": bool(active), "loginName": login})
 
-    counts = {} if not with_rights else {
+    counts = {
         (d, t, action): n
         for d, t, action, n in (
             db.session.query(
@@ -173,6 +172,14 @@ def get_tree(project_code, with_rights=True, extra=None):
             .filter(DesigPerm.project_id == project.id, DesigPerm.allowed.is_(True))
             .group_by(DesigPerm.designation_id, DesigPerm.team_id, PermissionAction.action_name))
     }
+
+    # who each one reports to, from the organization structure
+    placed = {n.id: n for n in db.session.query(
+        OrgNode.id, OrgNode.parent_id, OrgNode.designation_id, OrgNode.team_id, Designation.name)
+        .join(Designation, Designation.id == OrgNode.designation_id)
+        .filter(OrgNode.project_id == project.id)}
+    reports_to = {(n.designation_id, n.team_id): placed[n.parent_id].name
+                  for n in placed.values() if n.parent_id in placed}
 
     used = Counter((n.team_id, designation_key(name)) for n, name in nodes)
 
@@ -184,13 +191,12 @@ def get_tree(project_code, with_rights=True, extra=None):
             "id": n.id,
             "name": name or "",
             "teamId": n.team_id,
-            "parentId": n.parent_id,
-            "sortOrder": n.sort_order,
+            "reportsTo": reports_to.get(slot),
             "user": holders[0] if holders else None,
             "otherUsers": holders[1:],     # only old data has more than one
             "duplicate": used[(n.team_id, designation_key(name))] > 1,
-            **({"viewCount": counts.get((*slot, "VIEW"), 0),
-                "editCount": counts.get((*slot, "EDIT"), 0)} if with_rights else {}),
+            "viewCount": counts.get((*slot, "VIEW"), 0),
+            "editCount": counts.get((*slot, "EDIT"), 0),
         })
 
     return res("Designations fetched", {
@@ -200,7 +206,6 @@ def get_tree(project_code, with_rights=True, extra=None):
         "clientName": project.client_name,
         "teams": [{"id": t.id, "name": t.team_type} for t in Team.query.order_by(Team.id)],
         "nodes": out,
-        **(extra or {}),
     })
 
 
@@ -277,6 +282,29 @@ def _designation(name):
     return d
 
 
+def _remove_position(position):
+    """Take a place out of the organization structure; those under it move up."""
+    for child in OrgNode.query.filter_by(parent_id=position.id):
+        child.parent_id = position.parent_id if position.parent_id != child.id else None
+        child.offset_x = child.offset_y = 0
+    db.session.flush()
+    db.session.delete(position)
+    db.session.flush()
+
+
+def _move_position(node, designation_id):
+    """Keep the renamed designation's place in the organization structure."""
+    mine = _slot(OrgNode, node).first()
+    if not mine:
+        return
+    # a designation of that name deleted earlier may still have a place: it gives way
+    old = OrgNode.query.filter_by(project_id=node.project_id, team_id=node.team_id,
+                                  designation_id=designation_id).first()
+    if old:
+        _remove_position(old)
+    mine.designation_id = designation_id
+
+
 def _rename(node, name):
     """Other projects share the designations row, so this project's rows move to the
     row with the new name instead of the shared name being edited."""
@@ -298,6 +326,7 @@ def _rename(node, name):
             for model in (ProjectUserRole, DesigPerm):
                 _slot(model, node).update(
                     {"designation_id": target.id}, synchronize_session=False)
+            _move_position(node, target.id)
         node.designation_id = target.id
     node.name_key = designation_key(name)
     db.session.flush()
@@ -325,9 +354,8 @@ def create_node(data):
         db.session.add(ProjectUserRole(
             project_id=project.id, designation_id=designation.id, team_id=team.id))
         db.session.flush()
-        # drawn straight into the hierarchy: place it (and shift its siblings) too
-        if data.get("placement"):
-            _apply_moves(project.id, data["placement"], new_id=node.id)
+        if data.get("userId") not in (None, ""):
+            _assign(node, _int(data["userId"], "User"))
         return res("Designation added", [{
             "id": node.id, "designationId": node.designation_id, "designationName": name,
             "teamId": team.id, "teamName": team.team_type}], 201)
@@ -468,28 +496,15 @@ def _drop_creators(project, user_ids, pages):
 
 
 def delete_node(node_id):
-    """Remove the designation with its person and rights. Whoever reported to it
-    now reports to the designation above it."""
+    """Remove the designation with its person, its rights and its place in the
+    organization structure."""
     def work():
         node, _ = _node(node_id)
-        above = node.parent_id
-        siblings = (ProjectTeam.query
-                    .filter(ProjectTeam.project_id == node.project_id,
-                            ProjectTeam.sort_order.isnot(None),
-                            ProjectTeam.parent_id == above if above is not None
-                            else ProjectTeam.parent_id.is_(None))
-                    .order_by(ProjectTeam.sort_order, ProjectTeam.id).all())
-        children = (ProjectTeam.query.filter_by(parent_id=node.id)
-                    .order_by(ProjectTeam.sort_order, ProjectTeam.id).all())
-        order = []
-        for s in siblings:
-            order.extend(children if s.id == node.id else [s])
-        for i, n in enumerate(order):
-            n.parent_id, n.sort_order = above, i
-        db.session.flush()
-
         if not _shares_slot(node):
             _purge_slot(node.project_id, node.team_id, node.designation_id)
+            position = _slot(OrgNode, node).first()
+            if position:
+                _remove_position(position)
         project_id, team_id = node.project_id, node.team_id
         key = designation_key(node.designation.name) if node.designation else None
         db.session.delete(node)
@@ -500,64 +515,6 @@ def delete_node(node_id):
     return _run(work)
 
 
-def delete_node_by_slot(project_id, team_id, designation_id):
-    node = ProjectTeam.query.filter_by(
+def find_node(project_id, team_id, designation_id):
+    return ProjectTeam.query.filter_by(
         project_id=project_id, team_id=team_id, designation_id=designation_id).first()
-    if not node:
-        return res("Designation not found in this project", code=404)
-    return delete_node(node.id)
-
-
-# ── hierarchy ────────────────────────────────────────────────────────────
-
-def move_nodes(project_code, data):
-    def work():
-        project = Project.query.filter_by(project_code=project_code).first()
-        if not project:
-            raise Invalid("Project not found", 404)
-        _lock_project(project.id)
-        moves = data.get("moves")
-        if not isinstance(moves, list) or not moves:
-            raise Invalid("moves is required")
-        _apply_moves(project.id, moves)
-        return res("Hierarchy saved")
-    return _run(work)
-
-
-def _apply_moves(project_id, moves, new_id=None):
-    """moves: [{id, parentId, sortOrder}] — the changed designations only.
-    sortOrder null takes it out of the chart. The finished chart is checked as a
-    whole, so the order of the moves does not matter. In a create, id "new" is the
-    designation being created."""
-    if not isinstance(moves, list):
-        raise Invalid("moves is required")
-    nodes = {n.id: n for n in ProjectTeam.query
-             .filter_by(project_id=project_id).populate_existing()}
-
-    def ref(value):
-        if value == "new" and new_id:
-            return new_id
-        node_id = _int(value, "Designation")
-        if node_id not in nodes:
-            raise Invalid("A designation in this change no longer exists. Reload the page.", 409)
-        return node_id
-
-    for m in moves:
-        if not isinstance(m, dict):
-            raise Invalid("moves is not valid")
-        node = nodes[ref(m.get("id"))]
-        order = m.get("sortOrder")
-        parent = m.get("parentId")
-        node.sort_order = None if order is None else _int(order, "Position")
-        node.parent_id = None if parent is None or order is None else ref(parent)
-
-    for n in nodes.values():
-        seen, cur = {n.id}, n
-        while cur.parent_id is not None:
-            if cur.parent_id in seen:
-                raise Invalid("A designation cannot report to itself or to someone below it")
-            cur = nodes.get(cur.parent_id)
-            if cur is None or cur.sort_order is None:
-                raise Invalid("The designation above must be in the chart first. "
-                              "Reload the page and try again.", 409)
-            seen.add(cur.id)

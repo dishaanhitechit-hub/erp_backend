@@ -372,8 +372,6 @@ def create_app():
     app.register_blueprint(statutory_bp, url_prefix="/hr/statutory")
     from .modules.hr.dashboard.routes import hr_dashboard_bp
     app.register_blueprint(hr_dashboard_bp, url_prefix="/hr/dashboard")
-    from .modules.hr.org_structure.routes import org_structure_bp
-    app.register_blueprint(org_structure_bp, url_prefix="/hr/org-structure")
 
     from .models import orgStructure  # noqa — registers OrgNode with Alembic
     from .modules.hr.org.routes import org_bp

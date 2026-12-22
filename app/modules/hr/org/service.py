@@ -1,8 +1,10 @@
-"""Organization Structure — build the role tree of a project.
+"""Organization Structure — the designations of a project, their people, and the role tree.
+HR works here; the page rights of each designation are set by super admin in Settings.
 
-Access: org_structure.VIEW / EDIT in that project (Settings → Role & Designation); super admin
-always. The tree decides who sees whose tasks, so the permission is read from the database for
-the tree's own project, not from the login token of whichever project is open.
+Access: org_structure.VIEW / EDIT in that project (Settings → Role & Designation). Super admin
+only hands out that right and has no access here without holding it, like the other HR pages.
+The tree decides who sees whose tasks, so the permission is read from the database for the
+tree's own project, not from the login token of whichever project is open.
 """
 import re
 from collections import defaultdict
@@ -12,14 +14,19 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models.designation import Designation
+from app.models.feature_page import FeaturePage
 from app.models.orgStructure import OrgNode
+from app.models.permission_action import PermissionAction
 from app.models.project import Project
+from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
 from app.models.project_role import ProjectUserRole
 from app.models.og_team import Team
 from app.models.user import User
 from app.modules.hr.org.hierarchy import ancestors
 from app.modules.hr.org.suggest import suggest
-from app.modules.mis.common import MisError, api, has_perm, is_super, member_project_ids, parse_int, uid
+from app.modules.mis.common import MisError, api, member_project_ids, parse_int, uid
+from app.modules.setting import designation_service
+from app.modules.setting.permission_service import get_user_permissions
 from app.response import res
 
 PAGE = "org_structure"
@@ -32,6 +39,35 @@ DEFAULT_COLORS = ["#F9B90B", "#F25C7E", "#4B44D1", "#0E9384", "#D9622B", "#64748
 
 # ─────────────────────────────── access ────────────────────────────────
 
+def _can(user_id, project_id, action):
+    """The page right itself (EDIT implies VIEW) — no super admin shortcut.
+    A project where nobody holds EDIT yet (a new one) is open to those who hold it elsewhere,
+    otherwise its first designation could never be made."""
+    perms = get_user_permissions(project_id, user_id)
+    if perms.get(f"{PAGE}.EDIT") or (action == "VIEW" and perms.get(f"{PAGE}.VIEW")):
+        return True
+    editors = _editors()
+    return project_id not in editors and any(user_id in users for users in editors.values())
+
+
+def _editors():
+    """{project_id: {active users holding org_structure.EDIT there}}"""
+    out = defaultdict(set)
+    for pid, u in (
+        db.session.query(ProjectUserRole.project_id, ProjectUserRole.user_id)
+        .join(User, User.id == ProjectUserRole.user_id)
+        .join(DesigPerm, (DesigPerm.project_id == ProjectUserRole.project_id)
+              & (DesigPerm.designation_id == ProjectUserRole.designation_id)
+              & (DesigPerm.team_id == ProjectUserRole.team_id))
+        .join(FeaturePage, FeaturePage.id == DesigPerm.page_id)
+        .join(PermissionAction, PermissionAction.id == DesigPerm.action_id)
+        .filter(FeaturePage.page_code == PAGE, PermissionAction.action_name == "EDIT",
+                DesigPerm.allowed.is_(True), User.is_active.isnot(False))
+        .distinct()):
+        out[pid].add(u)
+    return out
+
+
 def _project(code, user_id, action):
     p = Project.query.filter_by(project_code=code).first() if code else None
     if not p:
@@ -40,7 +76,7 @@ def _project(code, user_id, action):
 
 
 def _allowed(project, user_id, action):
-    if not has_perm(user_id, project.id, PAGE, action):
+    if not _can(user_id, project.id, action):
         raise MisError("You do not have permission to change this structure" if action == "EDIT"
                        else "You do not have access to this structure", 403)
     return project
@@ -112,7 +148,7 @@ def _tree(project, user_id):
     placed = {n.role_key for n in nodes}
     unplaced = sorted((role(k) for k in roles if k not in placed),
                       key=lambda r: ((r["team"] or "").lower(), r["designation"].lower()))
-    can_edit = has_perm(user_id, project.id, PAGE, "EDIT")
+    can_edit = _can(user_id, project.id, "EDIT")
     return {
         "projectCode": project.project_code, "projectName": project.project_name,
         "canEdit": can_edit, "colors": _colors(project.id),
@@ -123,6 +159,7 @@ def _tree(project, user_id):
                    **_look(n), **role(n.role_key)}
                   for n in nodes],
         "unplaced": unplaced,
+        "teams": [{"id": t.id, "name": t.team_type} for t in Team.query.order_by(Team.id)],
     }
 
 
@@ -131,10 +168,14 @@ def list_projects(user_id):
     """Projects whose structure the user may open."""
     user_id = uid(user_id)
     q = Project.query.order_by(Project.project_code.asc())
-    if not is_super(user_id):
+    editors = _editors()
+    if any(user_id in users for users in editors.values()):      # also projects nobody manages yet
+        mine = member_project_ids(user_id)
+        q = [p for p in q if p.id in mine or p.id not in editors]
+    else:
         q = q.filter(Project.id.in_(member_project_ids(user_id) or {-1}))
     return res("ok", [{"code": p.project_code, "name": p.project_name} for p in q
-                      if has_perm(user_id, p.id, PAGE, "VIEW")])
+                      if _can(user_id, p.id, "VIEW")])
 
 
 @api
@@ -173,7 +214,7 @@ def add_node(data, user_id):
     did = parse_int(data.get("designationId"), "designationId", allow_none=False)
     tid = parse_int(data.get("teamId"), "teamId")
     if (did, tid) not in _roles(project.id):
-        raise MisError("This designation is not set for the project. Add it in Settings → Role & Designation first.")
+        raise MisError("This designation is not in the project any more. Refresh the page.")
     if OrgNode.query.filter_by(project_id=project.id, designation_id=did, team_id=tid).first():
         raise MisError("This designation is already in the structure", 409)
 
@@ -338,7 +379,7 @@ def auto_arrange(data, user_id):
 @api
 def remove_node(node_id, user_id):
     """Take a position out of the tree. Positions under it move up to its parent. The
-    designation itself stays in Role & Designation."""
+    designation itself stays in the project, as not placed."""
     user_id = uid(user_id)
     project, node = _node_for_edit(node_id, user_id)
     for child in OrgNode.query.filter_by(parent_id=node.id).all():
@@ -348,3 +389,59 @@ def remove_node(node_id, user_id):
     db.session.delete(node)
     db.session.commit()
     return res("Position removed from the structure", _tree(project, user_id))
+
+
+# ───────────────────────── designations and people ─────────────────────
+
+@api
+def list_people(project_code, user_id):
+    """Active users, to pick who holds a designation."""
+    _project(project_code, uid(user_id), "EDIT")
+    return designation_service.user_options()
+
+
+def _done(result, project_id, user_id):
+    """The fresh tree after a successful change, else the error as it is."""
+    body, code = result
+    if code >= 400:
+        return body, code
+    project = db.session.get(Project, project_id)
+    tree = _tree(project, user_id) if _can(user_id, project_id, "VIEW") else None
+    return res(body["message"], tree, code)
+
+
+def _designation_node(data, user_id):
+    project = _project(data.get("projectCode"), user_id, "EDIT")
+    node = designation_service.find_node(
+        project.id, parse_int(data.get("teamId"), "teamId"),
+        parse_int(data.get("designationId"), "designationId", allow_none=False))
+    if not node:
+        raise MisError("This designation no longer exists. Refresh the page.", 404)
+    return project.id, node.id
+
+
+@api
+def add_designation(data, user_id):
+    """{ projectCode, designationName, teamId, userId? } — it starts without page rights."""
+    user_id = uid(user_id)
+    project_id = _project(data.get("projectCode"), user_id, "EDIT").id
+    return _done(designation_service.create_node({
+        "designationName": data.get("designationName"), "teamId": data.get("teamId"),
+        "userId": data.get("userId"), "projectId": project_id}), project_id, user_id)
+
+
+@api
+def update_designation(data, user_id):
+    """{ projectCode, designationId, teamId, designationName?, userId? } — only what is sent."""
+    user_id = uid(user_id)
+    project_id, node_id = _designation_node(data, user_id)
+    changes = {k: data[k] for k in ("designationName", "userId") if k in data}
+    return _done(designation_service.update_node(node_id, changes), project_id, user_id)
+
+
+@api
+def delete_designation(data, user_id):
+    """{ projectCode, designationId, teamId } — with its person, rights and place in the tree."""
+    user_id = uid(user_id)
+    project_id, node_id = _designation_node(data, user_id)
+    return _done(designation_service.delete_node(node_id), project_id, user_id)
