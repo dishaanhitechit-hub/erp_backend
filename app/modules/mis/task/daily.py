@@ -1,12 +1,13 @@
 """
 MIS — Daily Task Report: one person's work of one day as a table
-(Type · Site · Task · Qty · Unit · Start · End · Minutes · % done).
+(Type · Site · Task · Qty · Completed qty · Unit · Start · End · Minutes · % done).
 
   * A person fills and changes only their own report. Seniors (Organization Structure) and holders of
     the view permissions read the reports of the people they may see, task by task (same rules as
     the Self Task page).
   * Times: from the work clock when it ran that day, otherwise typed. Typed times are stored in
     mis_task_day_logs and never reach the clock or the scores.
+  * % done = completed qty ÷ job qty. It is typed only when a task has no job qty, and for team parts.
   * % done is kept per day, so an old report shows what was true that day. 100 % = Done: the clock
     stops and the task locks. A task that was never started can be finished here once its
     times are typed.
@@ -17,6 +18,7 @@ A task is on a day's report when it was worked on, reported, created, planned or
 """
 from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal
 
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
@@ -141,6 +143,60 @@ def _clock(tasks, day):
 
 # ─────────────────────────────── the report ────────────────────────────
 
+def _dec(v):
+    """Two decimals, as the database keeps it."""
+    return round(Decimal(str(v)), 2)
+
+
+def _percent(done, qty):
+    """Rounded down, so only a full quantity is 100."""
+    return min(int(_dec(done) * 100 / _dec(qty)), 100)
+
+
+def _standing(tasks, day=None):
+    """({key: (% done, completed qty)}, {key: finished?}) — the latest record of each task up to that day.
+    key = (task, person) for a team part, (task, None) otherwise, so a reassigned task keeps its figure.
+    A 100 counts only while the task is still Done; after a reopen the last figure below 100 is shown again."""
+    by_id = {t.id: t for t in tasks}
+    now, finished = {}, {}
+    if not by_id:
+        return now, finished
+    q = MisTaskDayLog.query.filter(MisTaskDayLog.task_id.in_(by_id), MisTaskDayLog.progress.isnot(None))
+    if day:
+        q = q.filter(MisTaskDayLog.log_date <= day)
+    for x in q.order_by(MisTaskDayLog.log_date.asc(), MisTaskDayLog.updated_at.asc()):
+        t = by_id[x.task_id]
+        k = (t.id, x.user_id if t.is_team else None)
+        counted = x.done_qty is not None and t.job_qty       # the job qty may have been corrected since
+        pct = _percent(x.done_qty, t.job_qty) if counted else x.progress
+        finished[k] = pct == 100
+        if pct < 100:
+            now[k] = (pct, x.done_qty if counted else None)
+    return now, finished
+
+
+def completed_qty(task):
+    """What was last entered as completed, or None."""
+    x = (MisTaskDayLog.query.filter(MisTaskDayLog.task_id == task.id, MisTaskDayLog.progress.isnot(None))
+         .order_by(MisTaskDayLog.log_date.desc(), MisTaskDayLog.updated_at.desc()).first())
+    return x.done_qty if x else None
+
+
+def with_completion(rows, tasks):
+    """Add progress (0–100) and doneQty to task dicts of the list / detail."""
+    now, _ = _standing([t for t in tasks if not t.is_team])
+    for d in rows:
+        if d["status"] == "Done":
+            d["progress"], d["doneQty"] = 100, d["jobQty"]
+        elif d["isTeam"]:
+            size = d.get("teamSize")
+            d["progress"], d["doneQty"] = _percent(d.get("teamDone") or 0, size) if size else None, None
+        else:
+            pct, qty = now.get((d["id"], None), (0, None))
+            d["progress"], d["doneQty"] = pct, float(qty) if qty is not None else None
+    return rows
+
+
 def _collect(user_ids, day, with_open=False):
     """{user_id: [row]} — everything that belongs on those people's reports of that day."""
     lo, hi = _bounds(day)
@@ -166,7 +222,7 @@ def _collect(user_ids, day, with_open=False):
         MisTaskDayLog.progress == 100)}
 
     def belongs(t):
-        if (t.id, t.owner_user_id) in logs or t.id in clock or (with_open and t.status in OPEN_STATUSES):
+        if (t.id, t.owner_user_id) in logs or t.id in clock:
             return True
         if t.completed_at and t.completed_at < lo:          # finished on an earlier day
             return False
@@ -178,40 +234,39 @@ def _collect(user_ids, day, with_open=False):
             return True
         return lo <= t.created_at < hi and not t.start_date
 
-    items = [(t.owner_user_id, t, None) for t in own if belongs(t)]
+    items = []                                              # (person, task, team part, only pending?)
+    for t in own:
+        if belongs(t):
+            items.append((t.owner_user_id, t, None, False))
+        elif with_open and t.status in OPEN_STATUSES:
+            items.append((t.owner_user_id, t, None, True))
     parts = (db.session.query(MisTaskMember, MisTask).join(MisTask, MisTask.id == MisTaskMember.task_id)
              .filter(MisTaskMember.user_id.in_(user_ids), MisTaskMember.is_removed.is_(False),
                      MisTask.is_deleted.is_(False), MisTask.is_team.is_(True), MisTask.status != "Cancelled"))
     for m, t in parts:
         worked = m.started_at and m.started_at < hi and (m.completed_at is None or m.completed_at >= lo)
         is_open = with_open and m.status in ("Pending", "In Progress")
-        if (t.id, m.user_id) in logs or worked or is_open:
-            items.append((m.user_id, t, m))
+        reported = bool((t.id, m.user_id) in logs or worked)
+        if reported or is_open:
+            items.append((m.user_id, t, m, not reported))
 
-    # % done as it stood at the end of that day = the latest record up to it. A 100 counts only while the
-    # task is still Done; after a reopen the last figure below 100 is shown again.
-    progress, finished = {}, {}
-    if items:
-        for x in (MisTaskDayLog.query.filter(
-                MisTaskDayLog.task_id.in_({t.id for _, t, _ in items}), MisTaskDayLog.user_id.in_(user_ids),
-                MisTaskDayLog.log_date <= day, MisTaskDayLog.progress.isnot(None))
-                .order_by(MisTaskDayLog.log_date.asc())):
-            k = (x.task_id, x.user_id)
-            finished[k] = x.progress == 100
-            if x.progress < 100:
-                progress[k] = x.progress
+    standing, finished = _standing({t for _, t, _, _ in items}, day)     # as it stood at the end of that day
 
     out = defaultdict(list)
-    for uid, t, m in items:
+    for uid, t, m, pending in items:
+        k = (t.id, uid if m else None)
         done_at = m.completed_at if m else (t.completed_at if t.status == "Done" else None)
-        out[uid].append(_row(uid, t, m, clock.get(t.id), logs.get((t.id, uid)), progress.get((t.id, uid)),
-                             done=bool(done_at and (done_at < hi or finished.get((t.id, uid))))))
+        out[uid].append(_row(uid, t, m, clock.get(t.id), logs.get((t.id, uid)), standing.get(k),
+                             done=bool(done_at and (done_at < hi or finished.get(k))), pending=pending))
     for rows in out.values():
         rows.sort(key=lambda r: (r["startTime"] is None, r["startTime"] or "", r["taskId"]))
     return out
 
 
-def _row(uid, t, part, clock, log, progress, done):
+def _row(uid, t, part, clock, log, standing, done, pending):
+    progress, qty = standing or (0, None)
+    if done:
+        progress, qty = 100, None if part else t.job_qty
     start = clock["start"] if clock else log.start_time if log else None
     end = clock["end"] if clock else log.end_time if log else None
     return {
@@ -219,11 +274,13 @@ def _row(uid, t, part, clock, log, progress, done):
         "part": part.part if part else None, "isTeam": bool(t.is_team), "userId": uid,
         "taskType": t.task_type, "siteCode": t.project.project_code if t.project else None,
         "jobQty": float(t.job_qty) if t.job_qty is not None else None, "jobUnit": t.job_unit,
+        "doneQty": float(qty) if qty is not None else None,
         "startTime": _hm(start), "endTime": _hm(end),
         "timeSource": "clock" if clock else "typed" if start or end else None,
         "isRunning": bool(clock and clock["end"] is None),
         "minutes": clock["minutes"] if clock else _minutes(start, end),
-        "progress": 100 if done else progress or 0, "isDone": done,
+        "progress": progress, "isDone": done, "status": t.status,
+        "isPending": pending,                               # an open task nothing was reported for that day
         "isLocked": t.is_locked or bool(part and part.status in ("Done", "Closed")),
     }
 
@@ -323,9 +380,19 @@ def _save(t, user_id, day, data, team=False):
             log.end_time = svc._time(data["endTime"], "End time")
         if log.start_time and log.end_time and log.end_time <= log.start_time:
             raise _Err("End time must be after start time")
-    if data.get("progress") in (None, ""):
+    if data.get("doneQty") not in (None, ""):
+        if team:
+            raise _Err("In a team task each member reports the % of their own part")
+        if not t.job_qty:
+            raise _Err("Enter the job qty first")
+        qty = _dec(svc._num(data["doneQty"], "Completed qty"))
+        if qty > t.job_qty:
+            raise _Err(f"Completed qty cannot be more than the job qty ({float(t.job_qty):g})")
+        log.done_qty, pct = qty, _percent(qty, t.job_qty)
+    elif data.get("progress") not in (None, ""):
+        log.done_qty, pct = None, _progress(data["progress"])
+    else:
         return
-    pct = _progress(data["progress"])
     if pct < 100:
         log.progress = pct
         return
@@ -369,14 +436,24 @@ def save_row(task_id, data, user_id):
         raise _Err("Your part is finished", 409)
     if t.status == "Cancelled":
         raise _Err("This task is cancelled", 409)
-    _save(t, user_id, day, data, team=t.is_team)
+    fields = {k: data[k] for k in ("jobQty", "jobUnit") if k in data}
+    if fields:
+        if t.is_team:
+            raise _Err("Change the job qty from the task itself")
+        old = (t.job_qty, t.job_unit)
+        svc._apply_fields(t, {**fields, **({"doneQty": 1} if data.get("doneQty") not in (None, "") else {})})
+        if (t.job_qty, t.job_unit) != old:
+            qty = f"{float(t.job_qty):g}" if t.job_qty else "-"
+            svc._log(t.id, user_id, "UPDATED", old="job qty", new=f"{qty} {t.job_unit or ''}".strip())
+    if set(data) - {"date", "jobQty", "jobUnit"}:
+        _save(t, user_id, day, data, team=t.is_team)
     _commit()
     return res("Saved", {"taskId": t.id, "status": t.status})
 
 
 @_wrap
 def add_row(data, user_id):
-    """{ date, title, taskType, projectCode, jobQty, jobUnit, startTime?, endTime?, progress? }"""
+    """{ date, title, taskType, projectCode, jobQty, jobUnit, doneQty?, startTime?, endTime?, progress? }"""
     user_id = _uid(user_id)
     day = _day(data.get("date"))
     project = svc._project(data.get("projectCode"))
@@ -386,6 +463,6 @@ def add_row(data, user_id):
                 priority=DEFAULT_PRIORITY, status="To Do", start_date=day)
     svc._apply_fields(t, {k: data[k] for k in ("title", "taskType", "jobQty", "jobUnit") if k in data})
     svc._insert(t, user_id)
-    _save(t, user_id, day, {k: data[k] for k in ("startTime", "endTime", "progress") if data.get(k) not in (None, "")})
+    _save(t, user_id, day, {k: data[k] for k in ("startTime", "endTime", "doneQty", "progress") if data.get(k) not in (None, "")})
     _commit()
     return res("Task added", t.to_dict(), 201)

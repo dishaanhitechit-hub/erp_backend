@@ -26,6 +26,10 @@ class OrgNode(db.Model):
     # branch below moves along and new positions still find room. Looks only, no meaning for access.
     offset_x = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     offset_y = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    # more looks only: 2 = drawn as a grandchild (one row lower, that level's colour) though it still
+    # reports straight to parent_id; child_side = where the people below are drawn (NULL = automatic)
+    level_gap = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    child_side = db.Column(db.String(10))               # bottom | left | right
 
     updated_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)

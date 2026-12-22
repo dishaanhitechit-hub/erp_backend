@@ -16,6 +16,7 @@ The permission is granted by super admin per project (Settings → Role & Design
 from app.utils.pagination import set_pagination
 import logging
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from flask import g
 from sqlalchemy import and_, or_, func
@@ -302,7 +303,15 @@ def _apply_fields(task, data):
                 raise _Err(f"Unknown task type {code}")
         task.task_type = code
     if "jobQty" in data:
-        task.job_qty = _num(data["jobQty"], "Job qty")
+        qty = _num(data["jobQty"], "Job qty")
+        qty = round(Decimal(str(qty)), 2) if qty is not None else None
+        if task.id and qty and qty != task.job_qty and "doneQty" not in data and not task.is_team:
+            from app.modules.mis.task.daily import completed_qty
+            done = completed_qty(task)
+            if done and qty <= done:
+                raise _Err(f"{float(done):g} is already completed, so the job qty must be more than that. "
+                           "To finish the task, enter the completed qty in the Daily Task Sheet.")
+        task.job_qty = qty
     if "jobUnit" in data:
         task.job_unit = (str(data.get("jobUnit") or "").strip() or None)
         if task.job_unit and len(task.job_unit) > 50:
@@ -511,8 +520,10 @@ def list_tasks(args, user_id):
             .offset((page - 1) * per_page).limit(per_page).all())
     set_pagination(total, page, per_page)  # standard top-level "pagination"
     cal = wh.calendar()
+    from app.modules.mis.task.daily import with_completion
+    items = _with_team_summary(_with_reopen_flags([{**t.to_dict(today), **task_scores(t, cal=cal)} for t in rows]), user_id)
     return res("ok", {
-        "items": _with_team_summary(_with_reopen_flags([{**t.to_dict(today), **task_scores(t, cal=cal)} for t in rows]), user_id),
+        "items": with_completion(items, rows),
         "total": total, "page": page, "perPage": per_page,
     })
 
@@ -525,7 +536,8 @@ def get_task(task_id, user_id):
         raise _Err("You do not have access to this task", 403)
     acts = (MisActivity.query.filter_by(entity_type=ENTITY, entity_id=t.id)
             .order_by(MisActivity.created_at.desc(), MisActivity.id.desc()).all())
-    out = {**t.to_dict(), **task_scores(t)}
+    from app.modules.mis.task.daily import with_completion
+    out = with_completion([{**t.to_dict(), **task_scores(t)}], [t])[0]
     out["activity"] = [a.to_dict() for a in acts]
     out["canEdit"] = _can(t, user_id, "EDIT") and not t.is_locked
     out["canStart"] = _can(t, user_id, "EDIT") and t.status == "To Do" and not t.is_team

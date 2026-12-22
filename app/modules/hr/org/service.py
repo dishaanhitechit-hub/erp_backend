@@ -4,6 +4,7 @@ Access: org_structure.VIEW / EDIT in that project (Settings → Role & Designati
 always. The tree decides who sees whose tasks, so the permission is read from the database for
 the tree's own project, not from the login token of whichever project is open.
 """
+import re
 from collections import defaultdict
 
 from sqlalchemy import func
@@ -17,11 +18,16 @@ from app.models.project_role import ProjectUserRole
 from app.models.og_team import Team
 from app.models.user import User
 from app.modules.hr.org.hierarchy import ancestors
+from app.modules.hr.org.suggest import suggest
 from app.modules.mis.common import MisError, api, has_perm, is_super, member_project_ids, parse_int, uid
 from app.response import res
 
 PAGE = "org_structure"
 PLACEMENTS = ("root", "child", "parent", "parallel")
+SIDES = ("bottom", "left", "right")
+MAX_GAP = 4
+COLORS_KEY = "org.level_colors."                         # + project id, in app_setting
+DEFAULT_COLORS = ["#F9B90B", "#F25C7E", "#4B44D1", "#0E9384", "#D9622B", "#64748B"]
 
 
 # ─────────────────────────────── access ────────────────────────────────
@@ -69,10 +75,24 @@ def _roles(project_id):
     for did, tid, u in q:
         users = out[(did, tid)]
         if u and all(x["id"] != u.id for x in users):
-            users.append({"id": u.id, "name": u.username, "empCode": u.emp_code, "active": u.is_active is not False})
+            users.append({"id": u.id, "name": u.username, "empCode": u.emp_code, "active": u.is_active is not False,
+                          "photo": u.profile_picture})
     for users in out.values():
         users.sort(key=lambda x: (x["name"] or "").lower())
     return out
+
+
+def _look(n=None):
+    return {"dx": n.offset_x if n else 0, "dy": n.offset_y if n else 0,
+            "levelGap": n.level_gap if n else 1, "childSide": n.child_side if n else None}
+
+
+def _colors(project_id):
+    """Colour per level, top first; levels past the end repeat the last one."""
+    from app.models.issueTracker import AppSetting
+    row = db.session.get(AppSetting, f"{COLORS_KEY}{project_id}")
+    saved = (row.value if row else None) or []
+    return saved + DEFAULT_COLORS[len(saved):]
 
 
 def _tree(project, user_id):
@@ -92,12 +112,15 @@ def _tree(project, user_id):
     placed = {n.role_key for n in nodes}
     unplaced = sorted((role(k) for k in roles if k not in placed),
                       key=lambda r: ((r["team"] or "").lower(), r["designation"].lower()))
+    can_edit = has_perm(user_id, project.id, PAGE, "EDIT")
     return {
         "projectCode": project.project_code, "projectName": project.project_name,
-        "canEdit": has_perm(user_id, project.id, PAGE, "EDIT"),
+        "canEdit": can_edit, "colors": _colors(project.id),
+        # no tree yet: a suggested one, only for people who can save it
+        "draft": [{**_look(), "inSettings": True, **n} for n in suggest(unplaced)] if can_edit and not nodes else [],
         # inSettings False: the designation was removed from Role & Designation after it was placed
         "nodes": [{"id": n.id, "parentId": n.parent_id, "inSettings": n.role_key in roles,
-                   "dx": n.offset_x, "dy": n.offset_y, **role(n.role_key)}
+                   **_look(n), **role(n.role_key)}
                   for n in nodes],
         "unplaced": unplaced,
     }
@@ -139,7 +162,8 @@ def _node_in(project_id, node_id, field):
 @api
 def add_node(data, user_id):
     """{ projectCode, designationId, teamId, placement: root|child|parent|parallel, refNodeId }
-    parent = the new position goes between refNode and whoever it reported to."""
+    parent = the new position goes between refNode and whoever it reported to.
+    levelGap (child only): 2 = drawn as a grandchild."""
     user_id = uid(user_id)
     project = _project(data.get("projectCode"), user_id, "EDIT")
     _lock(project.id)
@@ -155,7 +179,9 @@ def add_node(data, user_id):
 
     ref = None if placement == "root" else _node_in(project.id, data.get("refNodeId"), "refNodeId")
     parent_id = None if ref is None else ref.id if placement == "child" else ref.parent_id
+    gap = _gap(data.get("levelGap")) if placement == "child" else ref.level_gap if placement == "parallel" else 1
     node = OrgNode(project_id=project.id, designation_id=did, team_id=tid, parent_id=parent_id, updated_by=user_id,
+                   level_gap=gap,
                    sort_order=ref.sort_order if placement == "parent" else _next_order(project.id, parent_id))
     db.session.add(node)
     try:
@@ -166,6 +192,7 @@ def add_node(data, user_id):
         ref.parent_id, ref.updated_by = node.id, user_id
         # the new card takes over the place, the branch stays where it was put
         node.offset_x, node.offset_y, ref.offset_x, ref.offset_y = ref.offset_x, ref.offset_y, 0, 0
+        ref.level_gap = max(1, ref.level_gap - 1)          # fills one of the skipped levels, if any
     db.session.commit()
     return res("Position added", _tree(project, user_id), 201)
 
@@ -187,11 +214,102 @@ def move_node(node_id, data, user_id):
         node.sort_order = _next_order(project.id, parent_id)
         node.parent_id, node.updated_by = parent_id, user_id
         node.offset_x = node.offset_y = 0                  # goes to its place under the new senior
+        node.level_gap = 1
         db.session.commit()
     return res("Reporting line changed", _tree(project, user_id))
 
 
 MAX_OFFSET = 20000
+
+
+def _gap(v):
+    return min(MAX_GAP, parse_int(v, "levelGap", minimum=1) or 1)
+
+
+def _side(v):
+    if v not in (None, "", *SIDES):
+        raise MisError(f"childSide must be one of {', '.join(SIDES)}")
+    return v or None
+
+
+def _offset(v, field):
+    return min(MAX_OFFSET, parse_int(v, field, minimum=-MAX_OFFSET, allow_none=False))
+
+
+@api
+def set_look(node_id, data, user_id):
+    """{ levelGap?, childSide? } — how a card and the people below it are drawn. No access change."""
+    user_id = uid(user_id)
+    n = OrgNode.query.get(node_id)
+    if not n:
+        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
+    project = _allowed(Project.query.get(n.project_id), user_id, "EDIT")
+    if "levelGap" in data:
+        n.level_gap = _gap(data["levelGap"])
+    if "childSide" in data:
+        n.child_side = _side(data["childSide"])
+    db.session.commit()
+    return res("Saved", _tree(project, user_id))
+
+
+def _save_colors(project_id, colors, user_id):
+    from app.models.issueTracker import AppSetting
+    if not isinstance(colors, list) or len(colors) > 20 or \
+            any(not re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors):
+        raise MisError("Colours must be a list like #4B44D1")
+    key = f"{COLORS_KEY}{project_id}"
+    row = db.session.get(AppSetting, key)
+    if row is None:
+        row = AppSetting(key=key)
+        db.session.add(row)
+    row.value, row.updated_by = colors, user_id
+
+
+@api
+def set_colors(data, user_id):
+    """{ projectCode, colors: ["#F9B90B", …] } — one per level, top first."""
+    user_id = uid(user_id)
+    project = _project(data.get("projectCode"), user_id, "EDIT")
+    _save_colors(project.id, data.get("colors"), user_id)
+    db.session.commit()
+    return res("Colours saved", {"colors": _colors(project.id)})
+
+
+@api
+def save_draft(data, user_id):
+    """{ projectCode, colors?, nodes: [{ id, parentId, designationId, teamId, dx, dy, levelGap, childSide }] }
+    Saves the checked draft as the project's first tree. ids are the page's own, only to link the rows."""
+    user_id = uid(user_id)
+    project = _project(data.get("projectCode"), user_id, "EDIT")
+    _lock(project.id)
+    if OrgNode.query.filter_by(project_id=project.id).first():
+        raise MisError("Someone has already saved a structure for this project. Refresh the page.", 409)
+    rows = data.get("nodes") or []
+    if not rows:
+        raise MisError("The structure is empty")
+    roles, made, up = _roles(project.id), {}, {}
+    for i, r in enumerate(rows):
+        key = (parse_int(r.get("designationId"), "designationId", allow_none=False), parse_int(r.get("teamId"), "teamId"))
+        if key not in roles:
+            raise MisError("A designation in this draft is no longer set for the project. Refresh the page.", 409)
+        made[r.get("id")] = OrgNode(
+            project_id=project.id, designation_id=key[0], team_id=key[1], sort_order=i, updated_by=user_id,
+            offset_x=_offset(r.get("dx") or 0, "dx"), offset_y=_offset(r.get("dy") or 0, "dy"),
+            level_gap=_gap(r.get("levelGap")), child_side=_side(r.get("childSide")))
+        up[r.get("id")] = r.get("parentId")
+    if len(made) != len(rows) or len({n.role_key for n in made.values()}) != len(rows):
+        raise MisError("A designation is in the draft twice")
+    for rid, pid in up.items():
+        if pid is not None and (pid not in made or pid == rid or rid in ancestors(pid, up)):
+            raise MisError("The reporting lines in this draft are not valid")
+    db.session.add_all(made.values())
+    db.session.flush()
+    for rid, pid in up.items():
+        made[rid].parent_id = made[pid].id if pid is not None else None
+    if data.get("colors"):
+        _save_colors(project.id, data["colors"], user_id)
+    db.session.commit()
+    return res("Structure saved", _tree(project, user_id), 201)
 
 
 @api
@@ -202,8 +320,7 @@ def place_node(node_id, data, user_id):
     if not n:
         raise MisError("This position is no longer in the structure. Refresh the page.", 404)
     _allowed(Project.query.get(n.project_id), user_id, "EDIT")
-    dx, dy = (parse_int(data.get(k), k, minimum=-MAX_OFFSET, allow_none=False) for k in ("dx", "dy"))
-    n.offset_x, n.offset_y = min(dx, MAX_OFFSET), min(dy, MAX_OFFSET)
+    n.offset_x, n.offset_y = _offset(data.get("dx"), "dx"), _offset(data.get("dy"), "dy")
     db.session.commit()
     return res("Saved", {"id": n.id, "dx": n.offset_x, "dy": n.offset_y})
 

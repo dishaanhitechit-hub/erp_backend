@@ -314,6 +314,7 @@ class MisTaskDayLog(db.Model):
     start_time = db.Column(db.Time)                     # local, typed
     end_time = db.Column(db.Time)
     progress = db.Column(db.Integer)                    # 0–100, total finished at the end of that day
+    done_qty = db.Column(db.Numeric(12, 2))             # total completed of the job qty by then; gives the progress
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 

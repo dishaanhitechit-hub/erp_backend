@@ -40,6 +40,25 @@ def api_place(node_id):
     return svc.place_node(node_id, _body(), get_jwt_identity())
 
 
+@org_bp.route("/nodes/<int:node_id>/look", methods=["PUT"])
+@jwt_required()
+def api_look(node_id):
+    return svc.set_look(node_id, _body(), get_jwt_identity())
+
+
+@org_bp.route("/colors", methods=["POST"])
+@jwt_required()
+def api_colors():
+    # POST, not PUT: PUT /hr/org-structure/<project_code> belongs to modules/hr/org_structure
+    return svc.set_colors(_body(), get_jwt_identity())
+
+
+@org_bp.route("/draft", methods=["POST"])
+@jwt_required()
+def api_draft():
+    return svc.save_draft(_body(), get_jwt_identity())
+
+
 @org_bp.route("/arrange", methods=["POST"])
 @jwt_required()
 def api_arrange():
