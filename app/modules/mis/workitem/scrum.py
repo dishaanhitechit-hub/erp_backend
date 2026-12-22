@@ -64,7 +64,8 @@ def standup(sprint_id, args, user_id):
     since_day = _previous_work_day(today)
     since = _utc(datetime.combine(since_day, _time.min))
 
-    items = MisTask.query.filter(MisTask.sprint_id == s.id, MisTask.is_deleted.is_(False)).all()
+    items = [t for t in MisTask.query.filter(MisTask.sprint_id == s.id, MisTask.is_deleted.is_(False)).all()
+             if not (t.work_item_type == "Task" and wi.task_svc.hidden_by_tree(t, user_id))]
     by_id = {t.id: t for t in items}
     acts = (MisActivity.query.filter(MisActivity.entity_type == wi.ENTITY,
                                      MisActivity.entity_id.in_(list(by_id) or [-1]),

@@ -8,6 +8,8 @@ Access rules
   * `self_task_all.EDIT` in a project  → the same, plus edit / assign / delete.
   * `mis_task_dashboard.VIEW/EDIT`     → the Task Dashboard; also sees (not edits) others' tasks
                                          like self_task_all.VIEW. EDIT also sets the working hours.
+  * Organization Structure (HRMS, app/modules/hr/org/hierarchy.py) → people BELOW me: view, edit,
+    assign, decide reopen (not delete). People ABOVE me: never, even with the permissions above.
   * super_admin → everything, company-wide.
 The permission is granted by super admin per project (Settings → Role & Designation).
 """
@@ -16,7 +18,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from flask import g
-from sqlalchemy import or_, func
+from sqlalchemy import and_, or_, func
 
 from app.extensions import db
 from app.response import res
@@ -27,6 +29,7 @@ from app.models.misTask import (
 from app.models.user import User
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
+from app.modules.hr.org.hierarchy import relations
 from app.modules.mis.task.scores import task_scores, summary as score_summary
 from app.modules.mis.task import workhours as wh
 
@@ -76,7 +79,9 @@ def _is_super(user_id):
 def _scope(user_id, action):
     """
     Users and projects whose tasks `user_id` may VIEW/EDIT through the permission.
-    Returns None for super admin (= everything), else {"users": set, "projects": set}.
+    Returns None for super admin (= everything), else {"users": set, "projects": set,
+    "tree": Relations}. Read it through _covers / scope_filter / scope_people — the tree can
+    add people below me and take away people above me.
     Cached on flask.g for the request.
     """
     cache = g.setdefault("_mis_scope", {})
@@ -114,15 +119,51 @@ def _scope(user_id, action):
             .filter(ProjectUserRole.project_id.in_(allowed), ProjectUserRole.user_id.isnot(None))
             .distinct().all()
         }
-    out = {"users": users, "projects": allowed}
+    out = {"users": users, "projects": allowed, "tree": relations(user_id)}
     cache[key] = out
     return out
 
 
-def _covers(scope, task):
+def _covers(scope, task, tree_grants=True):
+    """tree_grants=False: being above the owner is not enough (deleting needs the permission)."""
     if scope is None:
         return True
+    place = scope["tree"].verdict(task.owner_user_id, task.project_id)
+    if place is False:                                   # the owner is above me
+        return False
+    if place and tree_grants:
+        return True
     return task.owner_user_id in scope["users"] or (task.project_id in scope["projects"])
+
+
+def scope_filter(scope):
+    """SQL twin of _covers, for a scope that is not None (= not super admin)."""
+    tree = scope["tree"]
+    perms = []
+    if scope["users"]:
+        perms.append(MisTask.owner_user_id.in_(scope["users"]))
+    if scope["projects"]:
+        perms.append(MisTask.project_id.in_(scope["projects"]))
+    granted = tree.granted_sql(MisTask.owner_user_id, MisTask.project_id)
+    if not perms:
+        return granted
+    not_above = tree.not_above_sql(MisTask.owner_user_id)
+    allowed = or_(*perms) if not_above is None else and_(or_(*perms), not_above)
+    return or_(granted, allowed)
+
+
+def scope_people(scope):
+    """User ids whose tasks the scope opens (in full or for some project)."""
+    return (scope["users"] - scope["tree"].above_any) | scope["tree"].below_any
+
+
+def hidden_by_tree(task, user_id):
+    """The owner is above me in the Organization Structure and I have no part in this task."""
+    if user_id in (task.owner_user_id, task.created_by) or _is_super(user_id):
+        return False
+    if relations(user_id).verdict(task.owner_user_id, task.project_id) is not False:
+        return False
+    return not (task.is_team and _member_row(task, user_id) is not None)
 
 
 def _can(task, user_id, action):
@@ -150,6 +191,8 @@ def _can_assign_to(user_id, target_id, project):
     scope = _scope(user_id, "EDIT")
     if scope is None:
         return True
+    if scope["tree"].verdict(target_id, project.id if project is not None else None):
+        return True                                      # below me in the Organization Structure
     if project is not None:
         if project.id not in scope["projects"]:
             return False
@@ -391,14 +434,10 @@ def _scoped_query(user_id, scope_name, project_code=None):
     elif scope_name in ("team", "all"):
         scope = _scope(user_id, "VIEW")
         if scope is not None:
-            if not scope["users"] and not scope["projects"]:
+            if not scope["projects"] and not scope_people(scope):
                 raise _Err("You do not have permission to view other users' tasks", 403)
             conds = [MisTask.owner_user_id == user_id, MisTask.created_by == user_id,
-                     MisTask.id.in_(_member_task_ids(user_id))]
-            if scope["users"]:
-                conds.append(MisTask.owner_user_id.in_(scope["users"]))
-            if scope["projects"]:
-                conds.append(MisTask.project_id.in_(scope["projects"]))
+                     MisTask.id.in_(_member_task_ids(user_id)), scope_filter(scope)]
             q = q.filter(or_(*conds))
     else:
         raise _Err("scope must be mine, my_all, self, team_task, assigned_by_me, team or all")
@@ -641,7 +680,7 @@ def delete_task(task_id, user_id):
     user_id = _uid(user_id)
     t = _get_task(task_id)
     own = t.created_by == user_id
-    if not own and not _covers(_scope(user_id, "EDIT"), t):
+    if not own and not _covers(_scope(user_id, "EDIT"), t, tree_grants=False):
         raise _Err("Only the creator or a permitted manager can delete this task", 403)
     _require_unlocked(t)
     t.is_deleted = True
@@ -691,8 +730,8 @@ def my_access(user_id):
     edit = _scope(user_id, "EDIT")
     return res("ok", {
         "isSuperAdmin": view is None,
-        "canViewOthers": view is None or bool(view["users"] or view["projects"]),
-        "canEditOthers": edit is None or bool(edit["users"] or edit["projects"]),
+        "canViewOthers": view is None or bool(view["projects"] or scope_people(view)),
+        "canEditOthers": edit is None or bool(edit["projects"] or scope_people(edit)),
         "canDashboard": wh.can_view_dashboard(user_id),
         "canSetHours": wh.can_manage(user_id),
         "workHours": wh.get_settings(),
@@ -722,13 +761,13 @@ def assignable_users(args, user_id):
     q = User.query.filter(or_(User.is_active.is_(True), User.is_active.is_(None)))
     if project is not None:
         if scope is not None and project.id not in scope["projects"]:
-            q = q.filter(User.id == user_id)
+            q = q.filter(User.id.in_({user_id} | scope["tree"].below.get(project.id, set())))
         else:
             members = db.session.query(ProjectUserRole.user_id).filter(
                 ProjectUserRole.project_id == project.id)
             q = q.filter(or_(User.id.in_(members), User.id == user_id))
     elif scope is not None:
-        q = q.filter(or_(User.id.in_(scope["users"] or {-1}), User.id == user_id))
+        q = q.filter(User.id.in_({user_id} | scope["users"] | scope["tree"].below_company))
 
     users = q.order_by(User.username.asc()).all()
     return res("ok", [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in users])
@@ -741,7 +780,7 @@ def viewable_owners(args, user_id):
     scope = _scope(user_id, "VIEW")
     q = User.query
     if scope is not None:
-        q = q.filter(or_(User.id.in_(scope["users"] or {-1}), User.id == user_id))
+        q = q.filter(User.id.in_({user_id} | scope_people(scope)))
     users = q.order_by(User.username.asc()).all()
     return res("ok", [{"id": u.id, "name": u.username, "empCode": u.emp_code} for u in users])
 
@@ -769,7 +808,8 @@ def start_task(task_id, user_id, data=None):
 
 
 def _is_higher_level(task, user_id):
-    """Someone above the owner: super admin, a manager with self_task_all.EDIT over the task,
+    """Someone above the owner: super admin, above them in the Organization Structure, a manager with
+    self_task_all.EDIT over the task (and not below the owner),
     or the person who gave the task to someone else."""
     if _is_super(user_id):
         return True

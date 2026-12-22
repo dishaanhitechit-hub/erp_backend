@@ -1,0 +1,40 @@
+from flask import Blueprint, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+
+from . import service as svc
+
+org_bp = Blueprint("hr_org", __name__)
+
+
+def _body():
+    return request.get_json(silent=True) or {}
+
+
+@org_bp.route("/projects", methods=["GET"])
+@jwt_required()
+def api_projects():
+    return svc.list_projects(get_jwt_identity())
+
+
+@org_bp.route("", methods=["GET"])
+@jwt_required()
+def api_tree():
+    return svc.get_tree(request.args.get("projectCode"), get_jwt_identity())
+
+
+@org_bp.route("/nodes", methods=["POST"])
+@jwt_required()
+def api_add():
+    return svc.add_node(_body(), get_jwt_identity())
+
+
+@org_bp.route("/nodes/<int:node_id>/move", methods=["PUT"])
+@jwt_required()
+def api_move(node_id):
+    return svc.move_node(node_id, _body(), get_jwt_identity())
+
+
+@org_bp.route("/nodes/<int:node_id>", methods=["DELETE"])
+@jwt_required()
+def api_remove(node_id):
+    return svc.remove_node(node_id, get_jwt_identity())
