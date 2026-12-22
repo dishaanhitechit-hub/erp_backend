@@ -285,6 +285,14 @@ def _row(uid, t, part, clock, log, standing, done, pending):
     }
 
 
+def _effort(rows):
+    """Effort Score of a day (0–100): % done of each task weighted by its minutes, rounded down.
+    Tasks without time are left out; None when no task has time."""
+    timed = [(r["minutes"], r["progress"]) for r in rows if r["minutes"]]
+    total = sum(m for m, _ in timed)
+    return int(sum(m * p for m, p in timed) / total) if total else None
+
+
 def _people(user_id):
     """Active users whose reports I may open, me first."""
     scope = svc._scope(user_id, "VIEW")
@@ -320,7 +328,8 @@ def report(args, user_id):
             empty.append(u.username)
             continue
         sheets.append({"userId": u.id, "name": u.username, "empCode": u.emp_code, "department": depts.get(u.id),
-                       "rows": rs, "totalMinutes": sum(r["minutes"] or 0 for r in rs), "canEdit": u.id == user_id})
+                       "rows": rs, "totalMinutes": sum(r["minutes"] or 0 for r in rs),
+                       "effortScore": _effort(rs), "canEdit": u.id == user_id})
     return res("ok", {"date": day.isoformat(), "today": _today().isoformat(), "sheets": sheets, "noReport": empty})
 
 
