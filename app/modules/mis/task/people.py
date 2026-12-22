@@ -264,8 +264,8 @@ def alerts(user_id):
     """Unread task notifications (the web polls this and shows them)."""
     from app.models.communication_models import CommNotification
     user_id = _uid(user_id)
-    rows = (CommNotification.query.filter_by(user_id=user_id, is_read=False, notification_type="mis_task")
-            .order_by(CommNotification.id.desc()).limit(10).all())
+    rows = (CommNotification.query.filter_by(user_id=user_id, is_read=False)
+            .filter(CommNotification.notification_type.in_(("mis_task", "mis_calendar"))).order_by(CommNotification.id.desc()).limit(10).all())
     return res("ok", [{"id": n.id, "title": n.title, "body": n.body, "data": n.get_data(),
                        "createdAt": n.created_at.isoformat() if n.created_at else None} for n in rows])
 

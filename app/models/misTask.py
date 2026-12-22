@@ -402,6 +402,51 @@ class MisTaskReschedule(db.Model):
         }
 
 
+CALENDAR_KINDS = ("Event", "Meeting", "Notice")
+CALENDAR_AUDIENCES = ("me", "people", "project", "all")
+
+
+class MisCalendarEntry(db.Model):
+    """An event, meeting or notice typed into the MIS Calendar (tasks, holidays, leave … are read from their
+    own tables, never copied here). A repeating entry is one row; its dates are worked out when shown."""
+    __tablename__ = "mis_calendar_entries"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(10), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    details = db.Column(db.Text)
+    place = db.Column(db.String(200))
+    start_date = db.Column(db.Date, nullable=False, index=True)
+    end_date = db.Column(db.Date, nullable=False)       # last day of ONE occurrence
+    start_time = db.Column(db.Time)                     # local; NULL = all day
+    end_time = db.Column(db.Time)
+    rule = db.Column(db.JSON(none_as_null=True))                           # as MisTaskSeries.rule; NULL = once
+    repeat_until = db.Column(db.Date)
+    max_count = db.Column(db.Integer)
+    skipped = db.Column(db.JSON(none_as_null=True))                        # ["YYYY-MM-DD"] single dates taken out
+    audience = db.Column(db.String(10), nullable=False, default="me")
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), index=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    is_cancelled = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now())
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, server_default=db.func.now(),
+                           onupdate=datetime.utcnow)
+
+    project = db.relationship("Project")
+    creator = db.relationship("User")
+    guests = db.relationship("MisCalendarGuest", cascade="all, delete-orphan", lazy="selectin")
+
+
+class MisCalendarGuest(db.Model):
+    """Someone invited by name (audience = people)."""
+    __tablename__ = "mis_calendar_guests"
+
+    entry_id = db.Column(db.Integer, db.ForeignKey("mis_calendar_entries.id", ondelete="CASCADE"), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+
+    user = db.relationship("User")
+
+
 class MisTaskDayLog(db.Model):
     """What one person reports for one task on one day (Daily Task Report): how much is finished, and
     typed times for work done without the clock. Never read by the work clock or the scores."""

@@ -1,7 +1,7 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
-from . import daily, people, recurring, schedule, service as svc
+from . import calendar_view, daily, people, recurring, schedule, service as svc
 
 mis_task_bp = Blueprint("mis_task", __name__)
 
@@ -201,6 +201,40 @@ def api_alerts():
 @jwt_required()
 def api_alerts_read():
     return people.read_alerts(_body(), get_jwt_identity())                # { ids }
+
+
+# ── calendar ──
+@mis_task_bp.route("/calendar", methods=["GET"])
+@jwt_required()
+def api_calendar():
+    # ?from= &to= (at most 62 days) &userId=<me or someone below me> &projectCode=<code>|company
+    return calendar_view.show(request.args, get_jwt_identity())
+
+
+@mis_task_bp.route("/calendar/entries", methods=["POST"])
+@jwt_required()
+def api_calendar_create():
+    # { kind, title, details?, place?, startDate, endDate?, startTime?, endTime?, repeat?, audience, projectCode?, guests? }
+    return calendar_view.create_entry(_body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/calendar/entries/<int:entry_id>", methods=["GET"])
+@jwt_required()
+def api_calendar_get(entry_id):
+    return calendar_view.get_entry(entry_id, get_jwt_identity())
+
+
+@mis_task_bp.route("/calendar/entries/<int:entry_id>", methods=["PUT"])
+@jwt_required()
+def api_calendar_update(entry_id):
+    return calendar_view.update_entry(entry_id, _body(), get_jwt_identity())
+
+
+@mis_task_bp.route("/calendar/entries/<int:entry_id>", methods=["DELETE"])
+@jwt_required()
+def api_calendar_cancel(entry_id):
+    # ?date=YYYY-MM-DD — only that date of a repeating entry
+    return calendar_view.cancel_entry(entry_id, request.args, get_jwt_identity())
 
 
 # ── repeating solo tasks ──
