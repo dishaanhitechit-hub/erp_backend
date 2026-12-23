@@ -93,6 +93,7 @@ def apply_for_job(job_id, form, file, ip=""):
     email = (form.get("email") or "").strip()
     phone = (form.get("phone") or "").strip()
     cover = (form.get("cover_letter") or "").strip()
+    answer = (form.get("assessment_answer") or "").strip() if job.assessment else ""
     digits = re.sub(r"\D", "", phone)
 
     # the name goes into the notification email, so no markup or links in it
@@ -104,6 +105,10 @@ def apply_for_job(job_id, form, file, ip=""):
         return res("Enter a valid phone number.", {}, 400)
     if len(cover) > 5000:
         return res("The cover letter is too long (5,000 characters at most).", {}, 400)
+    if job.assessment and job.assessment_required and not answer:
+        return res("Answer the assessment to apply for this job.", {}, 400)
+    if len(answer) > 5000:
+        return res("The assessment answer is too long (5,000 characters at most).", {}, 400)
     if form.get("consent") != "yes":
         return res("Please agree to the use of your details for recruitment.", {}, 400)
     if not file:
@@ -132,7 +137,7 @@ def apply_for_job(job_id, form, file, ip=""):
         earlier = len(find_duplicates(email, phone))
         candidate = Candidate(
             job_opening_id=job.id, name=name, email=email, mobile=phone, resume_url=url,
-            stage="Applied", applied_date=today_ist(), source=SOURCE, notes=cover or None,
+            stage="Applied", applied_date=today_ist(), source=SOURCE, notes=cover or None, assessment_answer=answer or None,
             created_by="Website", stage_changed_at=func.now(),
         )
         db.session.add(candidate)

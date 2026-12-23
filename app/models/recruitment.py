@@ -75,6 +75,9 @@ def stage_group(stage):
     return "pipeline"
 
 
+JOB_STATUSES = ["Draft", "Open", "On Hold", "Closed"]
+
+
 def today_ist():
     return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
 
@@ -89,11 +92,14 @@ class JobOpening(db.Model):
     openings_count = db.Column(db.Integer, default=1)
     experience_required = db.Column(db.String(50))
     job_type = db.Column(db.String(30))        # Full-time, Contract, Intern
-    status = db.Column(db.String(20), default="Open")  # Open, Closed, On Hold
+    status = db.Column(db.String(20), default="Open")  # one of JOB_STATUSES
     description = db.Column(db.Text)
     salary_band = db.Column(db.String(100))
     deadline = db.Column(db.Date)
     requirements = db.Column(db.Text)
+    # optional task for applicants; the answer comes with the website application
+    assessment = db.Column(db.Text)
+    assessment_required = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     # website careers page (app/modules/hr/careers)
     show_on_website = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     show_salary = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
@@ -120,6 +126,7 @@ class JobOpening(db.Model):
 
     def to_public_dict(self):
         """What the website may show. Nothing internal (counts, status) goes in here."""
+        from app.modules.hr.recruitment.rich_text import to_html
         return {
             "id": self.id,
             "slug": self.website_slug,
@@ -128,13 +135,16 @@ class JobOpening(db.Model):
             "location": self.location,
             "type": self.job_type,
             "experience": self.experience_required,
-            "description": self.description,
-            "requirements": self.requirements,
+            "description": to_html(self.description),
+            "requirements": to_html(self.requirements),
+            "assessment": to_html(self.assessment),
+            "assessment_required": bool(self.assessment and self.assessment_required),
             "salary": self.salary_band if self.show_salary else None,
             "deadline": str(self.deadline) if self.deadline else None,
         }
 
     def to_dict(self):
+        from app.modules.hr.recruitment.rich_text import to_html
         joined = sum(1 for c in self.candidates if c.stage == "Joined")
         return {
             "id": self.id,
@@ -145,7 +155,7 @@ class JobOpening(db.Model):
             "experience_required": self.experience_required,
             "job_type": self.job_type,
             "status": self.status,
-            "description": self.description,
+            "description": to_html(self.description),
             "applied_count": len(self.candidates),
             "in_progress_count": sum(
                 1 for c in self.candidates if c.stage in PIPELINE_STAGES and c.stage != "Joined"
@@ -154,7 +164,9 @@ class JobOpening(db.Model):
             "remaining_count": max((self.openings_count or 0) - joined, 0),
             "salary_band": self.salary_band,
             "deadline": str(self.deadline) if self.deadline else None,
-            "requirements": self.requirements,
+            "requirements": to_html(self.requirements),
+            "assessment": to_html(self.assessment),
+            "assessment_required": bool(self.assessment_required),
             "show_on_website": bool(self.show_on_website),
             "show_salary": bool(self.show_salary),
             "website_live": self.website_live,
@@ -205,6 +217,7 @@ class Candidate(db.Model):
     match_score = db.Column(db.Integer)    # 0-100 fit against the vacancy, from the CV reader
     match_notes = db.Column(db.Text)
     created_by = db.Column(db.String(100))
+    assessment_answer = db.Column(db.Text)
 
     def to_dict(self):
         job = self.job_opening
@@ -239,6 +252,7 @@ class Candidate(db.Model):
             "interview_count": len(self.interviews or []),
             "applied_date": str(self.applied_date) if self.applied_date else None,
             "notes": self.notes,
+            "assessment_answer": self.assessment_answer,
             "current_ctc": self.current_ctc,
             "expected_ctc": self.expected_ctc,
             "notice_period": self.notice_period,

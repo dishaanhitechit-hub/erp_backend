@@ -13,8 +13,9 @@ from app.response import res
 from app.models.recruitment import (
     JobOpening, Candidate, Interview, CandidateStageHistory,
     PIPELINE_STAGES, PARKED_STAGES, CLOSED_STAGES, ALL_STAGES, REASONS, INTERVIEW_MODES,
-    parsed_json,
+    JOB_STATUSES, parsed_json,
 )
+from .rich_text import MAX_HTML, save_picture, to_html
 from app.models.employee import Employee
 
 SOURCES = ["LinkedIn", "Naukri", "Indeed", "Referral", "Job Portal", "Walk-in", "Campus", "Consultant", "Company Website", "Other"]
@@ -96,9 +97,28 @@ def get_job_openings(data):
     return res("ok", [j.to_dict() for j in jobs])
 
 
+RICH_FIELDS = ("description", "requirements", "assessment")
+
+
+def _job_problem(data):
+    if data.get("status") is not None and data["status"] not in JOB_STATUSES:
+        return "Unknown vacancy status."
+    if any(len(str(data.get(f) or "")) > MAX_HTML for f in RICH_FIELDS):
+        return "The text is too long."
+    return None
+
+
+def upload_job_picture(file):
+    url, problem = save_picture(file)
+    return res(problem, {}, 400) if problem else res("Picture added", {"url": url}, 201)
+
+
 def create_job_opening(data):
     if not data.get("title"):
         return res("title is required", {}, 400)
+    problem = _job_problem(data)
+    if problem:
+        return res(problem, {}, 400)
 
     job = JobOpening(
         title=data["title"],
@@ -108,10 +128,12 @@ def create_job_opening(data):
         experience_required=data.get("experience_required"),
         job_type=data.get("job_type"),
         status=data.get("status", "Open"),
-        description=data.get("description"),
+        description=to_html(data.get("description")),
         salary_band=data.get("salary_band"),
         deadline=data.get("deadline") or None,
-        requirements=_clean(data.get("requirements")),
+        requirements=to_html(data.get("requirements")),
+        assessment=to_html(data.get("assessment")),
+        assessment_required=data.get("assessment_required") is True,
         show_on_website=data.get("show_on_website") is True,
         show_salary=data.get("show_salary") is True,
     )
@@ -124,13 +146,21 @@ def update_job_opening(job_id, data):
     job = JobOpening.query.get(job_id)
     if not job:
         return res("Job opening not found", {}, 404)
+    problem = _job_problem(data)
+    if problem:
+        return res(problem, {}, 400)
+    if data.get("status") == "Draft" and job.status != "Draft":
+        return res("A posted vacancy can't go back to draft. Put it on hold instead.", {}, 400)
 
     for f in ["title", "department", "location", "openings_count",
-              "experience_required", "job_type", "status", "description",
-              "salary_band", "deadline", "requirements"]:
+              "experience_required", "job_type", "status",
+              "salary_band", "deadline"]:
         if f in data:
             setattr(job, f, data[f] if data[f] != "" else None)
-    for f in ("show_on_website", "show_salary"):
+    for f in RICH_FIELDS:
+        if f in data:
+            setattr(job, f, to_html(data[f]))
+    for f in ("show_on_website", "show_salary", "assessment_required"):
         if f in data:
             setattr(job, f, data[f] is True)
 
@@ -261,6 +291,8 @@ def create_candidate(data):
     job = JobOpening.query.get(job_id)
     if not job:
         return res("Vacancy not found", {}, 404)
+    if job.status == "Draft":
+        return res("This vacancy is a draft. Post it before adding candidates.", {}, 400)
     if job.status == "Closed":
         return res("This vacancy is closed — reopen it to add candidates.", {}, 400)
 
@@ -338,8 +370,11 @@ def update_candidate(candidate_id, data):
     if "job_opening_id" in data and data["job_opening_id"] != candidate.job_opening_id:
         if candidate.stage in ("Offer", "Joined"):
             return res("Vacancy can't be changed after an offer.", {}, 400)
-        if not JobOpening.query.get(data["job_opening_id"]):
+        new_job = JobOpening.query.get(data["job_opening_id"])
+        if not new_job:
             return res("Vacancy not found", {}, 404)
+        if new_job.status == "Draft":
+            return res("This vacancy is a draft. Post it before adding candidates.", {}, 400)
     if "name" in data and _blank(data["name"]):
         return res("Name is required", {}, 400)
 

@@ -1,8 +1,9 @@
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required
 from app.middleware.permission_middleware import page_permission
+from app.response import res
 from .service import (
-    get_job_openings, create_job_opening, update_job_opening,
+    get_job_openings, upload_job_picture, create_job_opening, update_job_opening,
     get_candidates, create_candidate, update_candidate, move_stage,
     get_candidate_detail, parse_cv_upload, update_candidate_cv, check_duplicates,
     get_meta, get_pipeline_stats, get_offer_letter_data,
@@ -37,6 +38,15 @@ def api_create_job():
 @page_permission("recruitment", "EDIT")
 def api_update_job(job_id):
     return update_job_opening(job_id, request.get_json() or {})
+
+
+@recruitment_bp.route("/jobs/pictures", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT")
+def api_job_picture():
+    if (request.content_length or 0) > 6 * 1024 * 1024:   # before the body is read
+        return res("The picture is larger than 5 MB.", {}, 413)
+    return upload_job_picture(request.files.get("file"))
 
 
 @recruitment_bp.route("/candidates", methods=["GET"])

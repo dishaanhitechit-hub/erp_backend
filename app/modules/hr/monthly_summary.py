@@ -121,7 +121,7 @@ def build_and_send():
     start, end = last_month_range()
 
     new_employees  = _q(Employee,           start, end)
-    new_jobs       = _q(JobOpening,         start, end)
+    new_jobs       = [j for j in _q(JobOpening, start, end) if j.status != "Draft"]
     new_candidates = _q(Candidate,          start, end)
     payroll_runs   = _q(PayrollRun, start, end)
     run_ids        = [r.id for r in payroll_runs]

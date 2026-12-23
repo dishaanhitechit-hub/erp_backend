@@ -256,12 +256,14 @@ def _ai_available():
 def _vacancy_text(job):
     if not job:
         return "No vacancy given."
+    from .rich_text import to_text
+
     lines = [f"Vacancy: {job.title}"]
     for label, val in (
         ("Department", job.department), ("Location", job.location),
         ("Experience required", job.experience_required), ("Job type", job.job_type),
-        ("Salary band", job.salary_band), ("Description", job.description),
-        ("Requirements", job.requirements),
+        ("Salary band", job.salary_band), ("Description", to_text(job.description)),
+        ("Requirements", to_text(job.requirements)),
     ):
         if val:
             lines.append(f"{label}: {val}")
