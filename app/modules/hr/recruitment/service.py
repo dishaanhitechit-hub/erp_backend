@@ -492,10 +492,10 @@ def move_stage(candidate_id, data):
             if iv.status == "Scheduled":
                 iv.status = "Cancelled"
 
-    db.session.commit()
-
+    # saved together: a candidate is never Joined without an employee and a checklist
     if to_stage == "Joined":
-        _auto_init_onboarding(candidate)
+        start_joining(candidate, data.get("date_of_joining"))
+    db.session.commit()
 
     return res(f"Moved to {to_stage}", candidate.to_dict())
 
@@ -603,17 +603,24 @@ def next_emp_code():
     return f"EMP-{n:04d}"
 
 
-def _auto_init_onboarding(candidate):
+def employee_by_email(candidate):
+    if not candidate.email:
+        return None
+    return (Employee.query.filter_by(work_email=candidate.email).first()
+            or Employee.query.filter_by(personal_email=candidate.email).first())
+
+
+def start_joining(candidate, date_of_joining=None):
     """Candidate joined: create (or find) the employee from the letters and start the onboarding checklist."""
     from app.models.onboarding import OnboardingTask
     from app.modules.hr.letters.service import joining_details
     from app.modules.hr.onboarding.service import init_onboarding
 
     d = joining_details(candidate)
-    emp = None
-    if candidate.email:
-        emp = (Employee.query.filter_by(work_email=candidate.email).first()
-               or Employee.query.filter_by(personal_email=candidate.email).first())
+    joined_on = date_of_joining or d.get("date_of_joining") or date.today()
+    if isinstance(joined_on, str):
+        joined_on = date.fromisoformat(joined_on[:10])
+    emp = employee_by_email(candidate)
 
     if not emp:
         job = candidate.job_opening
@@ -628,7 +635,7 @@ def _auto_init_onboarding(candidate):
             department=d.get("department") or (job.department if job else None),
             work_location=d.get("location") or (job.location if job else None),
             employment_type=d.get("employment_type") or (job.job_type if job else None),
-            date_of_joining=d.get("date_of_joining") or date.today(),
+            date_of_joining=joined_on,
             ctc_annual=num("ctc_annual") or _first_number(candidate.expected_ctc) or 0,
             basic_monthly=num("basic_monthly"), hra_monthly=num("hra_monthly"),
             special_allowance=num("special_allowance"), other_allowances=num("other_allowances"),
@@ -639,11 +646,10 @@ def _auto_init_onboarding(candidate):
         )
         db.session.add(emp)
         db.session.flush()
-        for l in candidate.letters:  # the letters now belong to the employee too
-            if not l.employee_id:
-                l.employee_id = emp.id
-
-    db.session.commit()
+    for l in candidate.letters:  # the letters now belong to the employee too
+        if not l.employee_id:
+            l.employee_id = emp.id
+    db.session.flush()
     if not OnboardingTask.query.filter_by(employee_id=emp.id).first():
         init_onboarding(emp.id, {})
     return emp

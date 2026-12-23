@@ -92,6 +92,68 @@ def get_pending_start():
     return res("ok", [_emp_brief(e) for e in emps])
 
 
+def get_ready_to_join():
+    """Candidates who accepted the appointment letter but aren't in onboarding yet: still at Offer,
+    or marked Joined earlier without the employee record being made."""
+    from app.models.hr_letter import HrLetter
+    from app.models.recruitment import Candidate
+    from app.modules.hr.recruitment.service import _check_move, employee_by_email
+
+    out = []
+    accepted = (HrLetter.query.join(Candidate, Candidate.id == HrLetter.candidate_id)
+                .filter(HrLetter.letter_type == "appointment", HrLetter.status == "Accepted",
+                        Candidate.stage.in_(["Offer", "Joined"]))
+                .order_by(HrLetter.id.desc()).all())
+    seen = set()
+    for l in accepted:
+        c = l.candidate
+        if c.id in seen:
+            continue
+        seen.add(c.id)
+        if c.stage == "Joined" and (any(x.employee_id for x in c.letters) or employee_by_email(c)):
+            continue
+        d = l.details_dict
+        out.append({
+            "candidate_id": c.id, "letter_id": l.id, "ref_no": l.ref_no,
+            "full_name": d.get("name") or c.name, "designation": d.get("position"),
+            "department": d.get("department"), "date_of_joining": d.get("date_of_joining"),
+            "accepted_at": created_ts_db(l.responded_at),
+            "blocked": _check_move(c, "Joined", None, None) if c.stage == "Offer" else None,
+        })
+    return res("ok", out)
+
+
+def join_candidate(candidate_id, data):
+    """Mark the candidate Joined, make the employee record and start the checklist, in one step."""
+    from app.models.hr_letter import HrLetter
+    from app.models.recruitment import Candidate
+    from app.modules.hr.recruitment.service import _apply_move, _check_move, start_joining
+
+    joined_on = data.get("date_of_joining") or None
+    if joined_on:
+        try:
+            joined_on = date.fromisoformat(str(joined_on)[:10])
+        except ValueError:
+            return res("Enter a valid date of joining.", {}, 400)
+    # locked, so a double click can't make two employees
+    c = Candidate.query.filter_by(id=candidate_id).with_for_update().first()
+    if not c:
+        return res("Candidate not found", {}, 404)
+    if not HrLetter.query.filter_by(candidate_id=c.id, letter_type="appointment", status="Accepted").first():
+        return res("Record the acceptance on the appointment letter first.", {}, 400)
+    if c.stage == "Joined":
+        if any(l.employee_id for l in c.letters):
+            return res(f"{c.name} is already in onboarding.", {}, 400)
+    else:
+        problem = _check_move(c, "Joined", None, None)
+        if problem:
+            return res(problem, {}, 400)
+        _apply_move(c, "Joined", remarks="Marked joined from Onboarding", user=_user_name())
+    emp = start_joining(c, joined_on)
+    db.session.commit()
+    return res(f"{c.name} joined as {emp.emp_code}, onboarding started", {"employee_id": emp.id}, 201)
+
+
 def get_employee_tasks(emp_id):
     emp = Employee.query.get(emp_id)
     if not emp:
