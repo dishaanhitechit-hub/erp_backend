@@ -15,7 +15,6 @@ from app.modules.master.supplier_service import (
     update_supplier, delete_supplier, link_ledger, unlink_ledger,
     get_nature_of_service, bulk_assign_projects, bulk_remove_projects,
 )
-
 from app.modules.master.sub_group_service import (
     create_sub_group, update_sub_group, get_all_sub_groups, get_sub_group_by_id,
     delete_sub_group, check_sub_group_code, suggest_sub_group_code,
