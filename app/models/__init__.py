@@ -80,7 +80,7 @@ from .accounting import FinancialYear, AccountingLedger, AccountingLedgerLine
 from .stockLedger import StockLedger
 from .closingStock import ClosingStockMaster, ClosingStockItem
 from .gang_tracker import *
-from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer, FundHeadAdjustment
+from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer, FundHeadAdjustment, FundHeadPercent
 from .cashFlow import CashFlowWeek
 from .asset import Asset
 from .assetMgmt import (AssetBatch, AssetUnit, AssetPosition, AssetLedger, AssetOpeningRegistration, AssetOpeningLine,

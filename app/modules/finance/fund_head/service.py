@@ -10,6 +10,11 @@ Permissions (project_guard RULES):
                                 creating also needs the creator role and
                                 approve / reback / reject the approver role
                                 (approval path module 'fund_head').
+                                A loan between projects is raised by the BORROWING
+                                project and approved by the LENDING project.
+
+Balances are per project: pass projectCode to see (and spend) one project's
+money; without it the figures are all projects together, for display only.
 """
 import uuid as _uuid
 from datetime import date, datetime
@@ -21,8 +26,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from app.models.bankCash import BankCash
 from app.models.fundHead import (
-    FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadShare, FundHeadTransfer,
+    FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadPercent, FundHeadShare, FundHeadTransfer,
 )
+from app.models.project import Project
 from app.modules.work_flow import (
     create_history, get_approval_steps, get_first_approver, get_gap_level, get_history,
     get_my_approval_status, get_next_approver, is_creator, is_current_approver,
@@ -31,7 +37,12 @@ from app.response import res
 from app.utils.date_utils import created_ts
 
 from .ledger import (
-    FundHeadError, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, split_payload,
+    FundHeadError, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, project_balances,
+    split_payload,
+)
+from .loans import (
+    HUNDRED, apply_receipt_parts, default_parts, existing_repayments, next_transfer_no, percent_rows,
+    plan_repayments, repayments_for_edit,
 )
 
 MODULE = "fund_head"
@@ -98,8 +109,8 @@ def _order_key(h):
     return (h.sort_order or 0, h.head_name.lower(), h.id)
 
 
-def build_tree(heads, amount=None):
-    bal = head_balances([h.id for h in heads])
+def build_tree(heads, amount=None, project_code=None):
+    bal = head_balances([h.id for h in heads], project_code)
     by_parent = {}
     ids = {h.id for h in heads}
     for h in heads:
@@ -149,11 +160,12 @@ def get_head_tree(args):
         if bank_cash_id and not BankCash.query.get(int(bank_cash_id)):
             return res("Bank / cash account not found", [], 404)
         heads = _heads_for(bank_cash_id, include_shared, include_inactive)
-        tree = build_tree(heads, args.get("amount"))
+        project_code = (args.get("projectCode") or "").strip() or None
+        tree = build_tree(heads, args.get("amount"), project_code)
         grand = {"balance": sum(n["total"]["balance"] for n in tree),
                  "reserved": sum(n["total"]["reserved"] for n in tree),
                  "available": sum(n["total"]["available"] for n in tree)}
-        return res("Fund heads fetched", {"tree": tree, "totals": grand,
+        return res("Fund heads fetched", {"tree": tree, "totals": grand, "projectCode": project_code,
                                           "amount": float(args["amount"]) if args.get("amount") else None}, 200)
     except Exception as e:
         return res(str(e), [], 500)
@@ -293,10 +305,15 @@ def edit_head(head_id, data, user_id):
             if status not in ("Active", "Inactive"):
                 return res("status must be Active or Inactive", [], 400)
             if status == "Inactive" and h.status == "Active":
-                b = head_balances([h.id])[h.id]
-                if b["posted"] != 0 or b["reserved"] != 0:
-                    return res(f"Head still holds {fmt_inr(b['posted'])} ({fmt_inr(b['reserved'])} reserved) — "
-                               "move it to another head first", [], 400)
+                for (_, proj), b in project_balances([h.id]).items():
+                    if b["posted"] != 0 or b["reserved"] != 0:
+                        return res(f"Head still holds {fmt_inr(b['posted'])} ({fmt_inr(b['reserved'])} reserved) "
+                                   f"in project {proj} — move it to another head first", [], 400)
+                if any(p["lent"] != p["repaid"] for p in _loan_pairs(h.id).values()):
+                    return res("Head still has an unpaid loan — repay it first", [], 400)
+                used = _percent_projects(h.id)
+                if used:
+                    return res(f"Head is in the percentage split of {used} — take it out of the split first", [], 400)
                 if any(c.status == "Active" for c in h.children):
                     return res("Deactivate its sub-heads first", [], 400)
             h.status = status
@@ -308,6 +325,11 @@ def edit_head(head_id, data, user_id):
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
+
+
+def _percent_projects(head_id):
+    rows = db.session.query(FundHeadPercent.project_code).filter_by(head_id=head_id).distinct().all()
+    return ", ".join(sorted(p for p, in rows))
 
 
 def _descendants(h):
@@ -420,6 +442,9 @@ def delete_head(head_id, user_id, project_code=""):
                                                   FundHeadTransfer.to_head_id == h.id)).limit(10).all()
         if tr:
             used_by.append(f"transfers / loans {nos(tr, 'transfer_no')}")
+        in_split = _percent_projects(h.id)
+        if in_split:
+            used_by.append(f"the percentage split of {in_split}")
         if used_by:
             return res(f"Head is used in {'; '.join(used_by)} — change their head or deactivate this one instead", [], 400)
         # bulk deletes: no ORM events, so the ledger hook does not try to re-post anything
@@ -447,15 +472,18 @@ def get_head_statement(head_id, args):
         from_date, to_date = _parse_date(args.get("fromDate")), _parse_date(args.get("toDate"))
         include_released = str(args.get("includeReleased", "false")).lower() in ("1", "true", "yes")
 
+        project_code = (args.get("projectCode") or "").strip() or None
+
         E = FundHeadEntry
+        mine = [E.head_id == h.id] + ([E.project_code == project_code] if project_code else [])
         opening = Decimal("0")
         if from_date:
             rows = db.session.query(E.direction, func.sum(E.amount)).filter(
-                E.head_id == h.id, E.state == "POSTED", E.entry_date < from_date).group_by(E.direction).all()
+                *mine, E.state == "POSTED", E.entry_date < from_date).group_by(E.direction).all()
             for d, s in rows:
                 opening += money(s) if d == "IN" else -money(s)
 
-        q = E.query.filter(E.head_id == h.id)
+        q = E.query.filter(*mine)
         if not include_released:
             q = q.filter(E.state != "RELEASED")
         if from_date:
@@ -477,8 +505,9 @@ def get_head_statement(head_id, args):
                 "out": _f(amt) if e.direction == "OUT" else 0.0,
                 "balance": _f(running), "remarks": e.remarks, "createdTs": created_ts(e.created_at),
             })
-        b = head_balances([h.id])[h.id]
+        b = head_balances([h.id], project_code)[h.id]
         return res("Fund head statement fetched", {
+            "projectCode": project_code,
             "head": {"id": h.id, "headName": h.head_name, "path": h.path(), "isShared": bool(h.is_shared),
                      "bankCash": _bank_label(h.bank_cash), "status": h.status},
             "openingBalance": _f(opening), "closingBalance": _f(running),
@@ -492,23 +521,18 @@ def get_head_statement(head_id, args):
 # 4. FUND HEAD TRANSFER (loan / repayment / transfer)
 # ══════════════════════════════════════════════════════════════════
 
-def _next_transfer_no():
-    last = db.session.query(FundHeadTransfer.transfer_no).order_by(FundHeadTransfer.id.desc()).first()
-    n = 0
-    if last and last[0] and last[0][3:].isdigit():
-        n = int(last[0][3:])
-    return f"FHT{n + 1:05d}"
-
-
 def _transfer_json(t):
     owed = None
+    src, dst = (t.from_head_id, t.project_code), (t.to_head_id, t.to_project_code)
     if t.transfer_type == "LOAN":
-        owed = _f(loan_outstanding(lender_id=t.from_head_id, borrower_id=t.to_head_id))
+        owed = _f(loan_outstanding(lender=src, borrower=dst))
     elif t.transfer_type == "REPAYMENT":
-        owed = _f(loan_outstanding(lender_id=t.to_head_id, borrower_id=t.from_head_id))
+        owed = _f(loan_outstanding(lender=dst, borrower=src))
     return {
         "id": t.id, "transferNo": t.transfer_no, "transferUuid": t.transfer_uuid,
         "transferDate": _fmt_date(t.transfer_date), "projectCode": t.project_code,
+        "fromProjectCode": t.project_code, "toProjectCode": t.to_project_code,
+        "isInterProject": t.is_inter_project, "isAuto": t.auto_receipt_id is not None,
         "transferType": t.transfer_type, "amount": _f(t.amount), "reason": t.reason,
         "fromHeadId": t.from_head_id, "fromHead": t.from_head.path() if t.from_head else None,
         "toHeadId": t.to_head_id, "toHead": t.to_head.path() if t.to_head else None,
@@ -520,8 +544,20 @@ def _transfer_json(t):
 
 
 def _apply_transfer_fields(t, data):
+    """
+    projectCode = the project raising it. otherProjectCode (optional) = the other project:
+    the lender of a LOAN, or who is paid back by a REPAYMENT. Default: the same project.
+    """
+    own = t.request_project_code if t.to_project_code else t.project_code
+    other = t.project_code if t.transfer_type == "LOAN" else t.to_project_code
     if "transferType" in data:
         t.transfer_type = (data.get("transferType") or "LOAN").upper()
+    if "otherProjectCode" in data:
+        other = (data.get("otherProjectCode") or "").strip() or own
+        if other != own and not Project.query.filter_by(project_code=other).first():
+            raise FundHeadError(f"Project {other} not found")
+    other = other or own
+    t.project_code, t.to_project_code = (other, own) if t.transfer_type == "LOAN" else (own, other)
     if "fromHeadId" in data:
         t.from_head_id = int(data["fromHeadId"]) if data.get("fromHeadId") else None
     if "toHeadId" in data:
@@ -546,7 +582,7 @@ def create_transfer(data, user_id):
             return res("You are not authorized to create fund head transfers in this project", [], 403)
         if not (data.get("reason") or "").strip():
             return res("reason required", [], 400)
-        t = FundHeadTransfer(transfer_no=_next_transfer_no(), transfer_uuid=str(_uuid.uuid4()),
+        t = FundHeadTransfer(transfer_no=next_transfer_no(), transfer_uuid=str(_uuid.uuid4()),
                              transfer_date=date.today(), project_code=project_code,
                              workflow_status="Draft", current_level=0, locked=False, status="Active",
                              created_by=user_id, updated_by=user_id)
@@ -595,7 +631,8 @@ def list_transfers(args, user_id=None):
     try:
         q = FundHeadTransfer.query
         if args.get("projectCode"):
-            q = q.filter(FundHeadTransfer.project_code == args["projectCode"])
+            q = q.filter(db.or_(FundHeadTransfer.project_code == args["projectCode"],
+                                FundHeadTransfer.to_project_code == args["projectCode"]))
         if args.get("workflowStatus"):
             q = q.filter(FundHeadTransfer.workflow_status == args["workflowStatus"])
         if args.get("headId"):
@@ -641,16 +678,20 @@ def submit_transfer(transfer_id, user_id):
             return res("Fund head transfer already submitted", [], 400)
         if t.workflow_status == "Reback":
             t.current_level = 0
+        problem = problem_for(t)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
         first = get_first_approver(t.project_code, MODULE)
+        if not first and t.is_inter_project and t.transfer_type == "LOAN":
+            db.session.rollback()
+            return res(f"Project {t.project_code} has no approver for Fund Heads — "
+                       "add one in its approval path before borrowing from it", [], 400)
         if not first:
             t.workflow_status, t.approved_by, t.final_approved_at = "Approved", user_id, datetime.utcnow()
         else:
             t.workflow_status, t.current_level = f"Pending_L{first.level_no}", first.level_no
         t.locked, t.submitted_by, t.submitted_at, t.updated_by = True, user_id, datetime.utcnow(), user_id
-        problem = problem_for(t)
-        if problem:
-            db.session.rollback()
-            return res(problem, [], 400)
         create_history(project_code=t.project_code, module_code=MODULE, record_id=t.id,
                        level_no=t.current_level, action="SUBMIT", action_by=user_id)
         return _commit_or_400(t, "Fund head transfer submitted")
@@ -778,30 +819,170 @@ def transfer_my_approval_status(transfer_id, user_id):
 # 5. LOANS OUTSTANDING BETWEEN HEADS
 # ══════════════════════════════════════════════════════════════════
 
+def _loan_pairs(head_id=None, project_code=None):
+    """{(lender, borrower): {"lent", "repaid"}}, lender / borrower = (head_id, project_code). Approved only."""
+    T = FundHeadTransfer
+    q = T.query.filter(T.workflow_status == "Approved", T.transfer_type.in_(("LOAN", "REPAYMENT")))
+    if head_id:
+        q = q.filter(db.or_(T.from_head_id == head_id, T.to_head_id == head_id))
+    if project_code:
+        q = q.filter(db.or_(T.project_code == project_code, T.to_project_code == project_code))
+    pairs = {}
+    for t in q.all():
+        src, dst = (t.from_head_id, t.project_code), (t.to_head_id, t.to_project_code)
+        loan = t.transfer_type == "LOAN"
+        p = pairs.setdefault((src, dst) if loan else (dst, src), {"lent": Decimal("0"), "repaid": Decimal("0")})
+        p["lent" if loan else "repaid"] += money(t.amount)
+    return pairs
+
+
 def get_loans(args):
+    """?headId&projectCode (as lender or borrower)&includeSettled"""
     try:
-        T = FundHeadTransfer
-        q = T.query.filter(T.workflow_status == "Approved", T.transfer_type.in_(("LOAN", "REPAYMENT")))
-        if args.get("headId"):
-            hid = int(args["headId"])
-            q = q.filter(db.or_(T.from_head_id == hid, T.to_head_id == hid))
-        pairs = {}
-        for t in q.all():
-            lender, borrower = (t.from_head_id, t.to_head_id) if t.transfer_type == "LOAN" else (t.to_head_id, t.from_head_id)
-            p = pairs.setdefault((lender, borrower), {"lent": Decimal("0"), "repaid": Decimal("0")})
-            p["lent" if t.transfer_type == "LOAN" else "repaid"] += money(t.amount)
+        pairs = _loan_pairs(int(args["headId"]) if args.get("headId") else None, args.get("projectCode") or None)
         heads = {h.id: h for h in FundHead.query.filter(
-            FundHead.id.in_({i for k in pairs for i in k} or {-1})).all()}
+            FundHead.id.in_({side[0] for k in pairs for side in k} or {-1})).all()}
         rows = []
         for (lender, borrower), p in pairs.items():
             out = p["lent"] - p["repaid"]
             if out == 0 and str(args.get("includeSettled", "false")).lower() not in ("1", "true", "yes"):
                 continue
-            rows.append({"lenderHeadId": lender, "lenderHead": heads[lender].path() if lender in heads else None,
-                         "borrowerHeadId": borrower, "borrowerHead": heads[borrower].path() if borrower in heads else None,
+            rows.append({"lenderHeadId": lender[0], "lenderHead": heads[lender[0]].path() if lender[0] in heads else None,
+                         "lenderProjectCode": lender[1],
+                         "borrowerHeadId": borrower[0],
+                         "borrowerHead": heads[borrower[0]].path() if borrower[0] in heads else None,
+                         "borrowerProjectCode": borrower[1], "isInterProject": lender[1] != borrower[1],
                          "lent": _f(p["lent"]), "repaid": _f(p["repaid"]), "outstanding": _f(out)})
         rows.sort(key=lambda r: -r["outstanding"])
         return res("Loans between heads fetched", rows, 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+def get_lenders(args):
+    """
+    Who could lend: heads with money that share an account with the borrowing head
+    (?projectCode&headId), the project's own heads first, then other projects.
+    """
+    try:
+        project_code = (args.get("projectCode") or "").strip()
+        borrower = FundHead.query.get(int(args.get("headId") or 0))
+        if not project_code or not borrower:
+            return res("projectCode and headId required", [], 400)
+        accounts = borrower.bank_ids()
+        heads = {}
+        for h in FundHead.query.filter(FundHead.status == "Active").all():
+            ids = h.bank_ids()
+            if accounts is None or ids is None or (accounts & ids):
+                heads[h.id] = h
+        names = dict(db.session.query(Project.project_code, Project.project_name).all())
+        rows = [{"projectCode": proj, "projectName": names.get(proj), "headId": hid, "path": heads[hid].path(),
+                 "available": _f(b["available"]), "isOwnProject": proj == project_code}
+                for (hid, proj), b in project_balances(list(heads)).items()
+                if b["available"] > 0 and proj and (hid, proj) != (borrower.id, project_code)]
+        rows.sort(key=lambda r: (not r["isOwnProject"], r["projectCode"], -r["available"]))
+        return res("Lenders fetched", rows, 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 5b. PERCENTAGE SPLIT + WHAT A RECEIPT WILL DO
+# ══════════════════════════════════════════════════════════════════
+
+def get_percentages(args):
+    try:
+        project_code, bank_cash_id = (args.get("projectCode") or "").strip(), args.get("bankCashId")
+        if not project_code or not bank_cash_id:
+            return res("projectCode and bankCashId required", [], 400)
+        rows = [{"headId": r.head_id, "path": r.head.path(), "percent": float(r.percent),
+                 "usable": r.head.status == "Active" and r.head.usable_from(bank_cash_id)}
+                for r in percent_rows(project_code, bank_cash_id)]
+        return res("Percentages fetched", {"projectCode": project_code, "bankCashId": int(bank_cash_id), "rows": rows}, 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+def save_percentages(data, user_id):
+    """{ projectCode, bankCashId, rows: [{headId, percent}] } — must add up to 100; [] removes the split."""
+    try:
+        project_code = (data.get("projectCode") or "").strip()
+        if not _can_edit_fund_heads(project_code, user_id):
+            return res("Only users with edit permission on Fund Heads can set the percentages", [], 403)
+        if not Project.query.filter_by(project_code=project_code).first():
+            return res("Project not found", [], 404)
+        account = BankCash.query.get(int(data.get("bankCashId") or 0))
+        if not account:
+            return res("Bank / cash account not found", [], 404)
+        rows, seen = [], set()
+        for r in data.get("rows") or []:
+            try:
+                hid, pct = int(r.get("headId")), Decimal(str(r.get("percent"))).quantize(Decimal("0.0001"))
+            except (TypeError, ValueError, ArithmeticError, AttributeError):
+                return res("Each row needs a fund head and a percentage", [], 400)
+            h = FundHead.query.get(hid)
+            if not h:
+                return res("Selected fund head does not exist", [], 404)
+            if h.status != "Active" or not h.usable_from(account.id):
+                return res(f"Fund head '{h.path()}' is inactive or not usable from this account", [], 400)
+            if hid in seen:
+                return res(f"'{h.path()}' appears twice", [], 400)
+            if not 0 < pct <= 100:
+                return res(f"Percentage of '{h.path()}' must be more than 0 and at most 100", [], 400)
+            seen.add(hid)
+            rows.append((hid, pct))
+        total = sum((p for _, p in rows), Decimal("0"))
+        if rows and total != HUNDRED:
+            return res(f"The percentages add up to {total.normalize():f}% — they must add up to 100%", [], 400)
+        FundHeadPercent.query.filter_by(project_code=project_code, bank_cash_id=account.id) \
+            .delete(synchronize_session=False)
+        for i, (hid, pct) in enumerate(rows, start=1):
+            db.session.add(FundHeadPercent(project_code=project_code, bank_cash_id=account.id, head_id=hid,
+                                           percent=pct, sl_no=i, updated_by=user_id))
+        db.session.commit()
+        return res("Percentages saved" if rows else "Percentage split removed",
+                   {"rows": [{"headId": h, "percent": float(p)} for h, p in rows]}, 200)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
+
+
+def get_receipt_plan(args):
+    """
+    What a receipt will do, before it is saved: ?projectCode&bankCashId&amount[&receiptId when editing]
+    → loans it repays first, what is left, and the left amount divided by the saved percentages.
+    """
+    try:
+        project_code, bank_cash_id = (args.get("projectCode") or "").strip(), args.get("bankCashId")
+        amount = money(args.get("amount"))
+        if not project_code or not bank_cash_id:
+            return res("projectCode and bankCashId required", [], 400)
+        bank_cash_id = int(bank_cash_id)
+        if args.get("receiptId"):
+            from app.models.saleReceipt import SaleReceiptMaster
+            receipt = db.session.get(SaleReceiptMaster, int(args["receiptId"]))
+            if not receipt:
+                return res("Sale receipt not found", [], 404)
+            repayments, skipped = repayments_for_edit(receipt, bank_cash_id, amount)
+        else:
+            repayments, skipped = plan_repayments(project_code, bank_cash_id, amount)
+        paid = sum((p.amount for p in repayments), Decimal("0"))
+        rest = max(amount - paid, Decimal("0"))
+        path = lambda hid: db.session.get(FundHead, hid).path()
+        return res("Receipt plan", {
+            "amount": _f(amount), "loanTotal": _f(paid), "rest": _f(rest),
+            "repayments": [{"borrowerHeadId": p.borrower[0], "borrowerHead": path(p.borrower[0]),
+                            "lenderProjectCode": p.lender[1], "lenderHead": path(p.lender[0]),
+                            "isInterProject": p.lender[1] != p.borrower[1], "amount": _f(p.amount)} for p in repayments],
+            # owed, but this bank / cash account cannot pay it (heads of another account)
+            "notPayableHere": _f(sum((x.outstanding for x in skipped), Decimal("0"))),
+            "percents": [{"headId": r.head_id, "path": r.head.path(), "percent": float(r.percent)}
+                         for r in percent_rows(project_code, bank_cash_id)],
+            "defaultSplit": [{"headId": h, "path": path(h), "amount": _f(a)}
+                             for h, a in default_parts(project_code, bank_cash_id, rest)],
+        }, 200)
+    except (ArithmeticError, ValueError):
+        return res("amount must be a number", [], 400)
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -849,10 +1030,10 @@ def create_adjustment(data, user_id):
             target = money(data.get("setAvailable"))
             if target < 0:
                 return res("Available balance cannot be negative", [], 400)
-            now = head_balances([head.id])[head.id]["available"]
+            now = head_balances([head.id], project_code)[head.id]["available"]
             diff = target - now
             if diff == 0:
-                return res(f"'{head.path()}' already has {fmt_inr(target)} available — nothing to adjust", [], 400)
+                return res(f"'{head.path()}' already has {fmt_inr(target)} available in this project — nothing to adjust", [], 400)
             direction, amount = ("IN", diff) if diff > 0 else ("OUT", -diff)
         else:
             direction = (data.get("direction") or "").upper()
@@ -889,6 +1070,8 @@ def list_adjustments(args):
         if args.get("bankCashId"):
             bid = int(args["bankCashId"])
             q = q.filter(FundHeadAdjustment.head_id.in_(_head_ids_usable_from(bid) or [0]))
+        if args.get("projectCode"):
+            q = q.filter(FundHeadAdjustment.project_code == args["projectCode"])
         if args.get("status"):
             q = q.filter(FundHeadAdjustment.status == args["status"])
         rows = q.order_by(FundHeadAdjustment.id.desc()).all()
@@ -1009,7 +1192,15 @@ def change_document_head(data, user_id):
                 else (parts[0]["path"] if parts else "—")
 
         before = split_payload(doc)
-        if "fundHeadSplit" in data:          # one head or several (split)
+        if st == "sale_receipt":             # its loan repayments stay; only the rest changes heads
+            try:
+                apply_receipt_parts(doc, {"fundHeadId": data.get("fundHeadId"),
+                                          "fundHeadSplit": data.get("fundHeadSplit")}, existing_repayments(doc))
+            except FundHeadError as e:
+                db.session.rollback()
+                return res(str(e), [], 400)
+            doc.fund_head = db.session.get(FundHead, doc.fund_head_id) if doc.fund_head_id else None
+        elif "fundHeadSplit" in data:        # one head or several (split)
             try:
                 apply_split(doc, data)
             except FundHeadError as e:
@@ -1022,7 +1213,7 @@ def change_document_head(data, user_id):
             doc.fund_head_id = new_id
             doc.fund_head = db.session.get(FundHead, new_id) if new_id else None
         after = split_payload(doc)
-        if [(p["headId"], p["amount"]) for p in before] == [(p["headId"], p["amount"]) for p in after]:
+        if before == after:
             db.session.rollback()
             return res("That is already the fund head of this document", [], 400)
         doc.updated_by = user_id

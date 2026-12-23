@@ -1,11 +1,14 @@
 from app.utils.date_utils import created_ts
 from app.modules.finance.fund_head.ledger import (
-    FundHeadError, problem_for as fund_problem_for, apply_split as apply_fund_split,
-    split_payload as fund_split_payload,
+    FundHeadError, _receipt_bank, problem_for as fund_problem_for, split_payload as fund_split_payload,
+)
+from app.modules.finance.fund_head.loans import (
+    apply_receipt_parts, cancel_repayments, existing_repayments, plan_repayments, post_repayments, repayments_for_edit,
 )
 from decimal import Decimal
 from app.extensions import db
 from datetime import datetime, date
+from types import SimpleNamespace
 import uuid as _uuid
 
 from app.models.saleReceipt import SaleReceiptMaster
@@ -95,15 +98,18 @@ def create_sale_receipt(data, user_id):
             utr_voucher_no  = data.get("utrVoucherNo"),
             payment_remarks = data.get("paymentRemarks"),
             total_amount    = Decimal(str(data.get("totalAmount") or 0)),
-            fund_head_id    = data.get("fundHeadId") or None,
             created_by      = user_id,
         )
-        apply_fund_split(receipt, data)
+        # the project's open loans are repaid first; the rest goes to the chosen heads / saved percentages
+        repayments, _ = plan_repayments(project_code, _receipt_bank(receipt), receipt.total_amount, lock=True)
+        apply_receipt_parts(receipt, data, repayments, use_default=True)
         problem = fund_problem_for(receipt)
         if problem:
+            db.session.rollback()
             return res(problem, [], 400)
         db.session.add(receipt)
         db.session.flush()
+        post_repayments(receipt, repayments, user_id)
         # Bank statement CR line: a receipt has no approval, so it is reconciled on save
         if _sync_bank_line(receipt, data, user_id):
             _reconcile_bank_line(receipt, user_id, "Receipt saved")
@@ -113,6 +119,7 @@ def create_sale_receipt(data, user_id):
             "id":          receipt.id,
             "receiptNo":   receipt.receipt_no,
             "receiptUuid": receipt.receipt_uuid,
+            "loanRepaid":  float(sum(p.amount for p in repayments)),
         }, 201)
 
     except (FundHeadError, LinkError) as e:
@@ -217,7 +224,8 @@ def get_sale_receipt_details(receipt_id):
             "totalAmount":    float(receipt.total_amount or 0),
             "fundHeadId":     receipt.fund_head_id,
             "fundHead":       receipt.fund_head.path() if receipt.fund_head else None,
-            "fundHeadSplit":  fund_split_payload(receipt),   # [{headId, path, amount}]
+            "fundHeadSplit":  fund_split_payload(receipt),   # [{headId, path, amount, isLoanRepayment}]
+            "loanRepaid":     float(sum(p.amount for p in existing_repayments(receipt))),
             "createdBy":      receipt.creator.username if receipt.creator else None,
             "createdAt":      _fmt_date(receipt.created_at),
             "billings":       billings,
@@ -247,23 +255,28 @@ def edit_sale_receipt(receipt_id, data, user_id):
             ("utrVoucherNo",   "utr_voucher_no"),
             ("paymentRemarks", "payment_remarks"),
         ]
-        for key, attr in fields:
-            if data.get(key) is not None:
-                setattr(receipt, attr, data.get(key) or None)
+        new = {attr: data.get(key) or None for key, attr in fields if data.get(key) is not None}
+        new_total = (Decimal(str(data.get("totalAmount") or 0)) if data.get("totalAmount") is not None
+                     else receipt.total_amount)
+        # loan repayments follow the amount / account; settle them before the receipt itself changes
+        after = SimpleNamespace(**{a: new.get(a, getattr(receipt, a)) for a in ("payment_mode", "cash_ac_id", "bank_ac_id")})
+        new_bank = _receipt_bank(after)
+        repayments, _ = repayments_for_edit(receipt, int(new_bank) if new_bank else None, new_total,
+                                            user_id, write=True)
 
-        if data.get("totalAmount") is not None:
-            receipt.total_amount = Decimal(str(data.get("totalAmount") or 0))
-        if "fundHeadId" in data:
-            receipt.fund_head_id = data.get("fundHeadId") or None
-
-        receipt.updated_by = user_id
-        receipt.updated_at = datetime.utcnow()
-
-        apply_fund_split(receipt, data)
-        problem = fund_problem_for(receipt)
+        with db.session.no_autoflush:
+            for attr, value in new.items():
+                setattr(receipt, attr, value)
+            receipt.total_amount = new_total
+            receipt.updated_by = user_id
+            receipt.updated_at = datetime.utcnow()
+            apply_receipt_parts(receipt, data, repayments)
+            problem = fund_problem_for(receipt)
         if problem:
             db.session.rollback()
             return res(problem, [], 400)
+        db.session.flush()
+        post_repayments(receipt, repayments, user_id)
         if _sync_bank_line(receipt, data, user_id, "Changed on receipt edit"):
             _reconcile_bank_line(receipt, user_id, "Receipt saved")
         db.session.commit()
@@ -291,6 +304,7 @@ def delete_sale_receipt(receipt_id, user_id):
         if active:
             return res("Cannot delete: receipt has active child billings", [], 400)
 
+        cancel_repayments(receipt, user_id)      # loans this receipt repaid are owed again
         _release_bank_line(receipt, user_id, "Receipt deleted", force=True)
         db.session.delete(receipt)
         try:

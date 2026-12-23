@@ -16,7 +16,17 @@ Fund Heads — how the money in each Bank / Cash account is earmarked.
   FundHeadTransfer  Loan / Repayment / Transfer of balance between two heads,
                     with the usual level-wise (L1/L2…) approval.
 
-Balance of a head (its own money, children not included):
+The head list is common, but the MONEY is per project: every entry carries a
+project_code and each project has its own balance in every head. A project can
+only spend its own balance; when a head is short it can borrow from another
+head or from another PROJECT (FundHeadTransfer with two projects).
+
+  FundHeadPercent   how a project divides the receipts of one bank / cash
+                    account into heads (default split; editable per receipt).
+  Loans come first: a receipt repays the project's open loans before anything
+  is divided (automatic, already-approved REPAYMENT transfers — loans.py).
+
+Balance of a head (its own money, children not included), per project:
     posted    = POSTED IN − POSTED OUT
     reserved  = RESERVED OUT
     available = posted − reserved
@@ -130,6 +140,7 @@ class FundHeadEntry(db.Model):
         db.CheckConstraint("direction IN ('IN', 'OUT')", name="ck_fund_entry_direction"),
         db.CheckConstraint("state IN ('RESERVED', 'POSTED', 'RELEASED')", name="ck_fund_entry_state"),
         db.Index("ix_fund_entry_source", "source_type", "source_id"),
+        db.Index("ix_fund_entry_head_project", "head_id", "project_code"),
     )
 
 
@@ -140,7 +151,12 @@ class FundHeadTransfer(db.Model):
     transfer_no   = db.Column(db.String(50), unique=True, nullable=False)
     transfer_uuid = db.Column(db.String(36), unique=True, nullable=True)
     transfer_date = db.Column(db.Date, nullable=False)
+    # project the money goes OUT of — its approvers decide (LOAN: the lending project)
     project_code  = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    # project the money comes IN to (same as project_code unless it is between projects)
+    to_project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    # automatic loan repayment: the sale receipt that caused it (no FK — the receipt may be deleted)
+    auto_receipt_id = db.Column(db.Integer, nullable=True, index=True)
 
     # LOAN: from-head lends to to-head (to-head now owes from-head)
     # REPAYMENT: to-head pays back what it owes … see service for direction
@@ -174,9 +190,19 @@ class FundHeadTransfer(db.Model):
 
     __table_args__ = (
         db.CheckConstraint("amount > 0", name="ck_fund_transfer_positive"),
-        db.CheckConstraint("from_head_id <> to_head_id", name="ck_fund_transfer_two_heads"),
+        db.CheckConstraint("from_head_id <> to_head_id OR project_code <> to_project_code",
+                           name="ck_fund_transfer_two_heads"),
         db.CheckConstraint("transfer_type IN ('LOAN', 'REPAYMENT', 'TRANSFER')", name="ck_fund_transfer_type"),
     )
+
+    @property
+    def is_inter_project(self):
+        return self.to_project_code != self.project_code
+
+    @property
+    def request_project_code(self):
+        """Project whose user raises / edits / submits it (project_guard): a loan is asked for by the borrower."""
+        return self.to_project_code if self.transfer_type == "LOAN" else self.project_code
 
 
 class FundHeadAdjustment(db.Model):
@@ -241,9 +267,31 @@ class FundHeadAllocation(db.Model):
     head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False, index=True)
     amount     = db.Column(db.Numeric(14, 2), nullable=False)
     sl_no      = db.Column(db.Integer, nullable=False, default=1)
+    # receipt only: this part was taken first to repay a loan (written by the system, not by the user)
+    is_loan_repayment = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text("false"))
 
     head    = db.relationship("FundHead", foreign_keys=[head_id])
     receipt = db.relationship("SaleReceiptMaster", backref=db.backref(
         "fund_splits", cascade="all, delete-orphan", passive_deletes=True, order_by="FundHeadAllocation.sl_no"))
     payment = db.relationship("BillPaymentReceiptMaster", backref=db.backref(
         "fund_splits", cascade="all, delete-orphan", passive_deletes=True, order_by="FundHeadAllocation.sl_no"))
+
+
+class FundHeadPercent(db.Model):
+    """Default division of a project's receipts in one bank / cash account; the rows of a set add up to 100."""
+    __tablename__ = "fund_head_percents"
+    __table_args__ = (
+        db.UniqueConstraint("project_code", "bank_cash_id", "head_id", name="uq_fund_head_percent"),
+        db.CheckConstraint("percent > 0 AND percent <= 100", name="ck_fund_head_percent"),
+    )
+
+    id           = db.Column(db.Integer, primary_key=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    bank_cash_id = db.Column(db.Integer, db.ForeignKey("bank_cash.id", ondelete="CASCADE"), nullable=False)
+    head_id      = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False)
+    percent      = db.Column(db.Numeric(7, 4), nullable=False)
+    sl_no        = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    updated_by   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_at   = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    head = db.relationship("FundHead", foreign_keys=[head_id])

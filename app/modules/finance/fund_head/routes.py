@@ -19,7 +19,7 @@ def _body():
 @fund_head_bp.route("/tree", methods=["GET"])
 @login_required
 def api_tree():
-    """?bankCashId=&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
+    """?projectCode= (that project's balances; none = all projects)&bankCashId=&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
     return S.get_head_tree(request.args.to_dict())
 
 
@@ -58,6 +58,34 @@ def api_statement(head_id):
 @login_required
 def api_loans():
     return S.get_loans(request.args.to_dict())
+
+
+@fund_head_bp.route("/lenders", methods=["GET"])
+@login_required
+def api_lenders():
+    """?projectCode&headId (the borrowing head) — heads with money, own project first, then other projects"""
+    return S.get_lenders(request.args.to_dict())
+
+
+# ── Percentage split of receipts (per project + account) ──────────
+@fund_head_bp.route("/percentages", methods=["GET"])
+@login_required
+def api_percentages_get():
+    return S.get_percentages(request.args.to_dict())
+
+
+@fund_head_bp.route("/percentages", methods=["PUT"])
+@login_required
+def api_percentages_put():
+    """{ projectCode, bankCashId, rows: [{headId, percent}] } — adds up to 100, [] removes it"""
+    return S.save_percentages(_body(), _uid())
+
+
+@fund_head_bp.route("/receipt-plan", methods=["GET"])
+@login_required
+def api_receipt_plan():
+    """?projectCode&bankCashId&amount[&receiptId] — loans repaid first, then the default split of the rest"""
+    return S.get_receipt_plan(request.args.to_dict())
 
 
 # ── Transfers (loan / repayment / transfer) ───────────────────────

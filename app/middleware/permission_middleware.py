@@ -12,6 +12,8 @@ def page_permission(
         page_code,
         action
 ):
+    """`page_code` may be a tuple of codes: holding the action on any one is enough."""
+    codes=(page_code,) if isinstance(page_code, str) else tuple(page_code)
 
     def decorator(fn):
 
@@ -31,14 +33,9 @@ def page_permission(
                 {}
             )
 
-            key=(
-                f"{page_code}."
-                f"{action}"
-            )
-
-            if not permissions.get(
-                key,
-                False
+            if not any(
+                permissions.get(f"{code}.{action}", False)
+                for code in codes
             ):
 
                 return res(

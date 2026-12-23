@@ -105,7 +105,8 @@ RULES = {
     # Fund heads are company-level (under a bank / cash account) but are created
     # from the receipt / payment pop-up: EDIT on any of these in the projectCode sent.
     "/finance/fund-head":          (("fund_head", "receipt", "payment"), "fundHead:FundHead", None),
-    "/finance/fund-head/transfer": (("fund_head",), "fundHead:FundHeadTransfer", "project_code"),
+    # a loan is raised by the borrowing project; its approval belongs to the lending one
+    "/finance/fund-head/transfer": (("fund_head",), "fundHead:FundHeadTransfer", "request_project_code"),
     "/finance/fund-head/adjustment": (("fund_head",), "fundHead:FundHeadAdjustment", "project_code"),
 }
 
