@@ -10,12 +10,13 @@ from sqlalchemy import insert
 from app.extensions import db
 from app.models.designation import Designation
 from app.models.feature_page import FeaturePage
-from app.models.orgStructure import OrgAssignment, OrgPosition
+from app.models.orgStructure import OrgAssignment, OrgNode, OrgPosition
 from app.models.permission_action import PermissionAction
 from app.models.project import Project
 from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
 from app.models.project_role import ProjectUserRole
 from app.models.project_user_permission import ProjectUserPermission
+from app.modules.hr.org.hierarchy import ancestors
 
 
 Entry = namedtuple("Entry", "p name number level rank scope department_id")
@@ -122,6 +123,32 @@ def adopt(position, user_id=None):
         if (holder, None) not in held and (holder, project_id) not in held:
             db.session.add(OrgAssignment(position_id=position.id, user_id=holder, project_id=project_id,
                                          created_by=user_id))
+    db.session.flush()
+
+
+def follow_in_old_trees(old_slot, new_slot, project_ids=None):
+    """People of a designation got another one: their place in the older per-project trees goes
+    along, so whoever is not on the chart yet stays above / below them (see hierarchy.py)."""
+    if old_slot == new_slot:
+        return
+    db.session.flush()
+    q = OrgNode.query.filter_by(designation_id=old_slot[0], team_id=old_slot[1])
+    if project_ids is not None:
+        q = q.filter(OrgNode.project_id.in_(list(project_ids)))
+    for node in q.all():
+        tree = OrgNode.query.filter_by(project_id=node.project_id).all()
+        there = next((n for n in tree if (n.designation_id, n.team_id) == new_slot), None)
+        if there is None:
+            node.designation_id, node.team_id = new_slot
+            continue
+        # the new designation has its own place in this tree: the two become one
+        parent = {n.id: n.parent_id for n in tree}
+        node_is_below = there.id in ancestors(node.id, parent)
+        branch = {there.id, *ancestors(there.id, parent)}
+        for child in (n for n in tree if n.parent_id == node.id):
+            child.parent_id = node.parent_id if node_is_below or child.id in branch else there.id
+        db.session.flush()
+        db.session.delete(node)
     db.session.flush()
 
 

@@ -13,6 +13,9 @@ Rules (user decision, Dec 2026)
 Someone may hold several roles. If two people are above AND below each other inside one
 project, the tree says nothing about the pair there. If A is above B in one project and below
 in another, each project's own tasks follow its own tree and nobody gets the company-level ones.
+
+While people are being moved from the older per-project trees to the chart: a line of an old tree
+counts until BOTH its ends are on the chart, so a senior keeps the juniors in between.
 """
 from collections import defaultdict
 
@@ -70,7 +73,7 @@ def _build(user_id):
     chart = db.session.query(OrgPosition.id, OrgPosition.parent_id, OrgPosition.designation_id,
                              OrgPosition.team_id).all()
     on_chart = {(p.designation_id, p.team_id) for p in chart}
-    # older per-project trees still count for designations that are not on the chart yet
+    # older per-project trees still count where one of the two is not on the chart yet
     old = defaultdict(list)
     for n in (db.session.query(OrgNode.id, OrgNode.project_id, OrgNode.parent_id, OrgNode.designation_id,
                                OrgNode.team_id).filter(OrgNode.project_id.in_(mine))):
@@ -87,11 +90,11 @@ def _build(user_id):
         up, down = set(), set()
         for rows, is_chart in ((chart, True), (old[pid], False)):
             parent = {n.id: n.parent_id for n in rows}
-            people = {n.id: holders[(pid, n.designation_id, n.team_id)]
-                      if n.designation_id and (is_chart or (n.designation_id, n.team_id) not in on_chart) else set()
+            people = {n.id: holders[(pid, n.designation_id, n.team_id)] if n.designation_id else set()
                       for n in rows}                       # departments hold no people themselves
+            moved = set() if is_chart else {n.id for n in rows if (n.designation_id, n.team_id) in on_chart}
             for n in rows:
-                chain = [a for a in ancestors(n.id, parent) if a in people]
+                chain = [a for a in ancestors(n.id, parent) if a in people and not (n.id in moved and a in moved)]
                 if user_id in people[n.id]:
                     up.update(*(people[a] for a in chain))
                 if any(user_id in people[a] for a in chain):

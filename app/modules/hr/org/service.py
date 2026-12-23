@@ -415,6 +415,7 @@ def _change_slot(p, designation_id, team_id, user_id):
         DesigPerm.project_id.in_(mine or {-1})).delete(synchronize_session=False)
     _slot_query(DesigPerm, *p.slot).update(
         {"designation_id": designation_id, "team_id": team_id}, synchronize_session=False)
+    chart.follow_in_old_trees(p.slot, (designation_id, team_id))
     p.designation_id, p.team_id = designation_id, team_id
     db.session.flush()
     db.session.expire(p, ["designation", "team"])
@@ -578,5 +579,6 @@ def move_old(data, user_id):
     old_rights.update({"designation_id": p.designation_id, "team_id": p.team_id, "user_id": None},
                       synchronize_session=False)
     in_scope(_slot_query(ProjectTeam, did, tid), ProjectTeam).delete(synchronize_session=False)
+    chart.follow_in_old_trees((did, tid), p.slot, projects)
     chart.sync_roles([p.id], projects)
     return _saved(f"Moved to {e.name}", user_id)
