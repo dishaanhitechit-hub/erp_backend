@@ -7,7 +7,6 @@ from .service import (
     get_candidates, create_candidate, update_candidate, move_stage,
     get_candidate_detail, parse_cv_upload, update_candidate_cv, check_duplicates,
     get_meta, get_pipeline_stats, get_offer_letter_data,
-    mark_offer_letter, mark_appointment_letter,
     get_interviews, create_interview, update_interview,
 )
 
@@ -117,20 +116,6 @@ def api_create_candidate():
 @page_permission("recruitment", "EDIT")
 def api_update_candidate(candidate_id):
     return update_candidate(candidate_id, request.get_json() or {})
-
-
-@recruitment_bp.route("/candidates/<int:candidate_id>/mark-offer-letter", methods=["PUT"])
-@jwt_required()
-@page_permission("offer_letter", "EDIT")
-def api_mark_offer_letter(candidate_id):
-    return mark_offer_letter(candidate_id)
-
-
-@recruitment_bp.route("/candidates/<int:candidate_id>/mark-appointment-letter", methods=["PUT"])
-@jwt_required()
-@page_permission("appointment_letter", "EDIT")
-def api_mark_appointment_letter(candidate_id):
-    return mark_appointment_letter(candidate_id)
 
 
 @recruitment_bp.route("/stats", methods=["GET"])

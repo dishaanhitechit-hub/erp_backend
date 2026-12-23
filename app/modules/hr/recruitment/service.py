@@ -20,8 +20,8 @@ from app.models.employee import Employee
 
 SOURCES = ["LinkedIn", "Naukri", "Indeed", "Referral", "Job Portal", "Walk-in", "Campus", "Consultant", "Company Website", "Other"]
 ROUNDS = ["Screening Call", "Technical R1", "Technical R2", "HR Round", "Panel Interview", "Final Round"]
-# Stages a new candidate may be added at — later stages are reached through the flow.
-ENTRY_STAGES = ["Applied", "Screening", "Shortlisted"]
+# Every candidate starts here — the other stages are reached step by step (flow_lock).
+ENTRY_STAGES = ["Applied"]
 
 PROFILE_FIELDS = [
     "name", "email", "mobile", "resume_url", "notes", "current_ctc", "expected_ctc",
@@ -241,6 +241,7 @@ def get_candidate_detail(candidate_id):
     if not c:
         return res("Candidate not found", {}, 404)
     d = c.to_dict()
+    d["locks"] = {s: flow_lock(c, s) for s in PIPELINE_STAGES if s != c.stage} if c.stage != "Joined" else {}
     d["track_url"] = c.track_url
     d["history"] = [h.to_dict() for h in c.stage_history]
     d["interviews"] = [
@@ -390,7 +391,56 @@ def update_candidate(candidate_id, data):
     return res("Candidate updated", candidate.to_dict())
 
 
-def _check_move(candidate, to_stage, reason, remarks):
+def interview_passed(candidate):
+    """The latest interview result is Select. Earlier rounds don't matter, so rounds can be skipped."""
+    results = [i for i in candidate.interviews if i.status == "Completed" and i.decision]
+    return bool(results) and max(results, key=lambda i: (str(i.scheduled_date or ""), i.id)).decision == "Select"
+
+
+def _letter_state(candidate, letter_type):
+    """'Accepted' / 'Issued' / None. Records from before letters were stored only have the old flag."""
+    letters = [l for l in candidate.letters if l.letter_type == letter_type and l.status != "Cancelled"]
+    if not letters:
+        old = candidate.offer_letter_generated if letter_type == "offer" else candidate.appointment_letter_generated
+        return "Accepted" if old else None
+    states = {l.status for l in letters}
+    return "Accepted" if "Accepted" in states else "Issued" if "Issued" in states else None
+
+
+def flow_lock(candidate, to_stage, passed_now=False):
+    """
+    The locked flow: one step at a time, and each step needs its proof. Returns what is
+    missing, or None when the step is open. Going back (or resuming where they were) is
+    never locked here. passed_now: a Select result is being saved in this same request.
+    """
+    cur = candidate.stage
+    outside = cur not in PIPELINE_STAGES
+    at = (candidate.stage_before_exit or "Applied") if outside else cur
+    now, to = PIPELINE_STAGES.index(at), PIPELINE_STAGES.index(to_stage)
+    if to <= now:
+        return None
+    if outside:
+        return f"Bring the candidate back to {at} first, then continue step by step."
+    if to > now + 1:
+        return f"Stages can't be skipped. The next step after {at} is {PIPELINE_STAGES[now + 1]}."
+    if to_stage == "Interview" and not any(i.status in ("Scheduled", "Completed") for i in candidate.interviews):
+        return "Schedule an interview — the candidate then moves to Interview."
+    if to_stage == "Selected" and not (passed_now or interview_passed(candidate)):
+        return "Record the interview result as Select first."
+    if to_stage == "Offer" and not _letter_state(candidate, "offer"):
+        return "Issue the offer letter — the candidate then moves to Offer."
+    if to_stage == "Joined":
+        if _letter_state(candidate, "offer") != "Accepted":
+            return "Record the candidate's acceptance on the offer letter first."
+        state = _letter_state(candidate, "appointment")
+        if not state:
+            return "Issue the appointment letter first."
+        if state != "Accepted":
+            return "Record the candidate's acceptance on the appointment letter first."
+    return None
+
+
+def _check_move(candidate, to_stage, reason, remarks, passed_now=False):
     """Return an error message, or None when the move is allowed."""
     cur = candidate.stage
     if to_stage not in ALL_STAGES:
@@ -417,21 +467,9 @@ def _check_move(candidate, to_stage, reason, remarks):
     # moving into the pipeline
     if cur in CLOSED_STAGES and _blank(remarks):
         return f"Write remarks on why this {cur.lower()} candidate is being reopened."
-    if to_stage == "Joined":
-        at = cur if cur in PIPELINE_STAGES else candidate.stage_before_exit
-        if at != "Offer":
-            return "Only a candidate at Offer can be marked as Joined."
-        if not candidate.offer_letter_generated:
-            return "Cannot mark as Joined — Offer Letter has not been generated yet."
-        offers = [l for l in candidate.letters if l.letter_type == "offer" and l.status != "Cancelled"]
-        if offers and not any(l.status == "Accepted" for l in offers):
-            return "Cannot mark as Joined — record the candidate's acceptance on the offer letter first."
-        if not candidate.appointment_letter_generated:
-            return "Cannot mark as Joined — Appointment Letter has not been generated yet."
-    if to_stage == "Offer":
-        at = cur if cur in PIPELINE_STAGES else candidate.stage_before_exit
-        if PIPELINE_STAGES.index(at or "Applied") < PIPELINE_STAGES.index("Selected"):
-            return "Mark the candidate as Selected before making an offer."
+    lock = flow_lock(candidate, to_stage, passed_now)
+    if lock:
+        return lock
     if cur in PIPELINE_STAGES and PIPELINE_STAGES.index(to_stage) < PIPELINE_STAGES.index(cur) and _blank(remarks):
         return f"Write remarks for moving back from {cur} to {to_stage}."
     return None
@@ -655,24 +693,6 @@ def start_joining(candidate, date_of_joining=None):
     return emp
 
 
-def mark_offer_letter(candidate_id):
-    candidate = Candidate.query.get(candidate_id)
-    if not candidate:
-        return res("Candidate not found", {}, 404)
-    candidate.offer_letter_generated = True
-    db.session.commit()
-    return res("Offer letter marked as generated", candidate.to_dict())
-
-
-def mark_appointment_letter(candidate_id):
-    candidate = Candidate.query.get(candidate_id)
-    if not candidate:
-        return res("Candidate not found", {}, 404)
-    candidate.appointment_letter_generated = True
-    db.session.commit()
-    return res("Appointment letter marked as generated", candidate.to_dict())
-
-
 def get_offer_letter_data(candidate_id):
     candidate = Candidate.query.get(candidate_id)
     if not candidate:
@@ -797,6 +817,9 @@ def create_interview(data):
         return res(f"Cannot schedule interview — candidate is at '{candidate.stage}'.", {}, 400)
     if candidate.stage in PARKED_STAGES:
         return res(f"Candidate is {candidate.stage} — move them back into the pipeline first.", {}, 400)
+    if candidate.stage not in ("Shortlisted", "Interview"):
+        return res("Shortlist the candidate before scheduling an interview." if candidate.stage != "Selected"
+                   else "Candidate is already Selected — move them back to Interview for another round.", {}, 400)
 
     iv = Interview(
         candidate_id=candidate.id,
@@ -811,7 +834,7 @@ def create_interview(data):
     if not candidate.interview_mode and iv.mode in INTERVIEW_MODES:
         candidate.interview_mode = iv.mode
 
-    if candidate.stage in ("Applied", "Screening", "Shortlisted"):
+    if candidate.stage == "Shortlisted":
         _apply_move(candidate, "Interview", remarks=f"{iv.round_name or 'Interview'} ({iv.mode}) scheduled for {iv.scheduled_date}",
                     user=_user_name())
 
@@ -836,6 +859,13 @@ def update_interview(iv_id, data):
     decision = data.get("decision")
     if decision and decision not in ("Advance", "Select", "Hold", "Reject"):
         return res("Decision must be Advance, Select, Hold or Reject.", {}, 400)
+    if decision and data.get("status", iv.status) in ("No Show", "Cancelled"):
+        return res("An interview that did not happen can't have a result.", {}, 400)
+    past = candidate and candidate.stage in ("Selected", "Offer", "Joined")
+    changed = data.get("decision", iv.decision) != iv.decision or data.get("status", iv.status) != iv.status
+    if past and iv.decision and changed:
+        return res(f"Candidate is already at {candidate.stage}, so this result is locked. "
+                   "Move them back to Interview to change it.", {}, 400)
     score = data.get("score")
     if score not in (None, ""):
         try:
@@ -851,7 +881,7 @@ def update_interview(iv_id, data):
     to_stage = DECISION_TO_STAGE.get(decision) if decision != iv.decision else None
     if to_stage and candidate and candidate.stage != to_stage:
         remarks = data.get("remarks") or data.get("feedback")
-        err = _check_move(candidate, to_stage, data.get("reason"), remarks)
+        err = _check_move(candidate, to_stage, data.get("reason"), remarks, passed_now=decision == "Select")
         if err:
             return res(err, {}, 400)
 
@@ -871,6 +901,11 @@ def update_interview(iv_id, data):
             for other in candidate.interviews:
                 if other.id != iv.id and other.status == "Scheduled":
                     other.status = "Cancelled"
+        if to_stage == "Selected":     # rounds that are left are skipped
+            for other in candidate.interviews:
+                if other.id != iv.id and other.status == "Scheduled":
+                    other.status = "Cancelled"
+                    other.feedback = f"Round skipped: selected in {iv.round_name or 'an earlier interview'}"
 
     db.session.commit()
     return res("Interview updated", {**iv.to_dict(), "candidate": candidate.to_dict() if candidate else None})
