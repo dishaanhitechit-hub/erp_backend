@@ -82,6 +82,10 @@ def today_ist():
     return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
 
 
+def website_base_url():
+    return (os.getenv("WEBSITE_BASE_URL") or "https://www.dishaanhitech.com").rstrip("/")
+
+
 class JobOpening(db.Model):
     __tablename__ = "job_openings"
 
@@ -121,8 +125,7 @@ class JobOpening(db.Model):
 
     @property
     def website_url(self):
-        base = (os.getenv("WEBSITE_BASE_URL") or "https://www.dishaanhitech.com").rstrip("/")
-        return f"{base}/careers/{self.website_slug}"
+        return f"{website_base_url()}/careers/{self.website_slug}"
 
     def to_public_dict(self):
         """What the website may show. Nothing internal (counts, status) goes in here."""
@@ -218,6 +221,13 @@ class Candidate(db.Model):
     match_notes = db.Column(db.Text)
     created_by = db.Column(db.String(100))
     assessment_answer = db.Column(db.Text)
+    # website applicants (app/modules/hr/careers/tracking.py)
+    application_no = db.Column(db.String(20), unique=True, index=True)
+    track_key = db.Column(db.String(64), unique=True, index=True)
+
+    @property
+    def track_url(self):
+        return f"{website_base_url()}/careers/track/{self.track_key}" if self.track_key else None
 
     def to_dict(self):
         job = self.job_opening
@@ -253,6 +263,7 @@ class Candidate(db.Model):
             "applied_date": str(self.applied_date) if self.applied_date else None,
             "notes": self.notes,
             "assessment_answer": self.assessment_answer,
+            "application_no": self.application_no,
             "current_ctc": self.current_ctc,
             "expected_ctc": self.expected_ctc,
             "notice_period": self.notice_period,

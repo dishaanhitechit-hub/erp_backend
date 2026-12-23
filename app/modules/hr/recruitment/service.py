@@ -241,6 +241,7 @@ def get_candidate_detail(candidate_id):
     if not c:
         return res("Candidate not found", {}, 404)
     d = c.to_dict()
+    d["track_url"] = c.track_url
     d["history"] = [h.to_dict() for h in c.stage_history]
     d["interviews"] = [
         i.to_dict() for i in sorted(c.interviews, key=lambda i: (str(i.scheduled_date or ""), i.scheduled_time or ""))

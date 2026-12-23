@@ -19,6 +19,7 @@ from app.modules.hr.recruitment.service import _mobile_key, fill_from_cv, find_d
 from app.response import res
 from app.utils.background import run_in_background
 from app.utils.runtime_store import hit_rate
+from .tracking import ensure_application_no, send_receipt
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ RECRUITMENT_PATH = "/hr-management/employee/recruitment"
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]{2,}")
 
 # the same answer for a first and a repeat application, so nobody can find out who has applied
-RECEIVED = "Application received. If you had already applied for this job, your first application stays active."
+RECEIVED = ("Application received. We are emailing your application ID and tracking link. "
+            "If you had already applied for this job, your first application stays active.")
 
 HOUR = 3600
 PER_IP = 10          # applications an hour (offices and mobile networks share an address)
@@ -61,8 +63,11 @@ def _check_cv(data, filename):
         raise CvError("This file can't be opened. Save your CV again as PDF or DOCX and upload it.")
 
 
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:40]
+
+
 def _too_many(ip, email):
-    digest = lambda v: hashlib.sha256(v.encode()).hexdigest()[:40]
     checks = [(f"careers:email:{digest(email)}", PER_EMAIL)]
     if ip:
         checks.append((f"careers:ip:{digest(ip)}", PER_IP))
@@ -70,16 +75,17 @@ def _too_many(ip, email):
     return any(not hit_rate(key, limit, HOUR)[0] for key, limit in checks)
 
 
-def _already_applied(job_id, name, email, mobile):
-    """Same email, or same mobile and name (a family can share one phone)."""
+def _earlier_application(job_id, name, email, mobile):
+    """The candidate who applied before for this job: same email, or same mobile and name (a family can share one phone)."""
     same_job = Candidate.query.filter(Candidate.job_opening_id == job_id)
-    if same_job.filter(func.lower(Candidate.email) == email.lower()).first():
-        return True
+    found = same_job.filter(func.lower(Candidate.email) == email.lower()).first()
+    if found:
+        return found
     key = _mobile_key(mobile)
-    return bool(same_job.filter(
+    return same_job.filter(
         func.regexp_replace(Candidate.mobile, r"\D", "", "g").like(f"%{key}"),
         func.lower(Candidate.name) == name.lower(),
-    ).first())
+    ).first()
 
 
 def apply_for_job(job_id, form, file, ip=""):
@@ -123,8 +129,13 @@ def apply_for_job(job_id, form, file, ip=""):
 
     # one at a time per vacancy, so a double click can't add the person twice
     db.session.execute(text("SELECT pg_advisory_xact_lock(:a, :b)"), {"a": 727301, "b": job.id})
-    if _already_applied(job.id, name, email, phone):
-        db.session.rollback()
+    earlier_one = _earlier_application(job.id, name, email, phone)
+    if earlier_one:
+        # the receipt goes again, always to the address of the first application
+        ensure_application_no(earlier_one)
+        earlier_id = earlier_one.id
+        db.session.commit()
+        run_in_background(send_receipt, earlier_id)
         return res(RECEIVED, {}, 201)
 
     file.stream.seek(0)
@@ -140,6 +151,7 @@ def apply_for_job(job_id, form, file, ip=""):
             stage="Applied", applied_date=today_ist(), source=SOURCE, notes=cover or None, assessment_answer=answer or None,
             created_by="Website", stage_changed_at=func.now(),
         )
+        ensure_application_no(candidate)
         db.session.add(candidate)
         db.session.flush()
         remark = "Applied on the website, agreed to use of details for recruitment"
@@ -155,6 +167,7 @@ def apply_for_job(job_id, form, file, ip=""):
         log.exception("Website application could not be saved")
         return res("Your application could not be saved just now. Please try again later.", {}, 503)
 
+    run_in_background(send_receipt, candidate_id)
     run_in_background(after_apply, candidate_id, data, file.filename)
     return res(RECEIVED, {}, 201)
 

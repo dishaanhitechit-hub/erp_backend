@@ -6,6 +6,7 @@ from functools import wraps
 from flask import Blueprint, request
 
 from app.response import res
+from . import tracking
 from .service import MAX_REQUEST_BYTES, apply_for_job, list_public_jobs
 
 careers_bp = Blueprint("careers", __name__)
@@ -35,4 +36,17 @@ def api_apply(job_id):
     if not request.content_length or request.content_length > MAX_REQUEST_BYTES:
         return res("The CV is larger than 10 MB.", {}, 413)
     return apply_for_job(job_id, request.form, request.files.get("file"),
+                         request.headers.get("X-Applicant-Ip", "").strip()[:60])
+
+
+@careers_bp.route("/applications/<key>", methods=["GET"])
+@website_only
+def api_track(key):
+    return tracking.by_key(key)
+
+
+@careers_bp.route("/applications/find", methods=["POST"])
+@website_only
+def api_find_application():
+    return tracking.find(request.get_json(silent=True) or {},
                          request.headers.get("X-Applicant-Ip", "").strip()[:60])
