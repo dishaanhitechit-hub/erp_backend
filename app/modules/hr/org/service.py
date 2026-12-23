@@ -3,14 +3,15 @@
 Who may do what
   * Admin 2 login (IT & System Control): everything — departments, posts, their order,
     designations and people.
-  * HR: holds org_structure.EDIT (Settings → Role & Designation) through a designation on the
-    chart. Works at the level of its own department and below it:
+  * HR: holds org_structure.EDIT (Settings → Role & Designation) through a designation inside a
+    department of the type "hr". The same right on any other designation only lets it look.
+    Works at the level of its own department and below it:
       - creates designations inside departments,
       - adds and removes people, in the projects where it holds that right,
       - renames, moves and deletes designations only when it works in all projects itself,
         because the chart is the same for all of them.
     Never departments, posts or the MD / CEO.
-  * org_structure.VIEW: sees the chart with the people of those projects.
+  * org_structure.VIEW (or EDIT outside HR): sees the chart with the people of those projects.
   * Super admin only sets page rights, in Settings, and has no access here.
 
 Rights are read from the database, not from the token of whichever project is open.
@@ -37,6 +38,7 @@ from app.response import res
 
 PAGE = "org_structure"
 MANAGER_ROLE = "admin2"
+HR_TYPE = "hr"              # OrgPosition.icon of the HR & Administration departments
 MAX_NAME = 100
 SCOPES = ("organisation", "company", "project")
 ICONS = ("director", "planning", "finance", "purchase", "plant", "hr", "engineering", "safety", "it",
@@ -74,7 +76,7 @@ class Access:
                         PermissionAction.action_name.in_(("VIEW", "EDIT")), DesigPerm.allowed.is_(True))):
             self.view.add(pid)
             e = entry_of.get((did, tid))
-            if action == "EDIT" and e:
+            if action == "EDIT" and e and e.department_id and self.by_id[e.department_id].p.icon == HR_TYPE:
                 self.ranks[pid] = min(e.rank, self.ranks.get(pid, e.rank))
                 edit_in[e.p.id].add(pid)
         if not self.ranks:
@@ -121,13 +123,13 @@ def _chart(a):
     projects = projects.order_by(Project.project_code).all()
 
     held = db.session.query(OrgAssignment.position_id, OrgAssignment.project_id, User.id, User.username,
-                            User.emp_code, User.is_active).join(User, User.id == OrgAssignment.user_id)
+                            User.emp_code, User.is_active, User.profile_picture).join(User, User.id == OrgAssignment.user_id)
     if not a.manage:
         held = held.filter(OrgAssignment.project_id.is_(None) | OrgAssignment.project_id.in_(a.view))
     people = defaultdict(dict)
-    for pos, pid, u, name, code, active in held.order_by(User.username, User.id):
+    for pos, pid, u, name, code, active, photo in held.order_by(User.username, User.id):
         person = people[pos].setdefault(u, {"userId": u, "name": name, "empCode": code,
-                                            "active": active is not False, "all": False, "projectIds": []})
+                                            "active": active is not False, "photo": photo, "all": False, "projectIds": []})
         if pid is None:
             person["all"] = True
         else:
@@ -545,32 +547,36 @@ def list_old(user_id):
 
 @api
 def move_old(data, user_id):
-    """{ projectId, designationId, teamId, positionId } — its people get this designation in that
-    project. If it has no rights there yet, it takes over the old ones."""
+    """{ designationId, teamId, positionId, projectId? } — its people get this designation in that
+    project (without projectId: in every project where the old one is used). In a project where
+    the new designation has no rights yet, it takes over the old ones."""
     a = _access(user_id)
     _manager_only(a)
     e = _entry(a, data.get("positionId"))
     p = e.p
     if p.is_department or e.scope == "organisation":
         raise MisError("Choose a designation that people hold in projects")
-    pid, did, tid = (parse_int(data.get(k), k, allow_none=False) for k in ("projectId", "designationId", "teamId"))
+    did, tid = (parse_int(data.get(k), k, allow_none=False) for k in ("designationId", "teamId"))
+    only = parse_int(data.get("projectId"), "projectId")
     if (did, tid) in chart.slots():
         raise MisError("This designation is already on the chart")
-    old = _slot_query(ProjectUserRole, did, tid).filter(ProjectUserRole.project_id == pid).all()
+    in_scope = lambda q, model: q.filter(model.project_id == only) if only else q.filter(model.project_id.isnot(None))
+    old = in_scope(_slot_query(ProjectUserRole, did, tid), ProjectUserRole).all()
     if not old:
-        raise MisError("This designation has no people in that project any more. Reload the page.", 404)
+        raise MisError("This designation is not used any more. Reload the page.", 404)
+    projects = {r.project_id for r in old}
 
     held = {(r.user_id, r.project_id) for r in OrgAssignment.query.filter_by(position_id=p.id)}
-    for u in {r.user_id for r in old if r.user_id is not None}:
-        if (u, None) not in held and (u, pid) not in held:
-            db.session.add(OrgAssignment(position_id=p.id, user_id=u, project_id=pid, created_by=a.user_id))
+    chart.insert_all(OrgAssignment, [
+        {"position_id": p.id, "user_id": u, "project_id": pid, "created_by": a.user_id}
+        for u, pid in sorted({(r.user_id, r.project_id) for r in old if r.user_id is not None})
+        if (u, None) not in held and (u, pid) not in held])
     chart.drop_roles([r.id for r in old])
-    old_rights = _slot_query(DesigPerm, did, tid).filter(DesigPerm.project_id == pid)
-    if _slot_query(DesigPerm, *p.slot).filter(DesigPerm.project_id == pid).first() is None:
-        old_rights.update({"designation_id": p.designation_id, "team_id": p.team_id, "user_id": None},
-                          synchronize_session=False)
-    else:
-        old_rights.delete(synchronize_session=False)
-    _slot_query(ProjectTeam, did, tid).filter(ProjectTeam.project_id == pid).delete(synchronize_session=False)
-    chart.sync_roles([p.id], [pid])
+    has_rights = {pid for (pid,) in _slot_query(DesigPerm, *p.slot).with_entities(DesigPerm.project_id).distinct()}
+    old_rights = in_scope(_slot_query(DesigPerm, did, tid), DesigPerm)
+    old_rights.filter(DesigPerm.project_id.in_(has_rights or {-1})).delete(synchronize_session=False)
+    old_rights.update({"designation_id": p.designation_id, "team_id": p.team_id, "user_id": None},
+                      synchronize_session=False)
+    in_scope(_slot_query(ProjectTeam, did, tid), ProjectTeam).delete(synchronize_session=False)
+    chart.sync_roles([p.id], projects)
     return _saved(f"Moved to {e.name}", user_id)
