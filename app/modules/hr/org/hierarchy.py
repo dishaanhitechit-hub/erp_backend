@@ -1,5 +1,6 @@
 """
-Who is above / below whom, from the Organization Structure trees — used by MIS Tasks.
+Who is above / below whom, from the organization chart — used by MIS Tasks. One chart for the
+company; in each project the people who hold its positions THERE stand above and below each other.
 
 Rules (user decision, Dec 2026)
   * A person sees, assigns and edits tasks of everyone BELOW them in a project's tree:
@@ -19,7 +20,7 @@ from flask import g
 from sqlalchemy import and_, false, or_
 
 from app.extensions import db
-from app.models.orgStructure import OrgNode
+from app.models.orgStructure import OrgNode, OrgPosition
 from app.models.project_role import ProjectUserRole
 
 
@@ -60,31 +61,41 @@ def relations(user_id):
 
 
 def _build(user_id):
-    mine = db.session.query(ProjectUserRole.project_id).filter(ProjectUserRole.user_id == user_id)
-    nodes = defaultdict(list)
+    mine = [p for (p,) in db.session.query(ProjectUserRole.project_id)
+            .filter(ProjectUserRole.user_id == user_id, ProjectUserRole.project_id.isnot(None)).distinct()]
+    if not mine:
+        return Relations({}, {})
+
+    # the company chart is the same in every project; the people differ
+    chart = db.session.query(OrgPosition.id, OrgPosition.parent_id, OrgPosition.designation_id,
+                             OrgPosition.team_id).all()
+    on_chart = {(p.designation_id, p.team_id) for p in chart}
+    # older per-project trees still count for designations that are not on the chart yet
+    old = defaultdict(list)
     for n in (db.session.query(OrgNode.id, OrgNode.project_id, OrgNode.parent_id, OrgNode.designation_id,
                                OrgNode.team_id).filter(OrgNode.project_id.in_(mine))):
-        nodes[n.project_id].append(n)
-    if not nodes:
-        return Relations({}, {})
+        old[n.project_id].append(n)
 
     holders = defaultdict(set)                                     # (project, designation, team) → users
     for r in (db.session.query(ProjectUserRole.project_id, ProjectUserRole.designation_id, ProjectUserRole.team_id,
                                ProjectUserRole.user_id)
-              .filter(ProjectUserRole.project_id.in_(list(nodes)), ProjectUserRole.user_id.isnot(None))):
+              .filter(ProjectUserRole.project_id.in_(mine), ProjectUserRole.user_id.isnot(None))):
         holders[(r.project_id, r.designation_id, r.team_id)].add(r.user_id)
 
     below, above = {}, {}
-    for pid, rows in nodes.items():
-        parent = {n.id: n.parent_id for n in rows}
-        people = {n.id: holders[(pid, n.designation_id, n.team_id)] for n in rows}
+    for pid in mine:
         up, down = set(), set()
-        for n in rows:
-            chain = ancestors(n.id, parent)
-            if user_id in people[n.id]:
-                up.update(*(people[a] for a in chain))
-            if any(user_id in people[a] for a in chain):
-                down |= people[n.id]
+        for rows, is_chart in ((chart, True), (old[pid], False)):
+            parent = {n.id: n.parent_id for n in rows}
+            people = {n.id: holders[(pid, n.designation_id, n.team_id)]
+                      if n.designation_id and (is_chart or (n.designation_id, n.team_id) not in on_chart) else set()
+                      for n in rows}                       # departments hold no people themselves
+            for n in rows:
+                chain = [a for a in ancestors(n.id, parent) if a in people]
+                if user_id in people[n.id]:
+                    up.update(*(people[a] for a in chain))
+                if any(user_id in people[a] for a in chain):
+                    down |= people[n.id]
         both = (up & down) | {user_id}
         above[pid], below[pid] = up - both, down - both
     return Relations(below, above)

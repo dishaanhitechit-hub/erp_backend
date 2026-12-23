@@ -219,6 +219,10 @@ def create_project(data): #Test done & pass
 
         #  Save
         db.session.add(project)
+        db.session.flush()
+        # people who work in every project, and the rights set for all projects
+        from app.modules.hr.org.positions import start_project
+        start_project(project.id)
         db.session.commit()
         data = [{
             "projectId": project.id,
@@ -347,8 +351,8 @@ def get_all_project(exclude_current: bool = False, current_project_code: str = N
         else:
             projects = (
                 db.session.query(Project)
-                .join(ProjectTeam, Project.id == ProjectTeam.project_id)
-                .filter(ProjectTeam.user_id == user_id)
+                .join(ProjectUserRole, Project.id == ProjectUserRole.project_id)
+                .filter(ProjectUserRole.user_id == user_id)
                 .distinct()
                 .all()
             )

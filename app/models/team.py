@@ -8,7 +8,8 @@ def designation_key(name):
 
 
 class ProjectTeam(db.Model):
-    """One designation of one project, in its HO or SITE section."""
+    """One designation of one project, in its HO or SITE section. Only designations from before
+    the organization chart (org_positions) are kept here."""
     __tablename__ = "project_teams"
 
     id = db.Column(db.Integer, primary_key=True)

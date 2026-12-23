@@ -23,6 +23,8 @@ class ProjectUserRole(db.Model):
             'user_id', 'project_id', 'designation_id', 'team_id',
             name='unique_user_project_team_role'
         ),
+        # permission checks and project lists start from the person
+        db.Index("ix_project_user_roles_user", "user_id", "project_id"),
         db.Index(
 
             "idx_role_lookup",

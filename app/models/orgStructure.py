@@ -1,12 +1,13 @@
 """
-Organization Structure — one tree of roles per project (HRMS → Organization Structure).
+Organization Structure (HRMS → Organization Structure).
 
-A node is a role of the project: designation + team, exactly as set in
-Settings → Role & Designation. The PEOPLE of a node are never stored here; they are read
-from project_user_roles, so changing the user of a designation moves the access with it.
+org_positions    the company's chart, one for all projects: departments and posts (Admin 2 login)
+                 and the designations inside the departments (HR)
+org_assignments  who holds each position in which project (HR and Admin 2)
+org_nodes        the older per-project trees. No longer edited: they only keep the task
+                 access of people whose old designation is not moved to a position yet.
 
-parent_id NULL = top level. Several top-level nodes are allowed.
-What the tree means for tasks: app/modules/hr/org/hierarchy.py
+What the chart means for tasks: app/modules/hr/org/hierarchy.py
 """
 from datetime import datetime
 
@@ -14,6 +15,7 @@ from app.extensions import db
 
 
 class OrgNode(db.Model):
+    """Older per-project tree: a role (designation + team) and the one it reports to."""
     __tablename__ = "org_nodes"
 
     id = db.Column(db.Integer, primary_key=True)
@@ -46,3 +48,71 @@ class OrgNode(db.Model):
     @property
     def role_key(self):
         return self.designation_id, self.team_id
+
+
+class OrgPosition(db.Model):
+    """One entry of the company's organization chart — the same chart for every project.
+
+    kind "department"   Finance & Accounts, QA/QC …: a box that holds designations. No people itself.
+    kind "designation"  a job people hold: inside a department (Accountant), or a post directly on
+                        the line of command (MD, CEO, Project Coordinator, Site In-charge).
+
+    designation + team is the "slot" that page rights (project_designation_permissions) and people
+    (project_user_roles) are stored under, so it works with every permission check of the ERP.
+    parent_id NULL = top of the company. The 1.1.3 numbers are worked out from the order.
+
+    scope, on departments and posts (designations in a department follow it):
+      organisation  one person for the whole organisation
+      company       people work for every project, or for chosen ones
+      project       people are always assigned to chosen projects"""
+    __tablename__ = "org_positions"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(12), nullable=False)
+    name = db.Column(db.String(100))                                               # departments
+    designation_id = db.Column(db.Integer, db.ForeignKey("designations.id"))       # designations
+    team_id = db.Column(db.Integer, db.ForeignKey("teams.id"), nullable=False)      # HO | SITE
+    parent_id = db.Column(db.Integer, db.ForeignKey("org_positions.id", ondelete="SET NULL"), index=True)
+    sort_order = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    scope = db.Column(db.String(12))
+    icon = db.Column(db.String(20), nullable=False, default="general", server_default="general")
+    # JSON list of rights ("page.VIEW") a new project starts with; set by "all projects" in
+    # Settings → Role & Designation
+    default_rights = db.Column(db.Text)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    designation = db.relationship("Designation")
+    team = db.relationship("Team")
+
+    __table_args__ = (
+        db.UniqueConstraint("designation_id", "team_id", name="uq_org_position_slot"),
+        db.CheckConstraint("(kind = 'department' AND name IS NOT NULL AND designation_id IS NULL) "
+                           "OR (kind = 'designation' AND designation_id IS NOT NULL)", name="ck_org_position_kind"),
+    )
+
+    @property
+    def is_department(self):
+        return self.kind == "department"
+
+    @property
+    def slot(self):
+        return self.designation_id, self.team_id
+
+
+class OrgAssignment(db.Model):
+    """Who holds a position, and in which project. project_id NULL = in every project,
+    also the ones made later. project_user_roles is filled from here (positions.sync_roles)."""
+    __tablename__ = "org_assignments"
+
+    id = db.Column(db.Integer, primary_key=True)
+    position_id = db.Column(db.Integer, db.ForeignKey("org_positions.id", ondelete="CASCADE"), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    created_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index("uq_org_assignment", "position_id", "user_id", db.text("COALESCE(project_id, 0)"), unique=True),
+    )

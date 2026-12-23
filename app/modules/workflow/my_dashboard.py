@@ -77,10 +77,10 @@ def _history_labels(reg):
 
 def _my_projects(user_id, role):
     from app.models.project import Project
-    from app.models.team import ProjectTeam
+    from app.models.project_role import ProjectUserRole
     q = Project.query
     if role not in ("admin", "super_admin"):
-        q = q.join(ProjectTeam, Project.id == ProjectTeam.project_id).filter(ProjectTeam.user_id == user_id).distinct()
+        q = q.join(ProjectUserRole, Project.id == ProjectUserRole.project_id).filter(ProjectUserRole.user_id == user_id).distinct()
     return {p.project_code: p.project_name for p in q.all()}
 
 

@@ -1,447 +1,576 @@
-"""Organization Structure — the designations of a project, their people, and the role tree.
-HR works here; the page rights of each designation are set by super admin in Settings.
+"""Organization Structure — the company's chart, its designations and who holds them.
 
-Access: org_structure.VIEW / EDIT in that project (Settings → Role & Designation). Super admin
-only hands out that right and has no access here without holding it, like the other HR pages.
-The tree decides who sees whose tasks, so the permission is read from the database for the
-tree's own project, not from the login token of whichever project is open.
+Who may do what
+  * Admin 2 login (IT & System Control): everything — departments, posts, their order,
+    designations and people.
+  * HR: holds org_structure.EDIT (Settings → Role & Designation) through a designation on the
+    chart. Works at the level of its own department and below it:
+      - creates designations inside departments,
+      - adds and removes people, in the projects where it holds that right,
+      - renames, moves and deletes designations only when it works in all projects itself,
+        because the chart is the same for all of them.
+    Never departments, posts or the MD / CEO.
+  * org_structure.VIEW: sees the chart with the people of those projects.
+  * Super admin only sets page rights, in Settings, and has no access here.
+
+Rights are read from the database, not from the token of whichever project is open.
 """
-import re
 from collections import defaultdict
 
-from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models.designation import Designation
 from app.models.feature_page import FeaturePage
-from app.models.orgStructure import OrgNode
+from app.models.og_team import Team
+from app.models.orgStructure import OrgAssignment, OrgPosition
 from app.models.permission_action import PermissionAction
 from app.models.project import Project
 from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
 from app.models.project_role import ProjectUserRole
-from app.models.og_team import Team
+from app.models.role import Role
+from app.models.team import ProjectTeam, designation_key
 from app.models.user import User
-from app.modules.hr.org.hierarchy import ancestors
-from app.modules.hr.org.suggest import suggest
-from app.modules.mis.common import MisError, api, member_project_ids, parse_int, uid
-from app.modules.setting import designation_service
-from app.modules.setting.permission_service import get_user_permissions
+from app.modules.hr.org import positions as chart
+from app.modules.mis.common import MisError, api, parse_int, uid
 from app.response import res
 
 PAGE = "org_structure"
-PLACEMENTS = ("root", "child", "parent", "parallel")
-SIDES = ("bottom", "left", "right")
-MAX_GAP = 4
-COLORS_KEY = "org.level_colors."                         # + project id, in app_setting
-DEFAULT_COLORS = ["#F9B90B", "#F25C7E", "#4B44D1", "#0E9384", "#D9622B", "#64748B"]
+MANAGER_ROLE = "admin2"
+MAX_NAME = 100
+SCOPES = ("organisation", "company", "project")
+ICONS = ("director", "planning", "finance", "purchase", "plant", "hr", "engineering", "safety", "it",
+         "business", "coordinator", "site", "execution", "supervision", "quality", "general")
 
 
 # ─────────────────────────────── access ────────────────────────────────
 
-def _can(user_id, project_id, action):
-    """The page right itself (EDIT implies VIEW) — no super admin shortcut.
-    A project where nobody holds EDIT yet (a new one) is open to those who hold it elsewhere,
-    otherwise its first designation could never be made."""
-    perms = get_user_permissions(project_id, user_id)
-    if perms.get(f"{PAGE}.EDIT") or (action == "VIEW" and perms.get(f"{PAGE}.VIEW")):
-        return True
-    editors = _editors()
-    return project_id not in editors and any(user_id in users for users in editors.values())
+class Access:
+    """What one user may do here, worked out once per request."""
+
+    def __init__(self, user_id):
+        self.user_id = user_id
+        self.manage = db.session.query(User.id).join(Role, Role.id == User.global_role_id).filter(
+            User.id == user_id, Role.name == MANAGER_ROLE).first() is not None
+        self.entries = chart.numbered()
+        self.by_id = {e.p.id: e for e in self.entries}
+        # ranks: {project_id: own rank there}; all_rank: own rank when working in every project
+        self.view, self.ranks, self.all_rank = set(), {}, None
+        if not self.manage:
+            self._read_rights()
+
+    def _read_rights(self):
+        entry_of = {e.p.slot: e for e in self.entries if not e.p.is_department}
+        edit_in = defaultdict(set)                                   # entry id → projects
+        for pid, did, tid, action in (
+                db.session.query(ProjectUserRole.project_id, ProjectUserRole.designation_id,
+                                 ProjectUserRole.team_id, PermissionAction.action_name)
+                .join(DesigPerm, (DesigPerm.project_id == ProjectUserRole.project_id)
+                      & (DesigPerm.designation_id == ProjectUserRole.designation_id)
+                      & (DesigPerm.team_id == ProjectUserRole.team_id))
+                .join(FeaturePage, FeaturePage.id == DesigPerm.page_id)
+                .join(PermissionAction, PermissionAction.id == DesigPerm.action_id)
+                .filter(ProjectUserRole.user_id == self.user_id, FeaturePage.page_code == PAGE,
+                        PermissionAction.action_name.in_(("VIEW", "EDIT")), DesigPerm.allowed.is_(True))):
+            self.view.add(pid)
+            e = entry_of.get((did, tid))
+            if action == "EDIT" and e:
+                self.ranks[pid] = min(e.rank, self.ranks.get(pid, e.rank))
+                edit_in[e.p.id].add(pid)
+        if not self.ranks:
+            return
+        everywhere = {i for (i,) in db.session.query(Project.id)}
+        for (pos,) in db.session.query(OrgAssignment.position_id).filter_by(user_id=self.user_id, project_id=None):
+            if edit_in[pos] >= everywhere:
+                rank = self.by_id[pos].rank
+                self.all_rank = min(rank, self.all_rank or rank)
+
+    def can_assign(self, e, project_id):
+        """Put people on this designation in this project (None = in every project)?"""
+        if self.manage:
+            return True
+        own = self.all_rank if project_id is None else self.ranks.get(project_id)
+        return own is not None and e.rank >= own and e.scope != "organisation"
+
+    def can_create_in(self, department):
+        return self.manage or (bool(self.ranks) and department.rank >= min(self.ranks.values()))
+
+    def can_shape(self, e):
+        """Rename, move, delete this designation — it changes for every project."""
+        return self.manage or (e.department_id is not None and self.all_rank is not None and e.rank >= self.all_rank)
 
 
-def _editors():
-    """{project_id: {active users holding org_structure.EDIT there}}"""
-    out = defaultdict(set)
-    for pid, u in (
-        db.session.query(ProjectUserRole.project_id, ProjectUserRole.user_id)
-        .join(User, User.id == ProjectUserRole.user_id)
-        .join(DesigPerm, (DesigPerm.project_id == ProjectUserRole.project_id)
-              & (DesigPerm.designation_id == ProjectUserRole.designation_id)
-              & (DesigPerm.team_id == ProjectUserRole.team_id))
-        .join(FeaturePage, FeaturePage.id == DesigPerm.page_id)
-        .join(PermissionAction, PermissionAction.id == DesigPerm.action_id)
-        .filter(FeaturePage.page_code == PAGE, PermissionAction.action_name == "EDIT",
-                DesigPerm.allowed.is_(True), User.is_active.isnot(False))
-        .distinct()):
-        out[pid].add(u)
-    return out
+def _access(user_id):
+    a = Access(uid(user_id))
+    if not a.manage and not a.view:
+        raise MisError("You do not have access to the organization structure", 403)
+    return a
 
 
-def _project(code, user_id, action):
-    p = Project.query.filter_by(project_code=code).first() if code else None
-    if not p:
-        raise MisError("Project not found", 404)
-    return _allowed(p, user_id, action)
-
-
-def _allowed(project, user_id, action):
-    if not _can(user_id, project.id, action):
-        raise MisError("You do not have permission to change this structure" if action == "EDIT"
-                       else "You do not have access to this structure", 403)
-    return project
-
-
-def _node_for_edit(node_id, user_id):
-    n = OrgNode.query.get(node_id)
-    if not n:
-        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
-    p = _allowed(Project.query.get(n.project_id), user_id, "EDIT")
-    _lock(p.id)
-    db.session.expire_all()                       # re-read the tree after waiting for the lock
-    n = OrgNode.query.get(node_id)
-    if not n:
-        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
-    return p, n
-
-
-def _lock(project_id):
-    """One change at a time per project, so two edits together can never form a loop."""
-    db.session.query(Project.id).filter(Project.id == project_id).with_for_update().one()
+def _manager_only(a):
+    if not a.manage:
+        raise MisError("Only the Admin 2 login (IT & System Control) can change departments and posts", 403)
 
 
 # ─────────────────────────────── read ──────────────────────────────────
 
-def _roles(project_id):
-    """{(designation_id, team_id): [user, …]} — every role of the project, filled or not."""
-    out = defaultdict(list)
-    q = (db.session.query(ProjectUserRole.designation_id, ProjectUserRole.team_id, User)
-         .outerjoin(User, User.id == ProjectUserRole.user_id)
-         .filter(ProjectUserRole.project_id == project_id, ProjectUserRole.designation_id.isnot(None)))
-    for did, tid, u in q:
-        users = out[(did, tid)]
-        if u and all(x["id"] != u.id for x in users):
-            users.append({"id": u.id, "name": u.username, "empCode": u.emp_code, "active": u.is_active is not False,
-                          "photo": u.profile_picture})
-    for users in out.values():
-        users.sort(key=lambda x: (x["name"] or "").lower())
-    return out
+def _chart(a):
+    projects = Project.query.with_entities(Project.id, Project.project_code, Project.project_name)
+    if not a.manage:
+        projects = projects.filter(Project.id.in_(a.view))
+    projects = projects.order_by(Project.project_code).all()
 
+    held = db.session.query(OrgAssignment.position_id, OrgAssignment.project_id, User.id, User.username,
+                            User.emp_code, User.is_active).join(User, User.id == OrgAssignment.user_id)
+    if not a.manage:
+        held = held.filter(OrgAssignment.project_id.is_(None) | OrgAssignment.project_id.in_(a.view))
+    people = defaultdict(dict)
+    for pos, pid, u, name, code, active in held.order_by(User.username, User.id):
+        person = people[pos].setdefault(u, {"userId": u, "name": name, "empCode": code,
+                                            "active": active is not False, "all": False, "projectIds": []})
+        if pid is None:
+            person["all"] = True
+        else:
+            person["projectIds"].append(pid)
 
-def _look(n=None):
-    return {"dx": n.offset_x if n else 0, "dy": n.offset_y if n else 0,
-            "levelGap": n.level_gap if n else 1, "childSide": n.child_side if n else None}
-
-
-def _colors(project_id):
-    """Colour per level, top first; levels past the end repeat the last one."""
-    from app.models.issueTracker import AppSetting
-    row = db.session.get(AppSetting, f"{COLORS_KEY}{project_id}")
-    saved = (row.value if row else None) or []
-    return saved + DEFAULT_COLORS[len(saved):]
-
-
-def _tree(project, user_id):
-    roles = _roles(project.id)
-    nodes = (OrgNode.query.filter_by(project_id=project.id)
-             .order_by(OrgNode.sort_order.asc(), OrgNode.id.asc()).all())
-    keys = set(roles) | {n.role_key for n in nodes}
-    dnames = dict(db.session.query(Designation.id, Designation.name)
-                  .filter(Designation.id.in_({d for d, _ in keys} or {-1})))
-    tnames = dict(db.session.query(Team.id, Team.team_type)
-                  .filter(Team.id.in_({t for _, t in keys if t} or {-1})))
-
-    def role(key):
-        return {"designationId": key[0], "designation": dnames.get(key[0]) or "—",
-                "teamId": key[1], "team": tnames.get(key[1]), "users": roles.get(key, [])}
-
-    placed = {n.role_key for n in nodes}
-    unplaced = sorted((role(k) for k in roles if k not in placed),
-                      key=lambda r: ((r["team"] or "").lower(), r["designation"].lower()))
-    can_edit = _can(user_id, project.id, "EDIT")
     return {
-        "projectCode": project.project_code, "projectName": project.project_name,
-        "canEdit": can_edit, "colors": _colors(project.id),
-        # no tree yet: a suggested one, only for people who can save it
-        "draft": [{**_look(), "inSettings": True, **n} for n in suggest(unplaced)] if can_edit and not nodes else [],
-        # inSettings False: the designation was removed from Role & Designation after it was placed
-        "nodes": [{"id": n.id, "parentId": n.parent_id, "inSettings": n.role_key in roles,
-                   **_look(n), **role(n.role_key)}
-                  for n in nodes],
-        "unplaced": unplaced,
+        "access": {
+            "manage": a.manage, "allRank": a.all_rank,
+            "projectRanks": {str(k): v for k, v in a.ranks.items()},
+        },
         "teams": [{"id": t.id, "name": t.team_type} for t in Team.query.order_by(Team.id)],
+        "projects": [{"id": i, "code": c, "name": n} for i, c, n in projects],
+        "positions": [{
+            "id": e.p.id, "kind": e.p.kind, "title": e.name, "number": e.number, "level": e.level, "rank": e.rank,
+            "scope": e.scope, "parentId": e.p.parent_id, "departmentId": e.department_id, "teamId": e.p.team_id,
+            "icon": e.p.icon, "people": list(people[e.p.id].values()),
+        } for e in a.entries],
     }
 
 
 @api
-def list_projects(user_id):
-    """Projects whose structure the user may open."""
-    user_id = uid(user_id)
-    q = Project.query.order_by(Project.project_code.asc())
-    editors = _editors()
-    if any(user_id in users for users in editors.values()):      # also projects nobody manages yet
-        mine = member_project_ids(user_id)
-        q = [p for p in q if p.id in mine or p.id not in editors]
-    else:
-        q = q.filter(Project.id.in_(member_project_ids(user_id) or {-1}))
-    return res("ok", [{"code": p.project_code, "name": p.project_name} for p in q
-                      if _can(user_id, p.id, "VIEW")])
+def get_chart(user_id):
+    return res("ok", _chart(_access(user_id)))
 
 
 @api
-def get_tree(project_code, user_id):
-    user_id = uid(user_id)
-    return res("ok", _tree(_project(project_code, user_id, "VIEW"), user_id))
+def list_people(user_id):
+    """Active users, to pick who holds a position."""
+    a = _access(user_id)
+    if not a.manage and not a.ranks:
+        raise MisError("You cannot assign people", 403)
+    rows = (db.session.query(User.id, User.username, User.emp_code, User.login_username)
+            .filter(User.is_active.isnot(False)).order_by(User.username))
+    return res("ok", [{"id": i, "name": n, "empCode": e, "loginName": l} for i, n, e, l in rows])
 
 
-# ─────────────────────────────── change ────────────────────────────────
-
-def _next_order(project_id, parent_id):
-    return (db.session.query(func.max(OrgNode.sort_order))
-            .filter(OrgNode.project_id == project_id,
-                    OrgNode.parent_id.is_(None) if parent_id is None else OrgNode.parent_id == parent_id)
-            .scalar() or 0) + 1
-
-
-def _node_in(project_id, node_id, field):
-    n = OrgNode.query.filter_by(id=parse_int(node_id, field, allow_none=False), project_id=project_id).first()
-    if not n:
-        raise MisError("The chosen position is not in this project's structure. Refresh the page.", 404)
-    return n
-
-
-@api
-def add_node(data, user_id):
-    """{ projectCode, designationId, teamId, placement: root|child|parent|parallel, refNodeId }
-    parent = the new position goes between refNode and whoever it reported to.
-    levelGap (child only): 2 = drawn as a grandchild."""
-    user_id = uid(user_id)
-    project = _project(data.get("projectCode"), user_id, "EDIT")
-    _lock(project.id)
-    placement = data.get("placement") or "root"
-    if placement not in PLACEMENTS:
-        raise MisError(f"placement must be one of {', '.join(PLACEMENTS)}")
-    did = parse_int(data.get("designationId"), "designationId", allow_none=False)
-    tid = parse_int(data.get("teamId"), "teamId")
-    if (did, tid) not in _roles(project.id):
-        raise MisError("This designation is not in the project any more. Refresh the page.")
-    if OrgNode.query.filter_by(project_id=project.id, designation_id=did, team_id=tid).first():
-        raise MisError("This designation is already in the structure", 409)
-
-    ref = None if placement == "root" else _node_in(project.id, data.get("refNodeId"), "refNodeId")
-    parent_id = None if ref is None else ref.id if placement == "child" else ref.parent_id
-    gap = _gap(data.get("levelGap")) if placement == "child" else ref.level_gap if placement == "parallel" else 1
-    node = OrgNode(project_id=project.id, designation_id=did, team_id=tid, parent_id=parent_id, updated_by=user_id,
-                   level_gap=gap,
-                   sort_order=ref.sort_order if placement == "parent" else _next_order(project.id, parent_id))
-    db.session.add(node)
+def _saved(message, user_id, code=200):
+    """Commit, then the whole fresh chart — the page never has to ask again."""
     try:
-        db.session.flush()
-    except IntegrityError:
-        raise MisError("This designation is already in the structure", 409)
-    if placement == "parent":
-        ref.parent_id, ref.updated_by = node.id, user_id
-        # the new card takes over the place, the branch stays where it was put
-        node.offset_x, node.offset_y, ref.offset_x, ref.offset_y = ref.offset_x, ref.offset_y, 0, 0
-        ref.level_gap = max(1, ref.level_gap - 1)          # fills one of the skipped levels, if any
-    db.session.commit()
-    return res("Position added", _tree(project, user_id), 201)
-
-
-@api
-def move_node(node_id, data, user_id):
-    """{ parentId: <node id> | null } — the whole branch moves with it."""
-    user_id = uid(user_id)
-    if "parentId" not in data:
-        raise MisError("parentId is required (null = top level)")
-    project, node = _node_for_edit(node_id, user_id)
-    parent_id = None
-    if data["parentId"] is not None:
-        parent_id = _node_in(project.id, data["parentId"], "parentId").id
-        up = dict(db.session.query(OrgNode.id, OrgNode.parent_id).filter_by(project_id=project.id).all())
-        if parent_id == node.id or node.id in ancestors(parent_id, up):
-            raise MisError("A position cannot report to itself or to someone below it")
-    if parent_id != node.parent_id:
-        node.sort_order = _next_order(project.id, parent_id)
-        node.parent_id, node.updated_by = parent_id, user_id
-        node.offset_x = node.offset_y = 0                  # goes to its place under the new senior
-        node.level_gap = 1
         db.session.commit()
-    return res("Reporting line changed", _tree(project, user_id))
+    except IntegrityError:
+        raise MisError("Someone else changed this at the same moment. Reload the page and try again.", 409)
+    return res(message, _chart(Access(uid(user_id))), code)
 
 
-MAX_OFFSET = 20000
+# ─────────────────────────────── people ────────────────────────────────
+
+def _entry(a, position_id):
+    e = a.by_id.get(parse_int(position_id, "Position", allow_none=False))
+    if not e:
+        raise MisError("This is no longer on the chart. Reload the page.", 404)
+    return e
 
 
-def _gap(v):
-    return min(MAX_GAP, parse_int(v, "levelGap", minimum=1) or 1)
-
-
-def _side(v):
-    if v not in (None, "", *SIDES):
-        raise MisError(f"childSide must be one of {', '.join(SIDES)}")
-    return v or None
-
-
-def _offset(v, field):
-    return min(MAX_OFFSET, parse_int(v, field, minimum=-MAX_OFFSET, allow_none=False))
+NOT_YOURS = "You can assign people only in your own projects, at your department's level or below"
 
 
 @api
-def set_look(node_id, data, user_id):
-    """{ levelGap?, childSide? } — how a card and the people below it are drawn. No access change."""
-    user_id = uid(user_id)
-    n = OrgNode.query.get(node_id)
-    if not n:
-        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
-    project = _allowed(Project.query.get(n.project_id), user_id, "EDIT")
-    if "levelGap" in data:
-        n.level_gap = _gap(data["levelGap"])
-    if "childSide" in data:
-        n.child_side = _side(data["childSide"])
-    db.session.commit()
-    return res("Saved", _tree(project, user_id))
+def set_assignment(data, user_id):
+    """{ positionId, userId, all?: bool, projectIds?: [] } — where this person holds this
+    designation from now on. Nothing chosen = the person leaves it. Projects outside the
+    user's reach are never touched."""
+    a = _access(user_id)
+    e = _entry(a, data.get("positionId"))
+    if e.p.is_department:
+        raise MisError("Choose a designation inside this department")
+    OrgPosition.query.filter_by(id=e.p.id).with_for_update().one()
+    person = db.session.get(User, parse_int(data.get("userId"), "Person", allow_none=False))
+    if not person:
+        raise MisError("Person not found", 404)
+    raw = data.get("projectIds") or []
+    if not isinstance(raw, list):
+        raise MisError("projectIds must be a list")
+    want_all = bool(data.get("all"))
+    want = set() if want_all else {parse_int(x, "Project", allow_none=False) for x in raw}
+    if e.scope == "organisation" and want:
+        raise MisError(f"{e.name} is for the whole organisation, not for single projects")
+    if e.scope == "project" and want_all:
+        raise MisError(f"{e.name} is assigned per project. Choose the projects.")
+
+    rows = OrgAssignment.query.filter_by(position_id=e.p.id, user_id=person.id).all()
+    now_all = any(x.project_id is None for x in rows)
+    now = {x.project_id for x in rows if x.project_id is not None}
+
+    if want_all != now_all and not a.can_assign(e, None):
+        raise MisError(NOT_YOURS, 403)
+    if not want_all:
+        outside = {x for x in now if not a.can_assign(e, x)}          # not mine to touch: they stay
+        if any(not a.can_assign(e, x) for x in want - now):
+            raise MisError(NOT_YOURS, 403)
+        if not a.manage and not now_all and not any(a.can_assign(e, x) for x in now | want):
+            raise MisError(NOT_YOURS, 403)
+        want |= outside
+        known = {i for (i,) in db.session.query(Project.id).filter(Project.id.in_(want or {-1}))}
+        if want - known:
+            raise MisError("A chosen project no longer exists. Reload the page.", 404)
+    if ((want_all and not now_all) or want - now) and person.is_active is False:
+        raise MisError("This person's login is inactive")
+
+    if e.scope == "organisation" and want_all:                        # one person for the organisation
+        OrgAssignment.query.filter(OrgAssignment.position_id == e.p.id, OrgAssignment.user_id != person.id
+                                   ).delete(synchronize_session=False)
+    for x in rows:
+        if (x.project_id is None) != want_all or (x.project_id is not None and x.project_id not in want):
+            db.session.delete(x)
+    if want_all and not now_all:
+        db.session.add(OrgAssignment(position_id=e.p.id, user_id=person.id, created_by=a.user_id))
+    for x in want - now:
+        db.session.add(OrgAssignment(position_id=e.p.id, user_id=person.id, project_id=x, created_by=a.user_id))
+    chart.sync_roles([e.p.id])
+    return _saved(f"{person.username} assigned" if want_all or want else f"{person.username} removed", user_id)
 
 
-def _save_colors(project_id, colors, user_id):
-    from app.models.issueTracker import AppSetting
-    if not isinstance(colors, list) or len(colors) > 20 or \
-            any(not re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors):
-        raise MisError("Colours must be a list like #4B44D1")
-    key = f"{COLORS_KEY}{project_id}"
-    row = db.session.get(AppSetting, key)
-    if row is None:
-        row = AppSetting(key=key)
-        db.session.add(row)
-    row.value, row.updated_by = colors, user_id
+# ───────────────────── departments, posts, designations ────────────────
+
+def _lock():
+    """One change to the chart at a time, so two moves together can never form a loop."""
+    db.session.query(OrgPosition.id).with_for_update().all()
 
 
-@api
-def set_colors(data, user_id):
-    """{ projectCode, colors: ["#F9B90B", …] } — one per level, top first."""
-    user_id = uid(user_id)
-    project = _project(data.get("projectCode"), user_id, "EDIT")
-    _save_colors(project.id, data.get("colors"), user_id)
-    db.session.commit()
-    return res("Colours saved", {"colors": _colors(project.id)})
+def _clean_title(raw):
+    title = " ".join(str(raw or "").split())
+    if not title:
+        raise MisError("Name is required")
+    if len(title) > MAX_NAME:
+        raise MisError(f"A name can have at most {MAX_NAME} characters")
+    return title
 
 
-@api
-def save_draft(data, user_id):
-    """{ projectCode, colors?, nodes: [{ id, parentId, designationId, teamId, dx, dy, levelGap, childSide }] }
-    Saves the checked draft as the project's first tree. ids are the page's own, only to link the rows."""
-    user_id = uid(user_id)
-    project = _project(data.get("projectCode"), user_id, "EDIT")
-    _lock(project.id)
-    if OrgNode.query.filter_by(project_id=project.id).first():
-        raise MisError("Someone has already saved a structure for this project. Refresh the page.", 409)
-    rows = data.get("nodes") or []
-    if not rows:
-        raise MisError("The structure is empty")
-    roles, made, up = _roles(project.id), {}, {}
-    for i, r in enumerate(rows):
-        key = (parse_int(r.get("designationId"), "designationId", allow_none=False), parse_int(r.get("teamId"), "teamId"))
-        if key not in roles:
-            raise MisError("A designation in this draft is no longer set for the project. Refresh the page.", 409)
-        made[r.get("id")] = OrgNode(
-            project_id=project.id, designation_id=key[0], team_id=key[1], sort_order=i, updated_by=user_id,
-            offset_x=_offset(r.get("dx") or 0, "dx"), offset_y=_offset(r.get("dy") or 0, "dy"),
-            level_gap=_gap(r.get("levelGap")), child_side=_side(r.get("childSide")))
-        up[r.get("id")] = r.get("parentId")
-    if len(made) != len(rows) or len({n.role_key for n in made.values()}) != len(rows):
-        raise MisError("A designation is in the draft twice")
-    for rid, pid in up.items():
-        if pid is not None and (pid not in made or pid == rid or rid in ancestors(pid, up)):
-            raise MisError("The reporting lines in this draft are not valid")
-    db.session.add_all(made.values())
+def _team(raw):
+    t = db.session.get(Team, parse_int(raw, "Section", allow_none=False))
+    if not t:
+        raise MisError("Choose HO or SITE")
+    return t
+
+
+def _assert_free(a, kind, title, team, except_id=None):
+    """A name is used once per section: once among the designations, once among the departments."""
+    key = designation_key(title)
+    for e in a.entries:
+        if e.p.id != except_id and e.p.kind == kind and e.p.team_id == team.id and designation_key(e.name) == key:
+            where = a.by_id[e.department_id].name if e.department_id else "the chart"
+            raise MisError(f"“{e.name}” already exists in {team.team_type}, in {where}. Use a fuller name."
+                           if kind == "designation" else f"{team.team_type} already has a department “{e.name}”", 409)
+
+
+def _designation(title):
+    d = Designation.query.filter_by(name=title).first()
+    if not d:
+        d = Designation(name=title)
+        db.session.add(d)
+        db.session.flush()
+    return d
+
+
+def _put(position, parent_id, index):
+    """Place among the new siblings (index None = last) and renumber them."""
+    siblings = [s for s in OrgPosition.query.filter(
+        OrgPosition.parent_id.is_(None) if parent_id is None else OrgPosition.parent_id == parent_id)
+        .order_by(OrgPosition.sort_order, OrgPosition.id) if s.id != position.id]
+    index = len(siblings) if index is None else max(0, min(index, len(siblings)))
+    siblings.insert(index, position)
+    position.parent_id = parent_id
+    for i, s in enumerate(siblings):
+        s.sort_order = i
     db.session.flush()
-    for rid, pid in up.items():
-        made[rid].parent_id = made[pid].id if pid is not None else None
-    if data.get("colors"):
-        _save_colors(project.id, data["colors"], user_id)
-    db.session.commit()
-    return res("Structure saved", _tree(project, user_id), 201)
 
 
-@api
-def place_node(node_id, data, user_id):
-    """{ dx, dy } — card dragged on the canvas. Changes no reporting line."""
-    user_id = uid(user_id)
-    n = OrgNode.query.get(node_id)
-    if not n:
-        raise MisError("This position is no longer in the structure. Refresh the page.", 404)
-    _allowed(Project.query.get(n.project_id), user_id, "EDIT")
-    n.offset_x, n.offset_y = _offset(data.get("dx"), "dx"), _offset(data.get("dy"), "dy")
-    db.session.commit()
-    return res("Saved", {"id": n.id, "dx": n.offset_x, "dy": n.offset_y})
+def _department_of(a, parent):
+    """The department something placed under `parent` would be in (an Entry or None)."""
+    if parent is None:
+        return None
+    return parent if parent.p.is_department else a.by_id.get(parent.department_id)
 
 
-@api
-def auto_arrange(data, user_id):
-    """{ projectCode } — every card back to its automatic place."""
-    user_id = uid(user_id)
-    project = _project(data.get("projectCode"), user_id, "EDIT")
-    OrgNode.query.filter_by(project_id=project.id).update({"offset_x": 0, "offset_y": 0})
-    db.session.commit()
-    return res("Structure arranged", _tree(project, user_id))
-
-
-@api
-def remove_node(node_id, user_id):
-    """Take a position out of the tree. Positions under it move up to its parent. The
-    designation itself stays in the project, as not placed."""
-    user_id = uid(user_id)
-    project, node = _node_for_edit(node_id, user_id)
-    for child in OrgNode.query.filter_by(parent_id=node.id).all():
-        child.parent_id, child.updated_by = node.parent_id, user_id
-        child.offset_x = child.offset_y = 0
+def _set_scope(a, e, scope):
+    """The entry and all designations that follow it take the new scope. Nobody is dropped:
+    "every project" is written out as the projects there are when it becomes per project."""
+    if scope not in SCOPES:
+        raise MisError("Choose whole organisation, whole company or per project")
+    if scope == e.p.scope:
+        return
+    if scope == "organisation" and e.p.is_department:
+        raise MisError("Only a post can be one person for the whole organisation")
+    e.p.scope = scope
+    ids = [x.p.id for x in a.entries if x.department_id == e.p.id] if e.p.is_department else [e.p.id]
+    rows = OrgAssignment.query.filter(OrgAssignment.position_id.in_(ids or [-1])).all()
+    if scope == "organisation":
+        users = {x.user_id for x in rows}
+        if len(users) > 1:
+            raise MisError("Several people hold this post. Leave one of them first.")
+        for x in rows:
+            db.session.delete(x)
+        db.session.flush()
+        db.session.add_all([OrgAssignment(position_id=e.p.id, user_id=u) for u in users])
+    elif scope == "project":
+        for i in ids:
+            _spell_out(i)
     db.session.flush()
-    db.session.delete(node)
-    db.session.commit()
-    return res("Position removed from the structure", _tree(project, user_id))
-
-
-# ───────────────────────── designations and people ─────────────────────
-
-@api
-def list_people(project_code, user_id):
-    """Active users, to pick who holds a designation."""
-    _project(project_code, uid(user_id), "EDIT")
-    return designation_service.user_options()
-
-
-def _done(result, project_id, user_id):
-    """The fresh tree after a successful change, else the error as it is."""
-    body, code = result
-    if code >= 400:
-        return body, code
-    project = db.session.get(Project, project_id)
-    tree = _tree(project, user_id) if _can(user_id, project_id, "VIEW") else None
-    return res(body["message"], tree, code)
-
-
-def _designation_node(data, user_id):
-    project = _project(data.get("projectCode"), user_id, "EDIT")
-    node = designation_service.find_node(
-        project.id, parse_int(data.get("teamId"), "teamId"),
-        parse_int(data.get("designationId"), "designationId", allow_none=False))
-    if not node:
-        raise MisError("This designation no longer exists. Refresh the page.", 404)
-    return project.id, node.id
 
 
 @api
-def add_designation(data, user_id):
-    """{ projectCode, designationName, teamId, userId? } — it starts without page rights."""
-    user_id = uid(user_id)
-    project_id = _project(data.get("projectCode"), user_id, "EDIT").id
-    return _done(designation_service.create_node({
-        "designationName": data.get("designationName"), "teamId": data.get("teamId"),
-        "userId": data.get("userId"), "projectId": project_id}), project_id, user_id)
+def add_position(data, user_id):
+    """A designation: { kind: "designation", title, parentId, index?, userId?, all?, projectIds? }
+       a department or a post (Admin 2): { kind, title, parentId, teamId, index?, icon?, scope }"""
+    a = _access(user_id)
+    _lock()
+    kind, title = data.get("kind"), _clean_title(data.get("title"))
+    if kind not in ("designation", "department"):
+        raise MisError("kind must be designation or department")
+    parent = _entry(a, data["parentId"]) if data.get("parentId") not in (None, "") else None
+    department = None if kind == "department" else _department_of(a, parent)
+    if department is None:
+        _manager_only(a)
+    elif not a.can_create_in(department):
+        raise MisError("You can create designations only at your department's level or below", 403)
+
+    team = department.p.team if department else _team(data.get("teamId"))
+    _assert_free(a, kind, title, team)
+    p = OrgPosition(kind=kind, team_id=team.id, updated_by=a.user_id,
+                    icon=data.get("icon") if data.get("icon") in ICONS else "general")
+    if kind == "department":
+        p.name = title
+    else:
+        p.designation_id = _designation(title).id
+    if department is None:
+        p.scope = data.get("scope") if data.get("scope") in ("company", "project") else "project"
+    db.session.add(p)
+    db.session.flush()
+    _put(p, parent.p.id if parent else None, parse_int(data.get("index"), "Place"))
+    if kind == "designation":
+        chart.adopt(p, a.user_id)
+        if department is None and data.get("scope") == "organisation":
+            fresh = Access(a.user_id)
+            _set_scope(fresh, fresh.by_id[p.id], "organisation")
+        chart.sync_roles([p.id])
+        if data.get("userId") not in (None, ""):       # created together with its first person
+            return set_assignment({**data, "positionId": p.id}, user_id)
+    return _saved(f"{title} added", user_id, 201)
 
 
 @api
-def update_designation(data, user_id):
-    """{ projectCode, designationId, teamId, designationName?, userId? } — only what is sent."""
-    user_id = uid(user_id)
-    project_id, node_id = _designation_node(data, user_id)
-    changes = {k: data[k] for k in ("designationName", "userId") if k in data}
-    return _done(designation_service.update_node(node_id, changes), project_id, user_id)
+def update_position(position_id, data, user_id):
+    """Any of { title, icon, scope, teamId } — only what is sent. Inside a department only title."""
+    a = _access(user_id)
+    _lock()
+    e = _entry(a, position_id)
+    p = e.p
+    if e.department_id is None:
+        _manager_only(a)
+    elif not a.can_shape(e):
+        raise MisError("The designations are shared by all projects. Only HR working in all projects can change them.", 403)
+
+    team = p.team
+    if e.department_id is None and data.get("teamId") not in (None, "", p.team_id):
+        team = _team(data["teamId"])
+        if p.is_department and any(x.department_id == p.id for x in a.entries):
+            raise MisError("Move the designations out of this department before changing its section")
+    title = _clean_title(data["title"]) if "title" in data else e.name
+    if title != e.name or team.id != p.team_id:
+        _assert_free(a, p.kind, title, team, except_id=p.id)
+        if p.is_department:
+            p.name, p.team_id = title, team.id
+        else:
+            _change_slot(p, _designation(title).id, team.id, a.user_id)
+    if e.department_id is None:
+        if data.get("icon") in ICONS:
+            p.icon = data["icon"]
+        if data.get("scope"):
+            _set_scope(a, e, data["scope"])
+    p.updated_by = a.user_id
+    chart.sync_roles([x.p.id for x in a.entries if x.p.id == p.id or x.department_id == p.id])
+    return _saved("Saved", user_id)
+
+
+def _change_slot(p, designation_id, team_id, user_id):
+    """New name or section: people and page rights move along, in every project."""
+    if (designation_id, team_id) == p.slot:
+        return
+    chart.drop_roles([i for (i,) in _slot_query(ProjectUserRole, *p.slot).with_entities(ProjectUserRole.id)])
+    mine = {i for (i,) in _slot_query(DesigPerm, *p.slot).with_entities(DesigPerm.project_id).distinct()}
+    _slot_query(DesigPerm, designation_id, team_id).filter(
+        DesigPerm.project_id.in_(mine or {-1})).delete(synchronize_session=False)
+    _slot_query(DesigPerm, *p.slot).update(
+        {"designation_id": designation_id, "team_id": team_id}, synchronize_session=False)
+    p.designation_id, p.team_id = designation_id, team_id
+    db.session.flush()
+    db.session.expire(p, ["designation", "team"])
+    chart.adopt(p, user_id)
+
+
+def _slot_query(model, designation_id, team_id):
+    return model.query.filter(model.designation_id == designation_id, model.team_id == team_id)
 
 
 @api
-def delete_designation(data, user_id):
-    """{ projectCode, designationId, teamId } — with its person, rights and place in the tree."""
-    user_id = uid(user_id)
-    project_id, node_id = _designation_node(data, user_id)
-    return _done(designation_service.delete_node(node_id), project_id, user_id)
+def place_position(position_id, data, user_id):
+    """{ parentId, index? } — what is below it moves with it. HR moves designations between
+    departments within its reach; departments and posts are moved by Admin 2."""
+    a = _access(user_id)
+    _lock()
+    e = _entry(a, position_id)
+    parent = _entry(a, data["parentId"]) if data.get("parentId") not in (None, "") else None
+    cur = parent
+    while cur is not None:
+        if cur.p.id == e.p.id:
+            raise MisError("Nothing can report to itself or to something below it")
+        cur = a.by_id.get(cur.p.parent_id)
+    if e.p.is_department and _department_of(a, parent) is not None and not parent.p.is_department:
+        raise MisError("A department goes under a post or another department, not under a designation")
+    department = None if e.p.is_department else _department_of(a, parent)
+    if e.p.is_department or e.department_id is None or department is None:
+        _manager_only(a)
+    elif not (a.can_shape(e) and department.rank >= (a.all_rank or 0)):
+        raise MisError("You can move designations only at your department's level or below", 403)
+
+    below = _below(a, e)
+    # a designation takes the section and the scope of the department it moves into
+    moved = [x for x in [e, *below] if not x.p.is_department and x.department_id == e.department_id] if department else []
+    for x in moved:
+        if x.p.team_id != department.p.team_id:
+            _assert_free(a, "designation", x.name, department.p.team, except_id=x.p.id)
+            _change_slot(x.p, x.p.designation_id, department.p.team_id, a.user_id)
+    if not e.p.is_department and department is None and e.department_id is not None:
+        e.p.scope = e.scope                                           # it leaves its department: keeps the scope as its own
+    _put(e.p, parent.p.id if parent else None, parse_int(data.get("index"), "Place"))
+    e.p.updated_by = a.user_id
+    if department and department.scope == "project":
+        fresh = Access(a.user_id)
+        for x in moved:
+            _spell_out(fresh.by_id[x.p.id].p.id)
+    chart.sync_roles([x.p.id for x in moved] or [e.p.id])
+    return _saved("Moved", user_id)
+
+
+def _spell_out(position_id):
+    """"Every project" becomes the projects there are (the designation is per project now)."""
+    projects = [i for (i,) in db.session.query(Project.id)]
+    rows = OrgAssignment.query.filter_by(position_id=position_id).all()
+    held = {(x.user_id, x.project_id) for x in rows}
+    for x in [x for x in rows if x.project_id is None]:
+        chart.insert_all(OrgAssignment, [
+            {"position_id": position_id, "user_id": x.user_id, "project_id": p, "created_by": x.created_by}
+            for p in projects if (x.user_id, p) not in held])
+        db.session.delete(x)
+    db.session.flush()
+
+
+def _below(a, e):
+    out, ids = [], {e.p.id}
+    for x in a.entries:                                               # parents come before their children
+        if x.p.parent_id in ids:
+            ids.add(x.p.id)
+            out.append(x)
+    return out
+
+
+@api
+def delete_position(position_id, user_id):
+    """A designation or post: its people lose it and its rights; what is below takes its place.
+    A department has to be empty."""
+    a = _access(user_id)
+    _lock()
+    e = _entry(a, position_id)
+    p = e.p
+    if e.department_id is None:
+        _manager_only(a)
+    elif not a.can_shape(e):
+        raise MisError("The designations are shared by all projects. Only HR working in all projects can delete them.", 403)
+    children = [x.p for x in a.entries if x.p.parent_id == p.id]
+    if p.is_department and children:
+        raise MisError("Move or delete what is inside this department first")
+
+    order = []
+    for x in a.entries:
+        if x.p.parent_id == p.parent_id:
+            order.extend(children if x.p.id == p.id else [x.p])
+    for i, s in enumerate(order):
+        s.parent_id, s.sort_order = p.parent_id, i
+    if not p.is_department:
+        chart.drop_roles([i for (i,) in _slot_query(ProjectUserRole, *p.slot).with_entities(ProjectUserRole.id)])
+        _slot_query(DesigPerm, *p.slot).delete(synchronize_session=False)
+        _slot_query(ProjectTeam, *p.slot).delete(synchronize_session=False)
+        OrgAssignment.query.filter_by(position_id=p.id).delete(synchronize_session=False)
+    db.session.flush()
+    db.session.delete(p)
+    return _saved(f"{e.name} deleted", user_id)
+
+
+# ───────────────────── designations from before the chart ──────────────
+
+@api
+def list_old(user_id):
+    """People still on a designation that is not on the chart, per project."""
+    _manager_only(_access(user_id))
+    known = chart.slots()
+    out = {}
+    for project, d, t, title, team, u, name in (
+            db.session.query(Project, ProjectUserRole.designation_id, ProjectUserRole.team_id, Designation.name,
+                             Team.team_type, User.id, User.username)
+            .select_from(ProjectUserRole)
+            .join(Project, Project.id == ProjectUserRole.project_id)
+            .join(Designation, Designation.id == ProjectUserRole.designation_id)
+            .join(Team, Team.id == ProjectUserRole.team_id)
+            .join(User, User.id == ProjectUserRole.user_id)
+            .order_by(Project.project_code, Designation.name, User.username)):
+        if (d, t) in known:
+            continue
+        row = out.setdefault((project.id, d, t), {
+            "projectId": project.id, "projectCode": project.project_code, "projectName": project.project_name,
+            "designationId": d, "teamId": t, "title": title, "team": team, "people": []})
+        row["people"].append({"userId": u, "name": name})
+    return res("ok", list(out.values()))
+
+
+@api
+def move_old(data, user_id):
+    """{ projectId, designationId, teamId, positionId } — its people get this designation in that
+    project. If it has no rights there yet, it takes over the old ones."""
+    a = _access(user_id)
+    _manager_only(a)
+    e = _entry(a, data.get("positionId"))
+    p = e.p
+    if p.is_department or e.scope == "organisation":
+        raise MisError("Choose a designation that people hold in projects")
+    pid, did, tid = (parse_int(data.get(k), k, allow_none=False) for k in ("projectId", "designationId", "teamId"))
+    if (did, tid) in chart.slots():
+        raise MisError("This designation is already on the chart")
+    old = _slot_query(ProjectUserRole, did, tid).filter(ProjectUserRole.project_id == pid).all()
+    if not old:
+        raise MisError("This designation has no people in that project any more. Reload the page.", 404)
+
+    held = {(r.user_id, r.project_id) for r in OrgAssignment.query.filter_by(position_id=p.id)}
+    for u in {r.user_id for r in old if r.user_id is not None}:
+        if (u, None) not in held and (u, pid) not in held:
+            db.session.add(OrgAssignment(position_id=p.id, user_id=u, project_id=pid, created_by=a.user_id))
+    chart.drop_roles([r.id for r in old])
+    old_rights = _slot_query(DesigPerm, did, tid).filter(DesigPerm.project_id == pid)
+    if _slot_query(DesigPerm, *p.slot).filter(DesigPerm.project_id == pid).first() is None:
+        old_rights.update({"designation_id": p.designation_id, "team_id": p.team_id, "user_id": None},
+                          synchronize_session=False)
+    else:
+        old_rights.delete(synchronize_session=False)
+    _slot_query(ProjectTeam, did, tid).filter(ProjectTeam.project_id == pid).delete(synchronize_session=False)
+    chart.sync_roles([p.id], [pid])
+    return _saved(f"Moved to {e.name}", user_id)

@@ -96,7 +96,7 @@ def create_project_route():
 #     return res("Role updated successfully", result)
 
 
-# DESIGNATION — page rights only. Names and people: HR, /hr/org-structure/designations
+# DESIGNATION — page rights only. Positions and people: /hr/org-structure
 
 @setting_bp.route("/project-designations/<string:projectCode>", methods=["GET"])
 @login_required
@@ -106,15 +106,16 @@ def project_designations_route(projectCode):
     return designation_service.get_project_designations(projectCode)
 
 
-@setting_bp.route("/designation-node/<int:nodeId>/permissions", methods=["GET", "PUT"])
+@setting_bp.route("/designation-rights/<string:projectCode>/<int:teamId>/<int:designationId>",
+                  methods=["GET", "PUT"])
 @login_required
 @require_super_admin
-def designation_permissions_route(nodeId):
-    # PUT = {permissions: ["<page>.VIEW", ...]} — the full list this designation should have
+def designation_rights_route(projectCode, teamId, designationId):
+    # PUT = {permissions: ["<page>.VIEW", ...], allProjects?} — the full list it should have
     if request.method == "PUT":
-        data = request.get_json(silent=True) or {}
-        return designation_service.update_node(nodeId, {"permissions": data.get("permissions")})
-    return designation_service.get_permissions(nodeId)
+        return designation_service.set_rights(projectCode, teamId, designationId,
+                                              request.get_json(silent=True) or {})
+    return designation_service.get_rights(projectCode, teamId, designationId)
 
 
 # @setting_bp.route("/designations", methods=["GET"])
