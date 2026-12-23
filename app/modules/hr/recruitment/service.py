@@ -111,6 +111,9 @@ def create_job_opening(data):
         description=data.get("description"),
         salary_band=data.get("salary_band"),
         deadline=data.get("deadline") or None,
+        requirements=_clean(data.get("requirements")),
+        show_on_website=data.get("show_on_website") is True,
+        show_salary=data.get("show_salary") is True,
     )
     db.session.add(job)
     db.session.commit()
@@ -124,9 +127,12 @@ def update_job_opening(job_id, data):
 
     for f in ["title", "department", "location", "openings_count",
               "experience_required", "job_type", "status", "description",
-              "salary_band", "deadline"]:
+              "salary_band", "deadline", "requirements"]:
         if f in data:
             setattr(job, f, data[f] if data[f] != "" else None)
+    for f in ("show_on_website", "show_salary"):
+        if f in data:
+            setattr(job, f, data[f] is True)
 
     db.session.commit()
     return res("Job opening updated", job.to_dict())
@@ -458,27 +464,8 @@ def move_stage(candidate_id, data):
     return res(f"Moved to {to_stage}", candidate.to_dict())
 
 
-def update_candidate_cv(candidate_id, file):
-    """Attach / replace the CV of a candidate and fill profile fields that are still blank."""
-    from app.cloudinary_uploader import upload_file_to_bunny
-    from .cv_reader import read_cv, CvError
-
-    candidate = Candidate.query.get(candidate_id)
-    if not candidate:
-        return res("Candidate not found", {}, 404)
-    if not file:
-        return res("No file provided", {}, 400)
-    data = file.read()
-    try:
-        parsed = read_cv(data, file.filename, candidate.job_opening)
-    except CvError as e:
-        return res(str(e), {}, 400)
-    file.stream.seek(0)
-    url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{candidate.id}_{int(time.time())}")
-    if not url:
-        return res("Upload failed", {}, 500)
-
-    candidate.resume_url = url
+def fill_from_cv(candidate, parsed):
+    """Fill the profile fields that are still blank from a read CV. Returns the names filled."""
     f = parsed["fields"]
     filled = []
     for key in ("email", "mobile", "current_location", "current_company", "current_designation",
@@ -501,6 +488,31 @@ def update_candidate_cv(candidate_id, file):
         candidate.match_notes = f.get("match_notes")
     if parsed["method"] == "ai":
         candidate.cv_parsed = json.dumps(f)
+    return filled
+
+
+def update_candidate_cv(candidate_id, file):
+    """Attach / replace the CV of a candidate and fill profile fields that are still blank."""
+    from app.cloudinary_uploader import upload_file_to_bunny
+    from .cv_reader import read_cv, CvError
+
+    candidate = Candidate.query.get(candidate_id)
+    if not candidate:
+        return res("Candidate not found", {}, 404)
+    if not file:
+        return res("No file provided", {}, 400)
+    data = file.read()
+    try:
+        parsed = read_cv(data, file.filename, candidate.job_opening)
+    except CvError as e:
+        return res(str(e), {}, 400)
+    file.stream.seek(0)
+    url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{candidate.id}_{int(time.time())}")
+    if not url:
+        return res("Upload failed", {}, 500)
+
+    candidate.resume_url = url
+    filled = fill_from_cv(candidate, parsed)
     db.session.commit()
     return res("CV updated", {"candidate": candidate.to_dict(), "filled": filled,
                               "method": parsed["method"], "warning": parsed["warning"]})

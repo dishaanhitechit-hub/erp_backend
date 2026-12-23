@@ -349,6 +349,9 @@ def create_app():
     from .modules.hr.recruitment.routes import recruitment_bp
     app.register_blueprint(recruitment_bp, url_prefix="/hr/recruitment")
 
+    from .modules.hr.careers.routes import careers_bp
+    app.register_blueprint(careers_bp, url_prefix="/hr/careers")
+
     from .modules.hr.payroll.routes import payroll_bp
     app.register_blueprint(payroll_bp, url_prefix="/hr/payroll")
 

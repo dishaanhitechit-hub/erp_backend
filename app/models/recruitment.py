@@ -1,4 +1,7 @@
 import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
 
 from app.utils.date_utils import created_ts_db
 from app.extensions import db
@@ -72,6 +75,10 @@ def stage_group(stage):
     return "pipeline"
 
 
+def today_ist():
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+
 class JobOpening(db.Model):
     __tablename__ = "job_openings"
 
@@ -86,9 +93,46 @@ class JobOpening(db.Model):
     description = db.Column(db.Text)
     salary_band = db.Column(db.String(100))
     deadline = db.Column(db.Date)
+    requirements = db.Column(db.Text)
+    # website careers page (app/modules/hr/careers)
+    show_on_website = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    show_salary = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
     candidates = db.relationship("Candidate", backref="job_opening", lazy=True)
+
+    @property
+    def website_live(self):
+        """Shown on the website now: switched on, Open, and the deadline day not over."""
+        return bool(self.show_on_website and self.status == "Open"
+                    and (not self.deadline or self.deadline >= today_ist()))
+
+    @property
+    def website_slug(self):
+        # the id at the end finds the vacancy, so a changed title keeps old links working
+        words = re.sub(r"[^a-z0-9]+", "-", (self.title or "").lower()).strip("-")[:80].strip("-")
+        return f"{words}-{self.id}" if words else str(self.id)
+
+    @property
+    def website_url(self):
+        base = (os.getenv("WEBSITE_BASE_URL") or "https://www.dishaanhitech.com").rstrip("/")
+        return f"{base}/careers/{self.website_slug}"
+
+    def to_public_dict(self):
+        """What the website may show. Nothing internal (counts, status) goes in here."""
+        return {
+            "id": self.id,
+            "slug": self.website_slug,
+            "title": self.title,
+            "department": self.department,
+            "location": self.location,
+            "type": self.job_type,
+            "experience": self.experience_required,
+            "description": self.description,
+            "requirements": self.requirements,
+            "salary": self.salary_band if self.show_salary else None,
+            "deadline": str(self.deadline) if self.deadline else None,
+        }
 
     def to_dict(self):
         joined = sum(1 for c in self.candidates if c.stage == "Joined")
@@ -110,6 +154,11 @@ class JobOpening(db.Model):
             "remaining_count": max((self.openings_count or 0) - joined, 0),
             "salary_band": self.salary_band,
             "deadline": str(self.deadline) if self.deadline else None,
+            "requirements": self.requirements,
+            "show_on_website": bool(self.show_on_website),
+            "show_salary": bool(self.show_salary),
+            "website_live": self.website_live,
+            "website_url": self.website_url if self.website_live else None,
             "created_at": str(self.created_at) if self.created_at else None,
             "createdTs": created_ts_db(self.created_at),
         }

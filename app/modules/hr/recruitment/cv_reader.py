@@ -261,6 +261,7 @@ def _vacancy_text(job):
         ("Department", job.department), ("Location", job.location),
         ("Experience required", job.experience_required), ("Job type", job.job_type),
         ("Salary band", job.salary_band), ("Description", job.description),
+        ("Requirements", job.requirements),
     ):
         if val:
             lines.append(f"{label}: {val}")
