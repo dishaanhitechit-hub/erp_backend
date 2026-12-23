@@ -29,6 +29,13 @@ def api_public_jobs():
     return list_public_jobs()
 
 
+@careers_bp.route("/news", methods=["GET"])
+@website_only
+def api_website_news():
+    from app.modules.hr.notices.service import website_news
+    return website_news()
+
+
 @careers_bp.route("/jobs/<int:job_id>/apply", methods=["POST"])
 @website_only
 def api_apply(job_id):

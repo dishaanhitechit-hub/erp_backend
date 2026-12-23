@@ -1,6 +1,6 @@
-"""Formatted vacancy text (description, requirements, assessment).
+"""Formatted text written by HR: vacancies (description, requirements, assessment), circulars, notices.
 
-It is shown on the public website, so only allow-listed HTML is kept and pictures may
+It can be shown on the public website, so only allow-listed HTML is kept and pictures may
 only come from our own uploads. Text saved before the editor existed is plain; HTML is
 told apart by starting with a tag (the editor always sends it that way).
 """
@@ -17,14 +17,16 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_SIDE = 1600
 IMAGE_FOLDER = "recruitment/vacancy"
+IMAGE_FOLDERS = (IMAGE_FOLDER, "notices")
 
 _STARTS_WITH_TAG = re.compile(r"\s*<[a-z][a-z0-9]*[\s/>]", re.I)
-_LINE_ENDS = re.compile(r"<br>|</(?:p|div|li|h[1-4]|blockquote|pre)>", re.I)
+_LINE_ENDS = re.compile(r"<br>|<(?:ul|ol)>|</(?:p|div|li|h[1-4]|blockquote|pre)>", re.I)
 
 
 def _own_picture(src):
     base = (os.getenv("MEDIA_BASE_URL") or "").rstrip("/").split("://", 1)[-1]
-    return bool(base) and src.split("://", 1)[-1].startswith(f"{base}/hr/{IMAGE_FOLDER}/")
+    path = src.split("://", 1)[-1]
+    return bool(base) and any(path.startswith(f"{base}/hr/{f}/") for f in IMAGE_FOLDERS)
 
 
 def to_html(value):
@@ -43,11 +45,11 @@ def to_html(value):
 def to_text(value):
     """Plain text with line breaks, for the CV reader."""
     text = html_to_text(_LINE_ENDS.sub("\n", to_html(value) or ""))
-    return re.sub(r"\n{3,}", "\n\n", text) or None
+    return re.sub(r"\n{2,}", "\n", text) or None
 
 
-def save_picture(file):
-    """Store a picture for a vacancy. Returns (url, error message)."""
+def save_picture(file, folder=IMAGE_FOLDER):
+    """Store a picture. Returns (url, error message)."""
     from PIL import Image, ImageOps
     from werkzeug.datastructures import FileStorage
     from app.cloudinary_uploader import upload_file_to_bunny
@@ -74,5 +76,5 @@ def save_picture(file):
         return None, "This picture can't be opened. Use a JPG, PNG or WEBP file."
     out.seek(0)
     stored = FileStorage(out, filename="picture.png" if clear else "picture.jpg")
-    url = upload_file_to_bunny(stored, "hr", IMAGE_FOLDER, f"v_{secrets.token_hex(12)}")
+    url = upload_file_to_bunny(stored, "hr", folder, f"v_{secrets.token_hex(12)}")
     return (url, None) if url else (None, "The picture could not be saved.")

@@ -352,6 +352,9 @@ def create_app():
     from .modules.hr.careers.routes import careers_bp
     app.register_blueprint(careers_bp, url_prefix="/hr/careers")
 
+    from .modules.hr.notices.routes import notices_bp
+    app.register_blueprint(notices_bp, url_prefix="/hr/notices")
+
     from .modules.hr.payroll.routes import payroll_bp
     app.register_blueprint(payroll_bp, url_prefix="/hr/payroll")
 
