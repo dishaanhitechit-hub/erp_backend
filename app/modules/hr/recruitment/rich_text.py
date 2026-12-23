@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 from html import escape
+from urllib.parse import urlsplit
 
 from app.utils.html_sanitize import html_to_text, sanitize_html
 
@@ -29,6 +30,14 @@ def _own_picture(src):
     return bool(base) and any(path.startswith(f"{base}/hr/{f}/") for f in IMAGE_FOLDERS)
 
 
+def _https(text, before=""):
+    """Our pictures over https: an https page (the ERP, the website) refuses http ones.
+    Done on reading too, so pictures saved earlier with an http address show as well."""
+    if urlsplit(os.getenv("MEDIA_BASE_URL") or "").hostname in ("localhost", "127.0.0.1"):
+        return text     # a developer's computer has no certificate
+    return text.replace(f"{before}http://", f"{before}https://")
+
+
 def to_html(value):
     """Safe HTML from editor HTML or old plain text; None when there is nothing in it."""
     value = str(value or "").strip()
@@ -36,7 +45,7 @@ def to_html(value):
         return None
     if not _STARTS_WITH_TAG.match(value):
         return "<div>" + escape(value, quote=False).replace("\r\n", "\n").replace("\n", "<br>") + "</div>"
-    clean = sanitize_html(value, allow_image=_own_picture)
+    clean = _https(sanitize_html(value, allow_image=_own_picture), before='<img src="')
     if not html_to_text(clean) and "<img " not in clean:
         return None
     return clean if clean.startswith("<") else f"<div>{clean}</div>"
@@ -77,4 +86,6 @@ def save_picture(file, folder=IMAGE_FOLDER):
     out.seek(0)
     stored = FileStorage(out, filename="picture.png" if clear else "picture.jpg")
     url = upload_file_to_bunny(stored, "hr", folder, f"v_{secrets.token_hex(12)}")
-    return (url, None) if url else (None, "The picture could not be saved.")
+    if not url:
+        return None, "The picture could not be saved."
+    return _https(url), None

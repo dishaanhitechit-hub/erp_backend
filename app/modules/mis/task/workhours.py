@@ -142,9 +142,10 @@ class WorkCalendar:
         if self._hol is None:
             try:
                 from app.models.hr_time import HrHoliday
-                self._hol = {h.holiday_date for h in HrHoliday.query.with_entities(HrHoliday.holiday_date).all()}
+                self._hol = {h.holiday_date: h.name for h in
+                             HrHoliday.query.with_entities(HrHoliday.holiday_date, HrHoliday.name).all()}
             except Exception:
-                self._hol = set()
+                self._hol = {}
         return d.weekday() not in self.week_off and d not in self._hol
 
     def _at(self, d, t):
@@ -166,6 +167,18 @@ class WorkCalendar:
         if w[2] and w[2][0] <= now < w[2][1]:
             return "break"
         return "office"
+
+    def closed_reason(self, now_utc=None):
+        """Why it is not office time at that moment, in words (when state() is 'after')."""
+        now = _local(now_utc or datetime.utcnow())
+        d = now.date()
+        if not self.is_working(d):
+            if d in self._hol:
+                return f"Today is a holiday ({self._hol[d]})."
+            return f"{d:%A} is a weekly off."
+        if now.time() < self.start:
+            return f"Office hours start at {self.start:%I:%M %p}."
+        return f"Office hours ended at {self.end:%I:%M %p}."
 
     def end_today_utc(self, now_utc=None):
         """Today's office end (naive UTC), or None on a day off."""

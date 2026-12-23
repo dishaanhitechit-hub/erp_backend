@@ -373,7 +373,7 @@ def _stop_clock(task, now):
     task.run_overtime = False
 
 
-OVERTIME_ASK = "Working hours are over. Start this as overtime? Only overtime is counted after hours."
+OVERTIME_ASK = "Start this as overtime? Outside office hours, time is counted only as overtime."
 
 
 def _set_status(task, new_status, overtime=None):
@@ -396,7 +396,7 @@ def _set_status(task, new_status, overtime=None):
         _close_reschedules(task, task.owner_user_id, f"The task is {new_status}")
     if new_status == "In Progress":                      # start or resume → clock on
         if overtime is False and wh.calendar().state(now) == "after":
-            raise _Err(OVERTIME_ASK, 409, {"needsOvertime": True})
+            raise _Err(f"{wh.calendar().closed_reason(now)} {OVERTIME_ASK}", 409, {"needsOvertime": True})
         _accept(task, task.owner_user_id, "Work started")
         task.started_at = task.started_at or now
         task.run_started_at = now
