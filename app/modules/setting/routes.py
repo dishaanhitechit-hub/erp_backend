@@ -1,10 +1,10 @@
 # app/modules/setting/routes.py
 import os
-from flask import Blueprint, request ,jsonify
+from flask import Blueprint, g, request ,jsonify
 from app.middleware.auth_middleware import login_required
 from app.response import res
 from flask import send_from_directory
-from app.middleware.role_middleware import require_super_admin
+from app.middleware.role_middleware import require_super_admin, role_of
 from .service import ( create_user,create_project,
                        create_approval_path,get_approval_paths,
                        get_all_users,get_all_project,get_edit_users,
@@ -173,13 +173,15 @@ def handle_user(userId):
 
 @setting_bp.route("/project/<int:projectId>", methods=["GET", "PUT"])
 @login_required
-# @require_super_admin
 def handle_project(projectId):
+    # GET stays open to every login: order, GRN, SRN, GIN and sale bill forms read the project
 
     if request.method == "GET":
         return get_project_by_id(projectId)
 
     if request.method == "PUT":
+        if role_of(g.current_user["id"]) != "super_admin":
+            return res("Only super admin can change a project", [], 403)
         data = request.get_json()
         return update_project(projectId, data)
 

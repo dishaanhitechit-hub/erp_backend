@@ -179,6 +179,13 @@ def answer_call(call_id: int, user_id: int) -> bool:
     return True
 
 
+def in_call(call_id: int, *user_ids: int) -> bool:
+    """Do all these users belong to this call (whatever their state in it)?"""
+    want = set(user_ids)
+    return len(want) == CommCallParticipant.query.with_entities(CommCallParticipant.user_id).filter(
+        CommCallParticipant.call_id == call_id, CommCallParticipant.user_id.in_(want)).distinct().count()
+
+
 def send_signal(
     call_id:     int,
     sender_id:   int,
@@ -384,7 +391,7 @@ def get_incoming_calls(user_id: int) -> list:
 
 def get_call_detail(call_id: int, user_id: int) -> dict | None:
     call = db.session.get(CommCall, call_id)
-    if not call:
+    if not call or all(p.user_id != user_id for p in call.participants):
         return None
     try:
         sweep_away(call)

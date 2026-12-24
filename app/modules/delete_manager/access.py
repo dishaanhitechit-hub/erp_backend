@@ -9,10 +9,9 @@ its own rule (admin or final approver, see accounting/reversal_service.py).
 """
 from app.extensions import db
 from app.middleware.project_guard import RULES, _user_has_edit
+from app.middleware.role_middleware import role_of
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
-from app.models.role import Role
-from app.models.user import User
 
 # module code -> its entry in project_guard.RULES
 GUARD_PREFIX = {
@@ -39,10 +38,6 @@ GUARD_PREFIX = {
 }
 
 NO_PERMISSION = "You need edit permission for this page in project {} to delete this document"
-
-
-def role_of(user_id):
-    return db.session.query(Role.name).join(User, User.global_role_id == Role.id).filter(User.id == user_id).scalar()
 
 
 def may_delete(module_code, record, user_id):

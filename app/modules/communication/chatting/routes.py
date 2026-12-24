@@ -17,6 +17,11 @@ from app.modules.communication.chatting import approval_ping_service
 comm_bp = Blueprint("comm", __name__)
 
 
+def _not_in_chat():
+    # 404 like conversation_detail: the screens poll these, and a 403 would pop up a message each time
+    return jsonify({"error": "Not found or not a member", "message": "You are not a member of this chat"}), 404
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # CONVERSATIONS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -115,6 +120,8 @@ def leave_conversation(conv_id):
 @jwt_required()
 def get_messages(conv_id):
     user_id   = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     before_id = request.args.get("beforeId", type=int)
     limit     = request.args.get("limit", 50, type=int)
     return jsonify(
@@ -126,6 +133,8 @@ def get_messages(conv_id):
 @jwt_required()
 def get_new_messages(conv_id):
     user_id  = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     after_id = request.args.get("afterId", type=int)
     return jsonify(
         message_service.get_new_messages(conv_id, user_id, after_id)
@@ -137,6 +146,8 @@ def get_new_messages(conv_id):
 def send_message(conv_id):
     user_id = int(get_jwt_identity())
     data    = request.json
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     msg = message_service.send_message(
         conversation_id = conv_id,
         sender_id       = user_id,
@@ -211,6 +222,9 @@ def delete_message(msg_id):
 @jwt_required()
 def mark_read(msg_id):
     user_id = int(get_jwt_identity())
+    conv_id = message_service.conversation_of(msg_id)
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     message_service.mark_message_read(msg_id, user_id)
     return jsonify({"ok": True}), 200
 
@@ -219,6 +233,8 @@ def mark_read(msg_id):
 @jwt_required()
 def set_typing(conv_id):
     user_id = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     message_service.set_typing(conv_id, user_id)
     return jsonify({"ok": True}), 200
 
@@ -227,6 +243,8 @@ def set_typing(conv_id):
 @jwt_required()
 def get_typing(conv_id):
     user_id = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     return jsonify(
         message_service.get_typing_users(conv_id, user_id)
     ), 200
@@ -239,6 +257,9 @@ def get_typing(conv_id):
 @comm_bp.route("/conversations/<int:conv_id>/members", methods=["GET"])
 @jwt_required()
 def group_members(conv_id):
+    user_id = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
     return jsonify(group_service.get_group_members(conv_id)), 200
 
 
@@ -523,7 +544,7 @@ def answer_call(call_id):
 @jwt_required()
 def end_call(call_id):
     user_id = int(get_jwt_identity())
-    ok      = voice_call_service.end_call(call_id, user_id)
+    ok      = voice_call_service.in_call(call_id, user_id) and voice_call_service.end_call(call_id, user_id)
     return (jsonify({"ok": True}), 200) if ok else (jsonify({"error": "Not found"}), 404)
 
 
@@ -563,6 +584,8 @@ def send_signal(call_id):
     user_id = int(get_jwt_identity())
     data    = request.get_json(silent=True) or {}
     try:
+        if not voice_call_service.in_call(call_id, user_id, int(data["receiverId"])):
+            return jsonify({"error": "Not found", "message": "You are not in this call"}), 404
         signal = voice_call_service.send_signal(
             call_id     = call_id,
             sender_id   = user_id,

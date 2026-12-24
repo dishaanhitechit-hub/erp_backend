@@ -57,6 +57,7 @@ RULES = {
     "/asset-management/custody": (("am_daily_issue_return",), "assetMgmt:AssetCustody", "project_code"),
     "/asset-management/maintenance": (("am_maintenance_repair",), "assetMgmt:AssetMaintenance", "project_code"),
     "/asset-management/disposals": (("am_depreciation_disposal",), "assetMgmt:AssetDisposal", "project_code"),
+    "/resource/stock/closing-stock": (("stock_report",), "closingStock:ClosingStockMaster", "project_code"),
     "/resource/batching":     (("batching_plant",), "batchingPlant:BatchingPlantMaster", "project_code"),
     "/resource/machinery/log-book":  (("log_sheet",), "machineryLogBook:MachineryLogBook", "project_code"),
     "/resource/machinery/log-entry": (("log_sheet",), "machineryLogBook:LogBookEntry", "project_code"),
@@ -110,12 +111,19 @@ RULES = {
     "/finance/fund-head/adjustment": (("fund_head",), "fundHead:FundHeadAdjustment", "project_code"),
 }
 
-ADMIN_ROLES = {"admin", "super_admin","user"}
+ADMIN_ROLES = {"admin", "super_admin"}
 
-# Records here may have no project (company-level); those need an admin.
+# Records here may have no project (company-level); those need EDIT on the page, or an admin.
 NULLABLE_PROJECT = {"/finance/accounting/opening-balance", "/finance/cash-flow"}
 
-_SORTED_PREFIXES = sorted(RULES, key=len, reverse=True)
+# Actions on the whole company's books, never tied to one project: the same rule.
+COMPANY_WIDE = {
+    "/finance/accounting/financial-year":     ("accounting_financial_year",),
+    "/finance/accounting/historical-posting": ("accounting_posting_status",),
+    "/finance/accounting/fix-gst-lines":      ("accounting_posting_status",),
+}
+
+_SORTED_PREFIXES = sorted([*RULES, *COMPANY_WIDE], key=len, reverse=True)
 _model_cache = {}
 
 
@@ -133,14 +141,17 @@ def _match(path):
     return None
 
 
-def _payload_project_code():
+def _payload_project_codes():
+    """Every project named in the request, in order. The guard must not check one of them while the
+    page uses another, so more than one is refused."""
     body = request.get_json(silent=True) if request.is_json else None
+    found = []
     for src in (body or {}, request.form, request.args):
         for key in ("projectCode", "project_code"):
             v = src.get(key) if hasattr(src, "get") else None
-            if v:
-                return str(v).strip()
-    return None
+            if v and str(v).strip() not in found:
+                found.append(str(v).strip())
+    return found
 
 
 def _record_id():
@@ -169,7 +180,10 @@ def _resolve_project_code(prefix, model_ref, attr):
             ind = IndentMaster.query.get(indent_id)
             return (ind.project_code if ind else None), None
 
-    return _payload_project_code(), None
+    codes = _payload_project_codes()
+    if len(codes) > 1:
+        return None, "two_projects"
+    return (codes[0] if codes else None), None
 
 
 def _user_has_edit(project_code, user_id, page_codes):
@@ -180,6 +194,29 @@ def _user_has_edit(project_code, user_id, page_codes):
         return False
     perms = get_user_permissions(project.id, user_id) or {}
     return any(perms.get(f"{pc}.EDIT") for pc in page_codes)
+
+
+def _may_act_company_wide(user_id, page_codes):
+    """EDIT on the page in the project the user is working in (any of theirs when the token names
+    none), or an admin."""
+    from app.middleware.role_middleware import role_of
+    from app.models.project_role import ProjectUserRole
+    from app.modules.setting.permission_service import get_user_permissions
+    current = get_jwt().get("projectId")
+    projects = [current] if current else [
+        pid for (pid,) in ProjectUserRole.query.with_entities(ProjectUserRole.project_id)
+        .filter_by(user_id=user_id).distinct()]
+    for pid in projects:
+        perms = (get_user_permissions(pid, user_id) or {}) if pid else {}
+        if any(perms.get(f"{pc}.EDIT") for pc in page_codes):
+            return True
+    return role_of(user_id) in ADMIN_ROLES
+
+
+def _is_preview(prefix):
+    """Historical Posting's "dry run" only counts; nothing is saved."""
+    return prefix == "/finance/accounting/historical-posting" \
+        and bool((request.get_json(silent=True) or {}).get("dry_run"))
 
 
 def _has_valid_token():
@@ -211,21 +248,31 @@ def register_project_guard(app):
             return None
 
         if get_jwt().get("role") == "super_admin":
-            return None
+            from app.middleware.role_middleware import role_of
+            if role_of(get_jwt_identity()) == "super_admin":   # still one now, not only at login
+                return None
+
+        user_id = int(get_jwt_identity())
+        if prefix in COMPANY_WIDE:
+            if _is_preview(prefix) or _may_act_company_wide(user_id, COMPANY_WIDE[prefix]):
+                return None
+            return res("You need edit permission for this page to do this", [], 403)
 
         page_codes, model_ref, attr = RULES[prefix]
 
         project_code, err = _resolve_project_code(prefix, model_ref, attr)
         if err == "not_found":
             return None  # the route returns its own 404
+        if err == "two_projects":
+            return res("The request names two different projects", [], 400)
         if not project_code:
             if prefix in NULLABLE_PROJECT:
-                if get_jwt().get("role") in ADMIN_ROLES:
+                if _may_act_company_wide(user_id, page_codes):
                     return None
-                return res("Only admin can do this for company-level entries", [], 403)
+                return res("You need edit permission for this page for company-level entries", [], 403)
             return res("projectCode required", [], 400)
 
-        if not _user_has_edit(project_code, int(get_jwt_identity()), page_codes):
+        if not _user_has_edit(project_code, user_id, page_codes):
             return res(
                 f"You do not have edit permission for this page in project {project_code}",
                 [], 403,

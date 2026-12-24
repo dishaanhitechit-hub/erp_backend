@@ -1,45 +1,46 @@
 # app/middleware/role_middleware.py
 
-from flask_jwt_extended import get_jwt,get_jwt_identity
+from flask_jwt_extended import get_jwt_identity
 from functools import wraps
 from flask import g
 
+from app.extensions import db
+
+
+def role_of(user_id):
+    """The user's role right now, or None for a deactivated login. Read from the database, not from
+    the token: a token keeps the role the user had when they logged in."""
+    from app.models.role import Role
+    from app.models.user import User
+    if not user_id:
+        return None
+    return (db.session.query(Role.name).join(User, User.global_role_id == Role.id)
+            .filter(User.id == int(user_id), User.is_active.isnot(False)).scalar())
+
+
+def _require(roles, message):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            user_id = get_jwt_identity()
+            role = role_of(user_id)
+            if role not in roles:
+                return {"msg": message}, 403
+
+            g.current_user = {
+                "id": user_id,
+                "role": role
+            }
+
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 def require_super_admin(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        user = get_jwt_identity()
+    return _require(("super_admin",), "Access denied")(fn)
 
-        user_id = get_jwt_identity()
-        claims = get_jwt()
-
-        if not user_id or claims.get("role") != "super_admin":
-            return {"msg": "Access denied"}, 403
-
-        g.current_user = {
-            "id": user_id,
-            "role": claims.get("role")
-        }
-
-        return fn(*args, **kwargs)
-    return wrapper
 
 def require_admin(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        user_id = get_jwt_identity()
-        claims = get_jwt()
-
-        # allow both admin + super_admin
-        allowed_roles = ["admin", "super_admin"]
-
-        if not user_id or claims.get("role") not in allowed_roles:
-            return {"msg": "Admin access denied"}, 403
-
-        g.current_user = {
-            "id": user_id,
-            "role": claims.get("role")
-        }
-
-        return fn(*args, **kwargs)
-
-    return wrapper
+    # allow both admin + super_admin
+    return _require(("admin", "super_admin"), "Admin access denied")(fn)

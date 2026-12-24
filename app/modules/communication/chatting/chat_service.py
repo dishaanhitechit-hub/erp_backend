@@ -11,6 +11,19 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def can_open(conversation_id: int, user_id: int) -> bool:
+    """May this user read and write here? Members only. Someone who left (or was removed from) a
+    group is out; a direct chat or a record's thread can be opened again after leaving."""
+    row = (
+        db.session.query(CommConversationMember.left_at, CommConversation.conv_type)
+        .join(CommConversation, CommConversation.id == CommConversationMember.conversation_id)
+        .filter(CommConversationMember.conversation_id == conversation_id,
+                CommConversationMember.user_id == user_id)
+        .first()
+    )
+    return row is not None and (row.left_at is None or row.conv_type != "group")
+
+
 def get_or_create_direct_conversation(user_a_id: int, user_b_id: int) -> CommConversation:
     """Return existing direct conversation between two users, or create one."""
     conv_ids_a = {

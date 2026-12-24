@@ -509,8 +509,8 @@ def update_project(projectId, data):
         project.commercial_manager = data.get("commercialManager", project.commercial_manager)
         project.comm_mgmt_email_id = data.get("commMgmtEmailId", project.comm_mgmt_email_id)
         project.comm_mgmt_contact_number = data.get("commMgmtContactNumber", project.comm_mgmt_contact_number)
-        project.gstn = data.get("gstn", project.gstn),
-        project.company_billing_address= data.get("companyBillingAddress",project.company_billing_address),
+        project.gstn = data.get("gstn", project.gstn)
+        project.company_billing_address= data.get("companyBillingAddress",project.company_billing_address)
         project.billing_address = data.get("billingAddress", project.billing_address)
         project.shipping_address = data.get("shippingAddress", project.shipping_address)
         project.shipping_address_2 = data.get("shippingAddress2", project.shipping_address_2)

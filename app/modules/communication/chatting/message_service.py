@@ -27,6 +27,12 @@ def send_message(
 ) -> CommMessage:
     from app.models.communication_models import CommConversation
 
+    # the reply shows a preview of the message it answers: only one from this same chat
+    if reply_to_id:
+        parent = db.session.get(CommMessage, reply_to_id)
+        if not parent or parent.conversation_id != conversation_id:
+            reply_to_id = None
+
     now = _now()
     msg = CommMessage(
         conversation_id = conversation_id,
@@ -136,6 +142,10 @@ def delete_message(message_id: int, requesting_user_id: int) -> bool:
     msg.deleted_at = _now()
     db.session.commit()
     return True
+
+
+def conversation_of(message_id: int):
+    return db.session.query(CommMessage.conversation_id).filter_by(id=message_id).scalar()
 
 
 def mark_message_read(message_id: int, user_id: int) -> None:

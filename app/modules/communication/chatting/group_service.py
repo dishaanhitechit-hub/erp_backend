@@ -14,7 +14,7 @@ def add_member(
 ) -> bool:
     """Add a user to a group. Only admins can do this."""
     requester_mem = CommConversationMember.query.filter_by(
-        conversation_id=conversation_id, user_id=requester_id
+        conversation_id=conversation_id, user_id=requester_id, left_at=None
     ).first()
     if not requester_mem or requester_mem.role != "admin":
         return False
@@ -44,7 +44,7 @@ def remove_member(
 ) -> bool:
     """Remove a user from a group. Admins can remove anyone; members can only remove themselves."""
     requester_mem = CommConversationMember.query.filter_by(
-        conversation_id=conversation_id, user_id=requester_id
+        conversation_id=conversation_id, user_id=requester_id, left_at=None
     ).first()
     if not requester_mem:
         return False
@@ -70,7 +70,7 @@ def promote_admin(
 ) -> bool:
     """Promote a member to admin. Only existing admins can do this."""
     requester_mem = CommConversationMember.query.filter_by(
-        conversation_id=conversation_id, user_id=requester_id
+        conversation_id=conversation_id, user_id=requester_id, left_at=None
     ).first()
     if not requester_mem or requester_mem.role != "admin":
         return False
@@ -118,7 +118,7 @@ def update_group_info(
 ) -> bool:
     """Only admins can update group info."""
     mem = CommConversationMember.query.filter_by(
-        conversation_id=conversation_id, user_id=requester_id
+        conversation_id=conversation_id, user_id=requester_id, left_at=None
     ).first()
     if not mem or mem.role != "admin":
         return False
