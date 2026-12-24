@@ -1,5 +1,6 @@
 # app/modules/auth/service.py
 
+import hashlib
 import secrets
 from app.models.user import User
 from app.models.tokenBlocklist import TokenBlocklist
@@ -16,6 +17,25 @@ from app.utils.background import run_in_background
 # they now expire after RESET_TOKEN_TTL seconds.
 RESET_TOKEN_TTL = 15 * 60
 
+# Guessing limits, per login (not per IP: a whole office shares one IP).
+LIMIT_WINDOW = 15 * 60
+LOGIN_MAX_TRIES = 10   # wrong passwords in LIMIT_WINDOW; a correct one clears the count
+OTP_MAX_REQUESTS = 3   # reset codes sent in LIMIT_WINDOW
+
+
+def _login_key(user_id):
+    return f"rl:login:{user_id}"
+
+
+def _digest(value):
+    """Short fixed-size key for text typed by the visitor."""
+    return hashlib.sha256(value.encode()).hexdigest()[:40]
+
+
+def _too_many(message, wait):
+    minutes = max(1, -(-wait // 60))
+    return res(f"{message} Try again in {minutes} minute{'' if minutes == 1 else 's'}.", [], 429)
+
 
 def logout_user():
     jti = get_jwt().get("jti")
@@ -28,8 +48,8 @@ def logout_user():
         return res("Logout failed", [], code=500)
 
 
-def _find_user_by_identifier(identifier: str, password: str = None):
-    """Find user by login_username or mobile/wp_mobile number."""
+def _users_for_identifier(identifier: str):
+    """Users with this login_username or mobile / wp_mobile number (a number can be shared)."""
     from sqlalchemy import or_
     clean = identifier.strip().replace(" ", "").replace("-", "")
     is_mobile = (
@@ -43,7 +63,7 @@ def _find_user_by_identifier(identifier: str, password: str = None):
             digits = clean[2:]
         else:
             digits = clean
-        candidates = User.query.filter(
+        return User.query.filter(
             or_(
                 User.mobile == digits,
                 User.mobile == "+91" + digits,
@@ -51,22 +71,35 @@ def _find_user_by_identifier(identifier: str, password: str = None):
                 User.wp_mobile == "+91" + digits,
             )
         ).all()
-        if not candidates:
-            return None
-        # if multiple users share the same mobile, match by password
-        if password:
-            for u in candidates:
-                if u.check_password(password):
-                    return u
-            return None
-        return candidates[0]
-    return User.query.filter_by(login_username=identifier.strip()).first()
+    return User.query.filter_by(login_username=identifier.strip()).all()
+
+
+def _check_login(identifier, password):
+    """(user, wait): the user whose password this is, or None. wait > 0 = too many wrong tries."""
+    users = _users_for_identifier(identifier)
+    if not users:
+        # counted the same way, so the answer does not tell which logins exist
+        _, wait = runtime_store.hit_rate(f"rl:login-x:{_digest(identifier.strip())}", LOGIN_MAX_TRIES, LIMIT_WINDOW)
+        return None, wait
+
+    waits = []
+    for user in users:
+        # Counted before the password is checked, so tries sent at the same moment count too.
+        # By user id, so login name and mobile number share one count.
+        allowed, wait = runtime_store.hit_rate(_login_key(user.id), LOGIN_MAX_TRIES, LIMIT_WINDOW)
+        waits.append(wait)
+        if allowed and user.check_password(password):
+            runtime_store.release(_login_key(user.id))
+            return user, 0
+    return None, min(waits)   # 0 when at least one of them could still be tried
 
 
 def login_user(loginUserName, password):
-    user = _find_user_by_identifier(loginUserName, password)
+    user, wait = _check_login(loginUserName, password)
 
-    if not user or not user.check_password(password):
+    if wait:
+        return _too_many("Too many wrong passwords.", wait)
+    if not user:
         return res ("Invalid Credential", code = 401)
 
     #  info in token
@@ -99,6 +132,10 @@ def login_user(loginUserName, password):
 
 
 def forgot_password(login_username: str):
+    allowed, wait = runtime_store.hit_rate(f"rl:otp-send:{_digest(login_username)}", OTP_MAX_REQUESTS, LIMIT_WINDOW)
+    if not allowed:
+        return _too_many("Too many OTP requests.", wait)
+
     user = User.query.filter_by(login_username=login_username).first()
     if not user:
         return res("If this account exists, an OTP has been sent", [])
@@ -111,8 +148,11 @@ def forgot_password(login_username: str):
 
 
 def verify_otp(login_username: str, otp: str):
-    if not otp_store.verify_and_consume(login_username, otp):
-        return res("Invalid or expired OTP", code=400)
+    try:
+        if not otp_store.verify_and_consume(login_username, otp):
+            return res("Invalid or expired OTP", code=400)
+    except otp_store.OtpCancelled:
+        return res("Too many wrong tries, so this OTP is cancelled. Please request a new one.", code=429)
 
     reset_token = secrets.token_urlsafe(32)
     runtime_store.put(f"reset:{reset_token}", login_username, RESET_TOKEN_TTL)
@@ -131,6 +171,7 @@ def reset_password(reset_token: str, new_password: str):
     try:
         user.set_password(new_password)
         db.session.commit()
+        runtime_store.release(_login_key(user.id))   # the new password works at once
         return res("Password reset successfully", [])
     except Exception:
         db.session.rollback()
