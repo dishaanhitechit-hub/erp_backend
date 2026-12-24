@@ -78,6 +78,7 @@ def list_requests():
         status       = status,
         page         = page,
         per_page     = per_page,
+        user_id      = g.current_user["id"],
     )
     return res("Delete requests fetched.", data, 200)
 
@@ -86,7 +87,7 @@ def list_requests():
 @login_required
 def get_request(dr_id: int):
     """Get status of a single delete request."""
-    data = get_delete_request(dr_id)
+    data = get_delete_request(dr_id, g.current_user["id"])
     if not data:
         return res("Delete request not found.", {}, 404)
     return res("Delete request fetched.", data, 200)
@@ -163,6 +164,7 @@ def notifications_list():
         wa_sent_only = wa_sent_only,
         page         = page,
         per_page     = per_page,
+        user_id      = g.current_user["id"],
     )
     return res("Notifications fetched.", data, 200)
 
@@ -175,8 +177,11 @@ def recheck_all():
     Useful after manual deletions or stuck requests.
     Any parent whose children are now gone gets auto-deleted and marked COMPLETED.
     """
+    from .access import role_of
     from .service import auto_complete_check
     from app.models.delete_request import DeleteRequest
+    if role_of(g.current_user["id"]) not in ("admin", "super_admin"):
+        return res("Only an admin can recheck all delete requests.", {}, 403)
     pending = DeleteRequest.query.filter_by(status="PENDING").all()
     resolved = []
     for dr in pending:
@@ -213,5 +218,6 @@ def my_requests():
         requested_by = user_id,
         page         = page,
         per_page     = per_page,
+        user_id      = user_id,
     )
     return res("Your delete requests fetched.", data, 200)

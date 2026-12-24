@@ -34,6 +34,7 @@ from app.models.brbMaster import BrbItem
 from app.models.srnMaster import SrnMaster, SrnItem
 from app.models.brsMaster import BrsItem
 
+from . import access
 from .dependency_map import DEPENDENCY_MAP, get_display_name
 from .whatsapp_notify import (
     notify_delete_request_raised,
@@ -478,6 +479,11 @@ def raise_delete_request(
 
     # ── Central accounting: posted documents are cancelled, not deleted ──
     accounting = _accounting_route(module_code, record)
+    # posted documents ("cancel") have their own rule: admin or final approver, checked below
+    if accounting != "cancel":
+        denied = access.problem(module_code, record, requested_by)
+        if denied:
+            return {"status": "error", "message": denied}, 403
     if accounting == "kept":
         return {"status": "error",
                 "message": "Cancelled documents are kept for audit and cannot be deleted."}, 400
@@ -656,6 +662,16 @@ def auto_complete_check(deleted_module_code: str, deleted_record_id: int):
         current_blocking = (_all_blockers(dr.module_code, record, config,
                                           hard_delete=(accounting == "delete")) if record else [])
 
+        if record and not current_blocking and accounting in ("delete", "void") \
+                and not access.may_delete(dr.module_code, record, dr.requested_by):
+            # the person who asked may not delete this (any more): leave it for someone who may
+            note = "Waiting for someone with edit permission to delete it"
+            if dr.blocked_by_docs != note:
+                dr.blocked_by_modules = "[]"
+                dr.blocked_by_docs = note
+                db.session.commit()
+            continue
+
         if not current_blocking:
             # All blockers gone — perform the actual delete / cancel / void now
             deleted_module = dr.module_code
@@ -738,9 +754,9 @@ def auto_complete_check(deleted_module_code: str, deleted_record_id: int):
             db.session.commit()
 
 
-def get_delete_request(delete_request_id: int):
+def get_delete_request(delete_request_id: int, user_id: int):
     """Fetch a single delete request by id."""
-    dr = DeleteRequest.query.get(delete_request_id)
+    dr = access.visible(DeleteRequest.query.filter_by(id=delete_request_id), DeleteRequest, user_id).first()
     if not dr:
         return None
     return dr.to_dict()
@@ -753,9 +769,10 @@ def list_delete_requests(
     requested_by: int  = None,
     page:         int  = 1,
     per_page:     int  = 20,
+    user_id:      int  = None,
 ) -> dict:
-    """List delete requests with optional filters."""
-    q = DeleteRequest.query
+    """List delete requests `user_id` may see, with optional filters."""
+    q = access.visible(DeleteRequest.query, DeleteRequest, user_id)
 
     if module_code:
         q = q.filter_by(module_code=module_code)
@@ -785,6 +802,12 @@ def cancel_delete_request(delete_request_id: int, cancelled_by: int) -> dict:
         return {"status": "error", "message": "Delete request not found"}, 404
     if dr.status != "PENDING":
         return {"status": "error", "message": f"Cannot cancel a {dr.status} request"}, 400
+    if dr.requested_by != cancelled_by and access.role_of(cancelled_by) not in ("admin", "super_admin"):
+        config = DEPENDENCY_MAP.get(dr.module_code)
+        record = config["model_class"].query.get(dr.record_id) if config else None
+        if not record or not access.may_delete(dr.module_code, record, cancelled_by):
+            return {"status": "error", "message": "Only the person who raised this request, or someone "
+                                                  "who may delete the document, can cancel it"}, 403
 
     dr.status       = "CANCELLED"
     dr.cancelled_by = cancelled_by
@@ -829,11 +852,15 @@ def check_delete_status(module_code: str, record_id: int) -> tuple[dict, int]:
 
     # every blocker (map + registry extras) — blocked → user raises a request
     blocking = _all_blockers(module_code, record, config, hard_delete=(accounting == "delete"))
+    from flask import g
+    user_id = (g.get("current_user") or {}).get("id")
+    denied = access.problem(module_code, record, user_id) if accounting != "cancel" else None
     cancel_problem = None
-    if accounting == "cancel":
-        from flask import g
+    if denied:
+        # shown by the delete window in place of the confirm / request buttons
+        accounting, cancel_problem = "refuse", denied
+    elif accounting == "cancel":
         from app.modules.finance.accounting.reversal_service import cancel_hard_problem, key_for_dep
-        user_id = (g.get("current_user") or {}).get("id")
         problem = cancel_hard_problem(key_for_dep(module_code), record, user_id)
         cancel_problem = problem[0] if problem else None
     elif accounting in ("kept", "refuse"):
@@ -862,6 +889,7 @@ def list_notifications(
     wa_sent_only: bool = True,
     page:         int = 1,
     per_page:     int = 20,
+    user_id:      int = None,
 ) -> dict:
     """
     Notification centre — returns delete requests where a WhatsApp alert was sent.
@@ -870,7 +898,7 @@ def list_notifications(
     from app.models.user import User
     from .dependency_map import MODULE_DISPLAY_NAMES
 
-    q = DeleteRequest.query
+    q = access.visible(DeleteRequest.query, DeleteRequest, user_id)
 
     if wa_sent_only:
         q = q.filter(DeleteRequest.wa_sent == True)   # noqa: E712
