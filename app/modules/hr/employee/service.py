@@ -287,6 +287,7 @@ def get_my_profile(user_id):
     user = User.query.get(int(user_id))
     if not user:
         return res("User not found", {}, 404)
+    from app.modules.hr.employee import personal
     from app.modules.hr.timeoff.common import employee_of_user
     emp = employee_of_user(user.id)
 
@@ -311,6 +312,7 @@ def get_my_profile(user_id):
         "whatsapp": user.wp_mobile,
         "role": user.global_role.name if user.global_role else None,
         "profilePicture": user.profile_picture,
+        **personal.as_json(emp or user),
         "projects": projects,
         "employee": None if not emp else {
             "id": emp.id,

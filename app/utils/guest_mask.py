@@ -44,7 +44,7 @@ _HIDE_KEYS = {
     "companygstin", "companygstn", "companypan", "companyaddress",
     "contactperson", "contactnumber", "whatsappnumber", "wpmobile", "mobile",
     "mobileno", "mobilenumber", "phone", "phoneno", "phonenumber", "email",
-    "emailid", "panurl", "gstnurl",
+    "emailid", "panurl", "gstnurl", "dateofbirth",
 }
 
 # server-made files: can't be masked, so guests don't get them

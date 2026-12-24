@@ -18,6 +18,10 @@ class User(db.Model):
     emp_code = db.Column(db.String(20), unique=False, nullable=False)
     signature = db.Column(db.String(255))
     profile_picture = db.Column(db.String(255))
+    # Only for a login WITHOUT an employee record; otherwise HR's employee record keeps them.
+    # Read and write through app/modules/hr/employee/personal.py.
+    date_of_birth = db.Column(db.Date)
+    gender = db.Column(db.String(20))
 
     #  set password
     def set_password(self, password):

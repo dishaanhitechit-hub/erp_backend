@@ -84,8 +84,11 @@ def login_user(loginUserName, password):
     from app.modules.consent.service import consent_status_for_login
     consent_required = consent_status_for_login(user.id)
 
+    # date of birth and gender: the first screen after login already shows a birthday
+    from app.modules.hr.employee import personal
     data = [{
         "token": token,
+        **personal.as_json(personal.holder(user)),
         "id": user.id,
         "username": user.username,
         "role": user.global_role.name if user.global_role else None,
@@ -194,18 +197,35 @@ def upload_profile_picture(file):
 
 
 def get_me():
-    """Basic info about the logged-in user (used for the navbar avatar)."""
+    """Basic info about the logged-in user (navbar avatar, birthday and event-day themes)."""
     from flask import g
+    from app.modules.hr.employee import personal
+
+    me = personal.own_row(g.current_user["id"])
+    if not me:
+        return res("User not found", code=404)
+    return res("User fetched", [me])
+
+
+def update_me(data):
+    """The logged-in user changes their own date of birth and gender (My Profile)."""
+    from flask import g
+    from app.modules.hr.employee import personal
 
     user = User.query.get(g.current_user["id"])
     if not user:
         return res("User not found", code=404)
-    return res("User fetched", [{
-        "id": user.id,
-        "username": user.username,
-        "role": user.global_role.name if user.global_role else None,
-        "profilePicture": user.profile_picture,
-    }])
+    if user.global_role and user.global_role.name == "guest":
+        return res("Guest logins are shared, so personal details can't be saved", code=403)
+    try:
+        values = personal.clean(data)
+    except personal.PersonalError as err:
+        return res(str(err), code=400)
+    if not values:
+        return res("Nothing to change", code=400)
+    record = personal.save(user, values)
+    db.session.commit()
+    return res("Your details are saved", [{"id": user.id, **personal.as_json(record)}])
 
 
 def get_user_file(user_id, kind):

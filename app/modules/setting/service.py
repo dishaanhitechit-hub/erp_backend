@@ -26,6 +26,7 @@ from app.models.approval_path import ApprovalPath
 from app.models.project_location import *
 from app.modules.setting.permission_service import get_user_permissions
 from app.modules.auth.service import save_user_profile_picture
+from app.modules.hr.employee import personal
 from collections import defaultdict
 
 
@@ -63,6 +64,10 @@ def create_user(request): # Test done & pass
     role = Role.query.filter_by(name=role_name).first()
     if not role:
         return res("Role not found", code=404)
+    try:
+        personal_values = personal.clean(request.form)
+    except personal.PersonalError as err:
+        return res(str(err), code=400)
 
     # Employee record: new (default) | existing (from the employee directory) | none
     from app.modules.hr.employee import user_link
@@ -102,6 +107,7 @@ def create_user(request): # Test done & pass
     except user_link.LinkError as err:
         db.session.rollback()
         return res(str(err), code=409)
+    personal.save(user, personal_values, keep_blank=True)
 
     if signatureFile:
         user.signature = upload_file_to_bunny(
@@ -132,6 +138,7 @@ def create_user(request): # Test done & pass
         "signatureUrl": user.signature,
         "profilePictureUrl": user.profile_picture,
         "employee": _emp_json(linked_emp),
+        **personal.as_json(linked_emp or user),
         "employeeOptOut": bool(user.employee_opt_out),
 
     }]
@@ -572,6 +579,7 @@ def get_user_by_id(userId):
         "profilePictureUrl": user.profile_picture,
         "employee": _emp_json(_linked_employee(user)),
         "employeeOptOut": bool(user.employee_opt_out),
+        **personal.as_json(personal.holder(user)),
         **_audit(user),
     }]
 
@@ -597,6 +605,10 @@ def update_user(userId, request):
     if emp_code is not None and emp_code.strip() and user.emp_code \
             and emp_code.strip() != user.emp_code:
         return res("Employee code cannot be changed once saved", code=400)
+    try:
+        personal_values = personal.clean(request.form)
+    except personal.PersonalError as err:
+        return res(str(err), code=400)
 
     # update fields
     user.username = username or user.username
@@ -629,6 +641,8 @@ def update_user(userId, request):
         except user_link.LinkError as err:
             db.session.rollback()
             return res(str(err), code=409)
+    if personal_values:
+        personal.save(user, personal_values, keep_blank=bool(emp_choice))
 
     # file upload
     # base_url = request.host_url
@@ -708,6 +722,7 @@ def update_user(userId, request):
         "profilePictureUrl": user.profile_picture,
         "employee": _emp_json(_linked_employee(user)),
         "employeeOptOut": bool(user.employee_opt_out),
+        **personal.as_json(personal.holder(user)),
     }]
 
     return res("User updated successfully", data, 200)

@@ -1,7 +1,7 @@
 # app/modules/auth/routes.py
 
 from flask import Blueprint, request
-from .service import login_user, logout_user, forgot_password, verify_otp, reset_password, upload_profile_picture, get_me, get_user_file
+from .service import login_user, logout_user, forgot_password, verify_otp, reset_password, upload_profile_picture, get_me, update_me, get_user_file
 from app.middleware.auth_middleware import login_required
 
 auth_bp = Blueprint("auth", __name__)
@@ -59,6 +59,14 @@ def profile_picture_route():
 @login_required
 def me_route():
     return get_me()
+
+
+# Own date of birth and gender: {"dateOfBirth": "YYYY-MM-DD" | null, "gender": "Male" | "Female" | "Other" | null}
+@auth_bp.route("/me", methods=["PUT"])
+@login_required
+def update_me_route():
+    data = request.get_json(silent=True)
+    return update_me(data if isinstance(data, dict) else {})
 
 
 # Image of a user's profile picture or signature (kind = "profile" | "signature").

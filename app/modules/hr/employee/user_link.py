@@ -52,12 +52,26 @@ def link(user, emp):
                         f"Unlink it first.")
     emp.user_id = user.id
     user.employee_opt_out = False
+    _personal_to_employee(user, emp)
+
+
+def _personal_to_employee(user, emp):
+    """Date of birth and gender live on the employee from now on; HR's own values win."""
+    emp.date_of_birth = emp.date_of_birth or user.date_of_birth
+    emp.gender = emp.gender or user.gender
+    user.date_of_birth = user.gender = None
+
+
+def _personal_to_user(user, emp):
+    """The login keeps its date of birth and gender when it loses its employee record."""
+    user.date_of_birth, user.gender = emp.date_of_birth, emp.gender
 
 
 def unlink_user(user):
     """Login keeps working without an employee; the sync will leave it alone from now on."""
     e = employee_of(user)
     if e:
+        _personal_to_user(user, e)
         e.user_id = None
     user.employee_opt_out = True
     return e
@@ -68,6 +82,7 @@ def unlink_employee(emp):
     u = User.query.get(emp.user_id) if emp.user_id else None
     emp.user_id = None
     if u:
+        _personal_to_user(u, emp)
         u.employee_opt_out = True
     return u
 
@@ -121,6 +136,7 @@ def create_employee_for(user):
     )
     db.session.add(e)
     user.employee_opt_out = False
+    _personal_to_employee(user, e)
     db.session.flush()
     return e, True
 
@@ -169,7 +185,8 @@ def free_employees(search=None, limit=500):
     for e in rows:
         d = employee_brief(e)
         d.update({"work_email": e.work_email, "personal_email": e.personal_email,
-                  "mobile": e.personal_mobile})
+                  "mobile": e.personal_mobile, "gender": e.gender,
+                  "date_of_birth": e.date_of_birth.isoformat() if e.date_of_birth else None})
         out.append(d)
     return out
 
