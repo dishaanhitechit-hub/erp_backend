@@ -1,3 +1,5 @@
+import os
+
 from flask import Flask
 from .config import Config
 from .extensions import db, jwt, bcrypt, migrate
@@ -431,9 +433,9 @@ def create_app():
 
     # (the JWT secret used to be printed here — never log secrets)
     import logging
-    logging.getLogger(__name__).info(
-        "App created; JWT_ACCESS_TOKEN_EXPIRES=%s", app.config.get("JWT_ACCESS_TOKEN_EXPIRES"),
-    )
+    logging.getLogger(__name__).info("App created")
+    if len(os.getenv("JWT_SECRET_KEY") or "") < 32:
+        logging.getLogger(__name__).warning("JWT_SECRET_KEY is missing or shorter than 32 characters; set it in .env")
 
     # Monthly email reports scheduler
     from .scheduler import init_scheduler

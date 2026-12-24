@@ -14,6 +14,10 @@ def role_of(user_id):
     from app.models.user import User
     if not user_id:
         return None
+    from app.utils.login_token import role_in_this_request
+    known, role = role_in_this_request(user_id)
+    if known:
+        return role
     return (db.session.query(Role.name).join(User, User.global_role_id == Role.id)
             .filter(User.id == int(user_id), User.is_active.isnot(False)).scalar())
 

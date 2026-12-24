@@ -6,11 +6,12 @@ from app.models.user import User
 from app.models.tokenBlocklist import TokenBlocklist
 from app.extensions import db
 from app.response import res
-from flask_jwt_extended import create_access_token, get_jwt
+from flask_jwt_extended import get_jwt
 from app.modules.auth import otp_store
 from app.modules.communication.whatsapp_service import send_otp
 from app.utils import runtime_store
 from app.utils.background import run_in_background
+from app.utils.login_token import issue
 
 # Password-reset tokens (after a correct OTP) are kept in the shared store so
 # every worker knows them. They used to live forever in one worker's memory;
@@ -38,9 +39,10 @@ def _too_many(message, wait):
 
 
 def logout_user():
-    jti = get_jwt().get("jti")
+    # the whole login, with the tokens of every project opened from it
+    login = get_jwt().get("sid") or get_jwt().get("jti")
     try:
-        db.session.add(TokenBlocklist(jti=jti))
+        db.session.add(TokenBlocklist(jti=login))
         db.session.commit()
         return res("Logged out successfully", [])
     except Exception:
@@ -101,18 +103,15 @@ def login_user(loginUserName, password):
         return _too_many("Too many wrong passwords.", wait)
     if not user:
         return res ("Invalid Credential", code = 401)
+    if user.is_active is False:
+        return res("This login is deactivated. Please contact your admin.", code=401)
 
     #  info in token
 
-    token = create_access_token(
-        identity = str(user.id),
-        additional_claims={
-            "username": user.login_username,
-            "role": user.global_role.name if user.global_role else None
-
-        }
-        
-    )
+    token = issue(user, {
+        "username": user.login_username,
+        "role": user.global_role.name if user.global_role else None,
+    })
 
     from app.modules.consent.service import consent_status_for_login
     consent_required = consent_status_for_login(user.id)

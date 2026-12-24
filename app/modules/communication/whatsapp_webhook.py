@@ -4,10 +4,13 @@ Button taps → direct approve / ask-for-reason flow
 Text replies → complete reback/reject with reason
 """
 import importlib
+import logging
 from app.extensions import db
 from app.models.whatsapp_log import WhatsappLog
 from app.models.user import User
 from app.modules.communication.whatsapp_service import send_template, send_text_reply
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Service registry — maps module_code to its service import path + function names
@@ -142,11 +145,12 @@ def _normalize_from_phone(phone: str) -> str:
 def _get_user_by_phone(phone: str):
     normalized = _normalize_from_phone(phone)
     # Try with + prefix and without
-    user = User.query.filter(User.wp_mobile == normalized).first()
+    active = User.query.filter(User.is_active.isnot(False))
+    user = active.filter(User.wp_mobile == normalized).first()
     if not user:
-        user = User.query.filter(User.wp_mobile == normalized.lstrip("+")).first()
+        user = active.filter(User.wp_mobile == normalized.lstrip("+")).first()
     if not user and normalized.startswith("+91"):
-        user = User.query.filter(User.wp_mobile == normalized[3:]).first()
+        user = active.filter(User.wp_mobile == normalized[3:]).first()
     return user
 
 
@@ -179,10 +183,15 @@ def _call_service(module_code: str, action: str, record_id: int,
         else:
             return None, "Unknown action"
 
+        # services answer (body, http status): a refusal is not an exception
+        if isinstance(result, tuple) and len(result) > 1 and result[1] >= 400:
+            return None, (result[0] or {}).get("message") or "Not allowed"
         return result, None
 
-    except Exception as e:
-        return None, str(e)
+    except Exception:
+        log.exception("WhatsApp %s of %s #%s failed", action, module_code, record_id)
+        db.session.rollback()
+        return None, "Something went wrong. Please use the ERP."
 
 
 def _store_pending(phone: str, module_code: str, record_id: int,
@@ -222,9 +231,11 @@ def _send_ask_reason(phone: str, action_word: str, doc_no: str):
 def _handle_button_reply(from_phone: str, button_payload: str, context_message_id: str):
     """Called when approver taps Approve / Send Back / Reject."""
 
-    # Find the original outbound log by wa_message_id
-    log = WhatsappLog.query.filter_by(wa_message_id=context_message_id).first()
-    if not log:
+    # Find the original outbound message: the one we sent, to this same phone.
+    # (An empty id must never be searched: it would match messages that failed to send.)
+    sent = WhatsappLog.query.filter_by(wa_message_id=context_message_id).first() \
+        if context_message_id and isinstance(context_message_id, str) else None
+    if not sent or _normalize_from_phone(sent.phone) != _normalize_from_phone(from_phone):
         send_text_reply(from_phone, "Sorry, could not find the document for this action. Please use the ERP link.")
         return
 
@@ -233,9 +244,9 @@ def _handle_button_reply(from_phone: str, button_payload: str, context_message_i
         send_text_reply(from_phone, "Your WhatsApp number is not registered in the ERP system.")
         return
 
-    module_code = log.module_code
-    record_id = log.record_id
-    project_code = log.project_code
+    module_code = sent.module_code
+    record_id = sent.record_id
+    project_code = sent.project_code
 
     if button_payload == "WA_APPROVE":
         result, err = _call_service(module_code, "approve", record_id, user.id, project_code)
@@ -246,11 +257,11 @@ def _handle_button_reply(from_phone: str, button_payload: str, context_message_i
 
     elif button_payload == "WA_REBACK":
         _store_pending(from_phone, module_code, record_id, project_code, "PENDING_REBACK")
-        _send_ask_reason(from_phone, "sending back", log.message_text or "document")
+        _send_ask_reason(from_phone, "sending back", sent.message_text or "document")
 
     elif button_payload == "WA_REJECT":
         _store_pending(from_phone, module_code, record_id, project_code, "PENDING_REJECT")
-        _send_ask_reason(from_phone, "rejecting", log.message_text or "document")
+        _send_ask_reason(from_phone, "rejecting", sent.message_text or "document")
 
 
 # ---------------------------------------------------------------------------
@@ -324,4 +335,5 @@ def handle_webhook(data: dict):
                         _handle_text_reply(from_phone, body)
 
     except Exception:
-        pass  # webhook errors must never return 500 to Meta
+        db.session.rollback()
+        log.exception("WhatsApp message could not be handled")  # must never return 500 to Meta
