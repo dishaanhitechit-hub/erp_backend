@@ -41,14 +41,19 @@ def upload_file_to_bunny(file, mainFolder, subFolder, fileName):
     if not file:
         return None
     try:
-        extension = file.filename.split(".")[-1].lower()
+        from app.utils.upload_check import check_file
+        extension = check_file(file, chat=mainFolder == "communication")
+        subFolder = str(subFolder)   # some callers pass a record id
         final_name = f"{fileName}.{extension}"
 
         media_base_path = os.getenv("MEDIA_BASE_PATH")
         media_base_url  = os.getenv("MEDIA_BASE_URL")
-        print("MEDIA_BASE_PATH =", media_base_path)
         if not media_base_path or not media_base_url:
             raise ValueError("MEDIA_BASE_PATH or MEDIA_BASE_URL not set in environment")
+
+        # names may come from the user: never leave the folder this upload belongs to
+        if "/" in final_name or "\\" in final_name or ".." in subFolder.split("/") or subFolder.startswith("/"):
+            raise ValueError("Unsafe file or folder name")
 
         folder_path = os.path.join(media_base_path, mainFolder, subFolder)
         os.makedirs(folder_path, exist_ok=True)

@@ -92,7 +92,9 @@ def prepare(data: bytes):
     if len(data) > MAX_UPLOAD_BYTES:
         raise PhotoError("Photo is larger than 25 MB")
     try:
-        img = Image.open(io.BytesIO(data))
+        Image.init()
+        # only these readers: the others (e.g. EPS) are never tried on a stranger's file
+        img = Image.open(io.BytesIO(data), formats=[f for f in ALLOWED_FORMATS if f in Image.OPEN])
         img.load()
     except Exception:
         raise PhotoError("Not a photo (or a format the server can't read)")

@@ -33,10 +33,8 @@ def _save_pdf(pdf_buf, indent_no):
 
 def serve_indent_pdf(relative_path):
     # [STORAGE] serves local PDF
-    root     = _storage_root()
-    full_dir = os.path.join(root, os.path.dirname(relative_path))
-    filename = os.path.basename(relative_path)
-    return send_from_directory(full_dir, filename, mimetype="application/pdf")
+    # whole path in one go: Flask then refuses anything outside the PDF folder ("..")
+    return send_from_directory(_storage_root(), relative_path, mimetype="application/pdf")
 
 
 def _img_b64(path):

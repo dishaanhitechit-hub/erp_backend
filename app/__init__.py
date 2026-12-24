@@ -67,6 +67,10 @@ def create_app():
 
     # project permission guard on write APIs (page.EDIT in the record's project)
     register_project_guard(app)
+
+    # uploads: documents and pictures only, checked before the route runs (app/utils/upload_check.py)
+    from .utils.upload_check import register_upload_check
+    register_upload_check(app)
     # socketio.init_app(app)
 
     # FUN: error sound on every error

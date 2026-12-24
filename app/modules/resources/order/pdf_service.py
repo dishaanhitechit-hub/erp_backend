@@ -54,11 +54,9 @@ def save_pdf_file(pdf_buf, order_no):
 
 def serve_pdf_file(relative_path):
     # [STORAGE] Serves a stored PDF file by its relative path
-    root     = _storage_root()
     # relative_path example: "order_pdf/440001/order.pdf"
-    full_dir = os.path.join(root, os.path.dirname(relative_path))
-    filename = os.path.basename(relative_path)
-    return send_from_directory(full_dir, filename, mimetype="application/pdf")
+    # whole path in one go: Flask then refuses anything outside the PDF folder ("..")
+    return send_from_directory(_storage_root(), relative_path, mimetype="application/pdf")
 
 
 # ══════════════════════════════════════════════════════════════════

@@ -197,11 +197,8 @@ def _save_pdf(pdf_bytes, grn_no):
 
 
 def serve_grn_pdf_file(relative_path):
-    root     = _storage_root()
-    full_dir = os.path.join(root, os.path.dirname(relative_path))
-    resp = send_from_directory(
-        full_dir, os.path.basename(relative_path), mimetype="application/pdf"
-    )
+    # whole path in one go: Flask then refuses anything outside the PDF folder ("..")
+    resp = send_from_directory(_storage_root(), relative_path, mimetype="application/pdf")
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     resp.headers["Pragma"]        = "no-cache"
     resp.headers["Expires"]       = "0"
