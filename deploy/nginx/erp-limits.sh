@@ -41,24 +41,32 @@ map $http_authorization $erp_limit_user {
     default "";
     "~\.(?<erp_token_end>[A-Za-z0-9_-]{43})$" $erp_token_end;
 }
-# login, OTP and reset requests, per internet address (an office shares one)
+# requests without a login (login page, QR / print pages, scripts), per internet address
+map $http_authorization $erp_limit_guest {
+    default "";
+    ""      $binary_remote_addr;
+}
+# login, OTP and reset requests, per internet address
 map $uri $erp_limit_login {
     default "";
     "~^/api/auth/(login|forgot-password|verify-otp|reset-password)$" $binary_remote_addr;
 }
-limit_req_zone  $erp_limit_user     zone=erp_user:10m    rate=30r/s;
-limit_req_zone  $binary_remote_addr zone=erp_address:10m rate=200r/s;
-limit_req_zone  $erp_limit_login    zone=erp_login:10m   rate=60r/m;
+# Sized for 50 busy people behind one address; people with a login count on their own as well.
+limit_req_zone  $erp_limit_user     zone=erp_user:10m    rate=50r/s;
+limit_req_zone  $binary_remote_addr zone=erp_address:10m rate=500r/s;
+limit_req_zone  $erp_limit_guest    zone=erp_guest:10m   rate=30r/s;
+limit_req_zone  $erp_limit_login    zone=erp_login:10m   rate=120r/m;
 limit_conn_zone $binary_remote_addr zone=erp_open:10m;
 CONF
     cat > "$RULES" <<CONF
 # Written by erp-limits.sh. "burst" = how many may come at once before the rate counts.
-limit_req zone=erp_user    burst=150 nodelay;
-limit_req zone=erp_address burst=600 nodelay;
-limit_req zone=erp_login   burst=60  nodelay;
+limit_req zone=erp_user    burst=300  nodelay;
+limit_req zone=erp_address burst=4000 nodelay;
+limit_req zone=erp_guest   burst=300  nodelay;
+limit_req zone=erp_login   burst=150  nodelay;
 limit_req_status 429;
 limit_req_dry_run $1;
-limit_conn erp_open 300;
+limit_conn erp_open 1000;
 limit_conn_status 429;
 limit_conn_dry_run $1;
 CONF
