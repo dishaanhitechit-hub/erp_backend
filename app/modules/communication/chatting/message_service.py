@@ -1,4 +1,10 @@
-from datetime import datetime, timezone, timedelta
+import os
+from datetime import date, datetime, time, timedelta, timezone
+
+from sqlalchemy import or_
+from sqlalchemy.orm import joinedload, selectinload
+
+from app.cloudinary_uploader import local_path_from_url
 from app.extensions import db
 from app.models.communication_models import (
     CommMessage,
@@ -8,6 +14,16 @@ from app.models.communication_models import (
 )
 
 TYPING_EXPIRE_SECONDS = 5
+
+
+MAX_PAGE = 100
+
+# Everything _msg_dict needs, read with the messages instead of once per message.
+_WITH_DETAILS = (
+    joinedload(CommMessage.sender),
+    joinedload(CommMessage.reply_to).joinedload(CommMessage.sender),
+    selectinload(CommMessage.receipts),
+)
 
 
 def _now():
@@ -85,30 +101,37 @@ def get_message_history(
     requesting_user_id: int,
     before_id:          int = None,
     limit:              int = 50,
+    after_id:           int = None,
+    around_id:          int = None,
 ) -> dict:
-    query = CommMessage.query.filter_by(
+    """One page, oldest first: the newest messages, those before before_id, those after after_id, or
+    those on both sides of around_id (a search result). hasMore: older ones exist; hasNewer: newer."""
+    limit = min(max(limit or 50, 1), MAX_PAGE)
+    query = CommMessage.query.options(*_WITH_DETAILS).filter_by(
         conversation_id = conversation_id,
         is_deleted      = False,
     )
-    if before_id:
-        query = query.filter(CommMessage.id < before_id)
-
-    messages = (
-        query
-        .order_by(CommMessage.id.desc())
-        .limit(limit)
-        .all()
-    )
-    messages = list(reversed(messages))
-
-    _mark_delivered(messages, requesting_user_id)
-    if messages:
-        _update_last_read(conversation_id, requesting_user_id, messages[-1].id)
+    older, newer = [], []
+    if not after_id:
+        if before_id:
+            back = query.filter(CommMessage.id < before_id)
+        elif around_id:
+            back = query.filter(CommMessage.id <= around_id)
+        else:
+            back = query
+        older = back.order_by(CommMessage.id.desc()).limit(limit).all()
+    if after_id or around_id:
+        newer = (
+            query.filter(CommMessage.id > (after_id or around_id))
+            .order_by(CommMessage.id.asc()).limit(limit).all()
+        )
+    messages = older[::-1] + newer
 
     return {
         "conversationId": conversation_id,
-        "hasMore":        len(messages) == limit,
-        "messages":       [_msg_dict(m, requesting_user_id) for m in messages],
+        "hasMore":        len(older) == limit,
+        "hasNewer":       len(newer) == limit,
+        "messages":       _open_messages(conversation_id, messages, requesting_user_id),
     }
 
 
@@ -116,8 +139,11 @@ def get_new_messages(
     conversation_id:    int,
     requesting_user_id: int,
     after_id:           int = None,
+    changed_within:     int = None,
 ) -> list:
-    query = CommMessage.query.filter_by(
+    """Messages after after_id. With changed_within (seconds), older messages whose attachment was
+    deleted in that time come first, so an open chat can update them."""
+    query = CommMessage.query.options(*_WITH_DETAILS).filter_by(
         conversation_id = conversation_id,
         is_deleted      = False,
     )
@@ -126,11 +152,25 @@ def get_new_messages(
 
     messages = query.order_by(CommMessage.id.asc()).limit(100).all()
 
-    _mark_delivered(messages, requesting_user_id)
-    if messages:
-        _update_last_read(conversation_id, requesting_user_id, messages[-1].id)
-
-    return [_msg_dict(m, requesting_user_id) for m in messages]
+    changed = []
+    if after_id and changed_within:
+        since = _now() - timedelta(seconds=min(max(changed_within, 1), 30 * 86400))
+        changed = (
+            CommMessage.query.options(*_WITH_DETAILS)
+            .filter(
+                CommMessage.conversation_id == conversation_id,
+                CommMessage.id <= after_id,
+                CommMessage.is_deleted == False,
+                CommMessage.deleted_at >= since,
+            )
+            .order_by(CommMessage.id.asc())
+            .limit(100)
+            .all()
+        )
+    return (
+        [_msg_dict(m, requesting_user_id) for m in changed]
+        + _open_messages(conversation_id, messages, requesting_user_id)
+    )
 
 
 def delete_message(message_id: int, requesting_user_id: int) -> bool:
@@ -142,6 +182,85 @@ def delete_message(message_id: int, requesting_user_id: int) -> bool:
     msg.deleted_at = _now()
     db.session.commit()
     return True
+
+
+def search_messages(
+    conversation_id:    int,
+    requesting_user_id: int,
+    text:               str  = None,
+    date_from:          date = None,
+    date_to:            date = None,
+    before_id:          int  = None,
+    limit:              int  = 30,
+) -> dict:
+    """Messages of one conversation with every word of text (in the message or the file's name) and
+    sent in the dates given, newest first, a page at a time. Reading results marks nothing as read."""
+    words = (text or "").split()[:8]
+    if not words and not date_from and not date_to:
+        return {"messages": [], "hasMore": False}
+    limit = min(max(limit or 30, 1), MAX_PAGE)
+    query = CommMessage.query.options(*_WITH_DETAILS).filter_by(
+        conversation_id = conversation_id,
+        is_deleted      = False,
+    )
+    for w in words:
+        query = query.filter(or_(
+            CommMessage.content.icontains(w, autoescape=True),
+            CommMessage.file_name.icontains(w, autoescape=True),
+        ))
+    # plain dates: the same clock as the times shown under the messages
+    if date_from:
+        query = query.filter(CommMessage.created_at >= datetime.combine(date_from, time.min))
+    if date_to:
+        query = query.filter(CommMessage.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+    if before_id:
+        query = query.filter(CommMessage.id < before_id)
+    found = query.order_by(CommMessage.id.desc()).limit(limit).all()
+    return {"messages": [_msg_dict(m, requesting_user_id) for m in found], "hasMore": len(found) == limit}
+
+
+ATTACHMENT_DELETED = "Deleted an attachment"
+
+
+def delete_attachment(message_id: int, requesting_user_id: int) -> dict | None:
+    """Remove the file of one's own message, here and on the server. The message stays and says so:
+    is_deleted is False and deleted_at tells when. Returns the message, or None if not allowed."""
+    msg = db.session.get(CommMessage, message_id)
+    if not msg or msg.is_deleted or msg.sender_id != requesting_user_id or not msg.file_url:
+        return None
+    url = msg.file_url
+    msg.file_url = msg.file_name = msg.file_size = msg.file_mime = None
+    msg.message_type = "text"
+    msg.content      = msg.content or ATTACHMENT_DELETED     # also what older apps and the chat list show
+    msg.deleted_at   = _now()
+    db.session.commit()
+    _erase_chat_file(url)
+    return _msg_dict(msg, requesting_user_id)
+
+
+def _erase_chat_file(url: str) -> None:
+    """Delete an uploaded chat file from the disk, unless another message (a forward) still shows it.
+    A message may name any address, so only files in the chat's own folders are ever touched."""
+    path = local_path_from_url(url)
+    base = os.getenv("MEDIA_BASE_PATH")
+    if not path or not base:
+        return
+    folders = os.path.relpath(path, os.path.realpath(base)).split(os.sep)
+    if len(folders) != 3 or folders[0] != "communication" or not folders[1].startswith("conv_"):
+        return
+    # by file name (a random one), so another spelling of the same address counts too
+    used = db.session.query(CommMessage.id).filter(
+        CommMessage.is_deleted == False,
+        CommMessage.file_url.contains(folders[2], autoescape=True),
+    ).first()
+    if used:
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print("Chat file not deleted:", e)
 
 
 def conversation_of(message_id: int):
@@ -200,30 +319,24 @@ def get_typing_users(conversation_id: int, exclude_user_id: int) -> list:
 
 # ─── private helpers ──────────────────────────────────────────────────────────
 
-def _mark_delivered(messages: list, user_id: int) -> None:
+def _open_messages(conversation_id: int, messages: list, user_id: int) -> list:
+    """The messages (oldest first) as sent to the client, now delivered to and read by this user."""
+    if not messages:
+        return []
+    out = []
     for msg in messages:
-        if msg.sender_id == user_id:
-            continue
-        exists = CommMessageReceipt.query.filter_by(
-            message_id=msg.id, user_id=user_id
-        ).first()
-        if not exists:
-            db.session.add(CommMessageReceipt(
-                message_id = msg.id,
-                user_id    = user_id,
-                status     = "delivered",
-            ))
+        d = _msg_dict(msg, user_id)
+        if msg.sender_id != user_id and user_id not in d["receipts"]:
+            db.session.add(CommMessageReceipt(message_id=msg.id, user_id=user_id, status="delivered"))
+            d["receipts"][user_id] = "delivered"
+        out.append(d)
+
+    mem = CommConversationMember.query.filter_by(conversation_id=conversation_id, user_id=user_id).first()
+    # only forward: reading back through old messages must not make newer ones unread again
+    if mem and messages[-1].id > (mem.last_read_message_id or 0):
+        mem.last_read_message_id = messages[-1].id
     db.session.commit()
-
-
-def _update_last_read(conversation_id: int, user_id: int, message_id: int) -> None:
-    mem = CommConversationMember.query.filter_by(
-        conversation_id=conversation_id,
-        user_id=user_id,
-    ).first()
-    if mem:
-        mem.last_read_message_id = message_id
-        db.session.commit()
+    return out
 
 
 def _reply_preview(msg: CommMessage) -> dict | None:
@@ -258,4 +371,5 @@ def _msg_dict(msg: CommMessage, requesting_user_id: int) -> dict:
         "receipts":   receipts,
         "isDeleted":  msg.is_deleted,
         "sentAt":     msg.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+        "attachmentDeletedAt": msg.deleted_at.strftime("%Y-%m-%d %H:%M:%S") if msg.deleted_at and not msg.is_deleted else None,
     }

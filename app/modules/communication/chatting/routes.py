@@ -1,3 +1,5 @@
+from datetime import date
+
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 
@@ -125,8 +127,31 @@ def get_messages(conv_id):
     before_id = request.args.get("beforeId", type=int)
     limit     = request.args.get("limit", 50, type=int)
     return jsonify(
-        message_service.get_message_history(conv_id, user_id, before_id, limit)
+        message_service.get_message_history(
+            conv_id, user_id, before_id, limit,
+            after_id  = request.args.get("afterId", type=int),
+            around_id = request.args.get("aroundId", type=int),
+        )
     ), 200
+
+
+def _day(name):
+    try:
+        return date.fromisoformat(request.args.get(name) or "")
+    except ValueError:
+        return None
+
+
+@comm_bp.route("/conversations/<int:conv_id>/search", methods=["GET"])
+@jwt_required()
+def search_messages(conv_id):
+    user_id = int(get_jwt_identity())
+    if not chat_service.can_open(conv_id, user_id):
+        return _not_in_chat()
+    return jsonify(message_service.search_messages(
+        conv_id, user_id, request.args.get("q"), _day("from"), _day("to"),
+        request.args.get("beforeId", type=int), request.args.get("limit", 30, type=int),
+    )), 200
 
 
 @comm_bp.route("/conversations/<int:conv_id>/messages/new", methods=["GET"])
@@ -137,7 +162,7 @@ def get_new_messages(conv_id):
         return _not_in_chat()
     after_id = request.args.get("afterId", type=int)
     return jsonify(
-        message_service.get_new_messages(conv_id, user_id, after_id)
+        message_service.get_new_messages(conv_id, user_id, after_id, request.args.get("changedWithin", type=int))
     ), 200
 
 
@@ -216,6 +241,19 @@ def delete_message(msg_id):
     user_id = int(get_jwt_identity())
     ok      = message_service.delete_message(msg_id, user_id)
     return (jsonify({"ok": True}), 200) if ok else (jsonify({"error": "Not found or not yours"}), 404)
+
+
+@comm_bp.route("/messages/<int:msg_id>/attachment", methods=["DELETE"])
+@jwt_required()
+def delete_attachment(msg_id):
+    user_id = int(get_jwt_identity())
+    if not chat_service.can_open(message_service.conversation_of(msg_id), user_id):
+        return _not_in_chat()
+    msg = message_service.delete_attachment(msg_id, user_id)
+    if not msg:
+        text = "Only the person who sent it can delete it"
+        return jsonify({"error": text, "message": text}), 404
+    return jsonify(msg), 200
 
 
 @comm_bp.route("/messages/<int:msg_id>/read", methods=["POST"])

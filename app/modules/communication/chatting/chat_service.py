@@ -1,4 +1,8 @@
 from datetime import datetime, timezone
+
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload
+
 from app.extensions import db
 from app.models.communication_models import (
     CommConversation,
@@ -155,49 +159,61 @@ def get_or_create_context_conversation(
 
 
 def get_user_conversations(user_id: int) -> list:
-    """Return all active conversations for a user, sorted by most recent message."""
-    from app.models.user import User
-
+    """Return all active conversations for a user, sorted by most recent message.
+    A handful of queries however many conversations there are: phones ask for this often."""
     memberships = (
         CommConversationMember.query
+        .options(joinedload(CommConversationMember.conversation))
         .filter_by(user_id=user_id, status="active")
         .filter(CommConversationMember.left_at == None)
         .all()
     )
+    memberships = [m for m in memberships if m.conversation and m.conversation.is_active]
+    if not memberships:
+        return []
+    conv_ids = [m.conversation_id for m in memberships]
+
+    # Unread count: messages newer than last_read_message_id that weren't sent by me
+    unread_by_member = dict(
+        db.session.query(CommConversationMember.id, func.count(CommMessage.id))
+        .join(CommMessage, CommMessage.conversation_id == CommConversationMember.conversation_id)
+        .filter(
+            CommConversationMember.id.in_([m.id for m in memberships]),
+            CommMessage.is_deleted == False,
+            CommMessage.sender_id != user_id,
+            CommMessage.id > func.coalesce(CommConversationMember.last_read_message_id, 0),
+        )
+        .group_by(CommConversationMember.id)
+        .all()
+    )
+
+    newest = (
+        db.session.query(func.max(CommMessage.id))
+        .filter(CommMessage.conversation_id.in_(conv_ids), CommMessage.is_deleted == False)
+        .group_by(CommMessage.conversation_id)
+    )
+    last_by_conv = {
+        m.conversation_id: m
+        for m in CommMessage.query.options(joinedload(CommMessage.sender)).filter(CommMessage.id.in_(newest))
+    }
+
+    direct_ids = [m.conversation_id for m in memberships if m.conversation.conv_type == "direct"]
+    other_by_conv = {}
+    if direct_ids:
+        for other in (
+            CommConversationMember.query
+            .options(joinedload(CommConversationMember.user))
+            .filter(CommConversationMember.conversation_id.in_(direct_ids), CommConversationMember.user_id != user_id)
+            .order_by(CommConversationMember.id)
+        ):
+            other_by_conv.setdefault(other.conversation_id, other.user)
 
     result = []
     for mem in memberships:
         conv = mem.conversation
-        if not conv or not conv.is_active:
-            continue
-
-        # Unread count: messages newer than last_read_message_id that weren't sent by me
-        unread_query = CommMessage.query.filter(
-            CommMessage.conversation_id == conv.id,
-            CommMessage.is_deleted == False,
-            CommMessage.sender_id != user_id,
-        )
-        if mem.last_read_message_id:
-            unread_query = unread_query.filter(
-                CommMessage.id > mem.last_read_message_id
-            )
-        unread = unread_query.count()
-
-        last_msg = (
-            CommMessage.query
-            .filter_by(conversation_id=conv.id, is_deleted=False)
-            .order_by(CommMessage.created_at.desc())
-            .first()
-        )
-
-        other_user = None
-        if conv.conv_type == "direct":
-            other_mem = CommConversationMember.query.filter(
-                CommConversationMember.conversation_id == conv.id,
-                CommConversationMember.user_id != user_id,
-            ).first()
-            if other_mem:
-                other_user = db.session.get(User, other_mem.user_id)
+        unread = unread_by_member.get(mem.id, 0)
+        last_msg = last_by_conv.get(conv.id)
+        other_user = other_by_conv.get(conv.id)
 
         result.append({
             "conversationId":   conv.id,
