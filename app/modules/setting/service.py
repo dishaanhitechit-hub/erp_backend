@@ -7,6 +7,7 @@ from flask import request
 from flask_jwt_extended import get_jwt_identity,get_jwt
 from datetime import datetime
 from app.models.user import User
+from app.models.masterAccess import MASTER_ROLE
 from app.models.role import Role
 from app.models.project import Project
 from app.models.og_team import Team
@@ -44,6 +45,9 @@ def _site_num(value, lo, hi):
         return None
     return v if lo <= v <= hi else None
 
+MASTER_ONLY_ON_SERVER = "A master ID can only be made or changed on the server (scripts/master_id.py)"
+
+
 def create_user(request): # Test done & pass
 
     username = request.form.get("username")
@@ -64,6 +68,8 @@ def create_user(request): # Test done & pass
     role = Role.query.filter_by(name=role_name).first()
     if not role:
         return res("Role not found", code=404)
+    if role.name == MASTER_ROLE:
+        return res(MASTER_ONLY_ON_SERVER, code=403)
     try:
         personal_values = personal.clean(request.form)
     except personal.PersonalError as err:
@@ -591,6 +597,8 @@ def update_user(userId, request):
 
     if not user:
         return res("User not found", code=404)
+    if MASTER_ROLE in (user.global_role.name if user.global_role else None, request.form.get("role")):
+        return res(MASTER_ONLY_ON_SERVER, code=403)
 
     username = request.form.get("username")
     password = request.form.get("password")

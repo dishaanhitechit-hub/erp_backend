@@ -60,6 +60,10 @@ def create_app():
     from .utils.guest_mask import register_guest_mask
     register_guest_mask(app)
 
+    # Master ID: only the master screens before entering a user; checks + records writes inside one
+    from .modules.master_access.guard import register_master_guard
+    register_master_guard(app)
+
     # /health/live, /health/ready, /health/modules
     from .health import health_bp
     app.register_blueprint(health_bp, url_prefix="/health")
@@ -81,6 +85,9 @@ def create_app():
     # register routes
     from .modules.auth.routes import auth_bp
     app.register_blueprint(auth_bp, url_prefix="/auth")
+
+    from .modules.master_access.routes import master_access_bp
+    app.register_blueprint(master_access_bp, url_prefix="/master-access")
 
     from .modules.consent.routes import consent_bp
     app.register_blueprint(consent_bp, url_prefix="/auth/consent")

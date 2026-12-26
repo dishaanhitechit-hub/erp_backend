@@ -83,6 +83,7 @@ from .gang_tracker import *
 from .fundHead import FundHead, FundHeadEntry, FundHeadTransfer, FundHeadAdjustment, FundHeadPercent
 from .cashFlow import CashFlowWeek
 from .asset import Asset
+from .masterAccess import MasterSession, MasterSessionAction
 from .assetMgmt import (AssetBatch, AssetUnit, AssetPosition, AssetLedger, AssetOpeningRegistration, AssetOpeningLine,
                         AssetLoan, AssetLoanLine, AssetEarmark, AssetLoanReturn, AssetLoanReturnLine,
                         AssetReceipt, AssetReceiptLine, AssetLoanIncident, GinItemUnit,

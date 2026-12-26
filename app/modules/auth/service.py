@@ -2,12 +2,15 @@
 
 import hashlib
 import secrets
+from datetime import timedelta
 from app.models.user import User
+from app.models.masterAccess import MASTER_ROLE
 from app.models.tokenBlocklist import TokenBlocklist
 from app.extensions import db
 from app.response import res
 from flask_jwt_extended import get_jwt
 from app.modules.auth import otp_store
+from app.modules.master_access.session import LOGIN_HOURS, close_on_logout, is_master_user
 from app.modules.communication.whatsapp_service import send_otp
 from app.utils import runtime_store
 from app.utils.background import run_in_background
@@ -42,6 +45,7 @@ def logout_user():
     # the whole login, with the tokens of every project opened from it
     login = get_jwt().get("sid") or get_jwt().get("jti")
     try:
+        close_on_logout(get_jwt())      # Master ID: also ends the visit into someone's account
         db.session.add(TokenBlocklist(jti=login))
         db.session.commit()
         return res("Logged out successfully", [])
@@ -111,7 +115,7 @@ def login_user(loginUserName, password):
     token = issue(user, {
         "username": user.login_username,
         "role": user.global_role.name if user.global_role else None,
-    })
+    }, lasts=timedelta(hours=LOGIN_HOURS) if is_master_user(user) else None)
 
     from app.modules.consent.service import consent_status_for_login
     consent_required = consent_status_for_login(user.id)
@@ -136,7 +140,8 @@ def forgot_password(login_username: str):
         return _too_many("Too many OTP requests.", wait)
 
     user = User.query.filter_by(login_username=login_username).first()
-    if not user:
+    # a master ID's password is only changed on the server (scripts/master_id.py)
+    if not user or is_master_user(user):
         return res("If this account exists, an OTP has been sent", [])
 
     otp = otp_store.generate_and_store(login_username)
@@ -164,7 +169,7 @@ def reset_password(reset_token: str, new_password: str):
         return res("Invalid or expired reset token", code=400)
 
     user = User.query.filter_by(login_username=login_username).first()
-    if not user:
+    if not user or is_master_user(user):
         return res("User not found", code=404)
 
     try:

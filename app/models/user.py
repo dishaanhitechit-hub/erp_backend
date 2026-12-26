@@ -1,4 +1,7 @@
 # app/models/user.py
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sqlalchemy import event
 
 from app.extensions import db, bcrypt
@@ -52,10 +55,12 @@ def _build_login_username(target):
 
 @event.listens_for(User, "before_insert")
 def gen_login_username(mapper, connection, target):
+    assert_master_untouched(target, connection)
     _build_login_username(target)
 
 @event.listens_for(User, "before_update")
 def sync_login_username(mapper, connection, target):
+    assert_master_untouched(target, connection)
     assert_emp_code_unchanged(target, connection)
     _build_login_username(target)
 
@@ -74,3 +79,33 @@ def assert_emp_code_unchanged(target, connection):
     ).scalar()
     if stored and target.emp_code != stored:
         raise ValueError("Employee code cannot be changed once saved")
+
+
+# Master IDs (role "master") can enter every account, so no API may make one, turn a user into
+# one, or change one's login. Only scripts/master_id.py does, inside `master_changes_allowed()`.
+_master_changes = ContextVar("master_changes_allowed", default=False)
+
+
+@contextmanager
+def master_changes_allowed():
+    token = _master_changes.set(True)
+    try:
+        yield
+    finally:
+        _master_changes.reset(token)
+
+
+def assert_master_untouched(target, connection):
+    if _master_changes.get():
+        return
+    from sqlalchemy import select
+    from app.models.role import Role
+    roles, users = Role.__table__, type(target).__table__
+    master_id = connection.execute(select(roles.c.id).where(roles.c.name == "master")).scalar()
+    if master_id is None:
+        return
+    stored = connection.execute(
+        select(users.c.global_role_id).where(users.c.id == target.id)
+    ).scalar() if target.id else None
+    if master_id in (target.global_role_id, stored):
+        raise ValueError("A master ID can only be made or changed on the server (scripts/master_id.py)")

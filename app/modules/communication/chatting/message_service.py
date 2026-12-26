@@ -6,6 +6,7 @@ from sqlalchemy.orm import joinedload, selectinload
 
 from app.cloudinary_uploader import local_path_from_url
 from app.extensions import db
+from app.modules.master_access.session import is_visit
 from app.models.communication_models import (
     CommMessage,
     CommMessageReceipt,
@@ -323,6 +324,8 @@ def _open_messages(conversation_id: int, messages: list, user_id: int) -> list:
     """The messages (oldest first) as sent to the client, now delivered to and read by this user."""
     if not messages:
         return []
+    if is_visit():      # a Master ID is looking: the real user has not seen these yet
+        return [_msg_dict(msg, user_id) for msg in messages]
     out = []
     for msg in messages:
         d = _msg_dict(msg, user_id)

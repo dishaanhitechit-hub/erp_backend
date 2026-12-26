@@ -4,6 +4,7 @@
 * It stops at once when the user is deactivated or deleted, the password or role is changed, or
   the user logs out. Logging out ends every token of that login, also those of other projects
   opened with it ("sid").
+* A Master ID login, and its visit into someone's account, is shorter (app/modules/master_access).
 * Checking costs one database query per request, however often the request asks.
 """
 import hashlib
@@ -30,16 +31,16 @@ def time_left(now=None):
     return end - now
 
 
-def _password_mark(password_hash):
+def password_mark(password_hash):
     """Changes when the password does; says nothing about the password."""
     return hashlib.sha256((password_hash or "").encode()).hexdigest()[:20]
 
 
-def issue(user, claims, sid=None):
+def issue(user, claims, sid=None, lasts=None):
     return create_access_token(
         identity=str(user.id),
-        expires_delta=time_left(),
-        additional_claims={**claims, "pwm": _password_mark(user.password_hash), "sid": sid or str(uuid.uuid4())},
+        expires_delta=min(lasts, time_left()) if lasts else time_left(),
+        additional_claims={**claims, "pwm": password_mark(user.password_hash), "sid": sid or str(uuid.uuid4())},
     )
 
 
@@ -48,6 +49,9 @@ def is_revoked(payload):
     if seen and seen["jti"] == payload.get("jti"):
         return seen["revoked"]
     revoked, role = _look_up(payload)
+    if not revoked and payload.get("msid"):     # a Master ID inside this user's account
+        from app.modules.master_access.session import visit_over
+        revoked = visit_over(payload, role)
     if request:
         request.environ[_SEEN] = {"jti": payload.get("jti"), "revoked": revoked, "role": role,
                                   "id": str(payload.get("sub"))}
@@ -76,7 +80,7 @@ def _look_up(payload):
         return True, None
     # logins made before this check existed carry no mark: they end with the change of the secret
     mark = payload.get("pwm")
-    if mark and (not hmac.compare_digest(mark, _password_mark(password_hash))
+    if mark and (not hmac.compare_digest(mark, password_mark(password_hash))
                  or ("role" in payload and payload["role"] != role)):
         return True, None
     return False, role
