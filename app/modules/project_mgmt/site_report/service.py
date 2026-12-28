@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from flask import current_app
 from sqlalchemy import text
 
+from app.cloudinary_uploader import https_url
 from app.extensions import db
 from app.models.project import Project
 from app.models.siteReport import DailyProgressReport, SitePhoto
@@ -128,8 +129,8 @@ def photo_dict(p: SitePhoto):
         "isMockLocation": bool(p.is_mock_location),
         "subLocation": p.sub_location,
         "caption": p.caption,
-        "fileUrl": p.file_url,
-        "thumbUrl": p.thumb_url,
+        "fileUrl": https_url(p.file_url),
+        "thumbUrl": https_url(p.thumb_url),
         "width": p.width,
         "height": p.height,
         "aiStatus": p.ai_status,
@@ -662,7 +663,7 @@ def list_days(project_code, user, limit=90):
             "uuid": r.dpr_uuid if r else None,
             "photoCount": int(c.get("photos") or 0),
             "photosWaitingForAi": int(c.get("waiting") or 0),
-            "thumbUrl": c.get("thumb"),
+            "thumbUrl": https_url(c.get("thumb")),
             "summary": r.summary if r else None,
             "manpowerTotal": r.manpower_total if r else None,
             "workflowStatus": r.workflow_status if r else "No report",

@@ -4,7 +4,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from sqlalchemy import or_
 from sqlalchemy.orm import joinedload, selectinload
 
-from app.cloudinary_uploader import local_path_from_url
+from app.cloudinary_uploader import https_url, local_path_from_url, thumb_name
 from app.extensions import db
 from app.modules.master_access.session import is_visit
 from app.models.communication_models import (
@@ -256,12 +256,13 @@ def _erase_chat_file(url: str) -> None:
     ).first()
     if used:
         return
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        print("Chat file not deleted:", e)
+    for p in (path, thumb_name(path)):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print("Chat file not deleted:", e)
 
 
 def conversation_of(message_id: int):
@@ -364,7 +365,7 @@ def _msg_dict(msg: CommMessage, requesting_user_id: int) -> dict:
         "senderName": msg.sender.username if msg.sender else None,
         "type":       msg.message_type,
         "content":    msg.content,
-        "fileUrl":    msg.file_url,
+        "fileUrl":    https_url(msg.file_url),
         "fileName":   msg.file_name,
         "fileSize":   msg.file_size,
         "fileMime":   msg.file_mime,

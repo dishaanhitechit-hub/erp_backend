@@ -4,7 +4,7 @@ import uuid
 
 from app.extensions import db
 from app.models.communication_models import CommConversationMember, CommMessage
-from app.cloudinary_uploader import upload_file_to_bunny
+from app.cloudinary_uploader import local_path_from_url, upload_file_to_bunny
 from app.modules.communication.chatting import message_service
 from app.modules.communication.chatting.chat_service import get_or_create_direct_conversation
 
@@ -68,6 +68,13 @@ def send_media_message(
     url = upload_file_to_bunny(file, "communication", f"conv_{conversation_id}", uuid.uuid4().hex)
     if not url:
         raise MediaError("Upload failed")
+    if kind == "image":                       # stored smaller, and perhaps as .jpg
+        path = local_path_from_url(url)
+        if path and os.path.isfile(path):
+            size = os.path.getsize(path)
+        stored = url.rsplit(".", 1)[-1].lower()
+        if stored != ext:
+            ext, original_name = stored, f"{os.path.splitext(original_name)[0][:250]}.{stored}"
 
     return message_service.send_message(
         conversation_id = conversation_id,

@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 
 from sqlalchemy.exc import IntegrityError
 
-from app.cloudinary_uploader import delete_file_from_storage
+from app.cloudinary_uploader import delete_file_from_storage, https_url
 from app.extensions import db
 from app.models.employee import Employee
 from app.models.hr_time import (
@@ -378,8 +378,8 @@ def register(args):
                                 "hours": float(a.work_hours) if a and a.work_hours is not None else None,
                                 "src": a.source if a else None, "remarks": a.remarks if a else None,
                                 "warning": a.site_warning if a else None,
-                                "in_selfie": a.check_in_selfie if a else None,
-                                "out_selfie": a.check_out_selfie if a else None}
+                                "in_selfie": https_url(a.check_in_selfie) if a else None,
+                                "out_selfie": https_url(a.check_out_selfie) if a else None}
         rows.append({**emp_brief(e), "cells": cells, "totals": tot})
     return res("ok", {"month": start.strftime("%Y-%m"), "dates": dates, "rows": rows, "can_manage": is_hr(PAGE),
                       "tracking_from": str(track)})

@@ -16,6 +16,7 @@ from datetime import datetime
 from flask_jwt_extended import get_jwt
 from sqlalchemy.exc import IntegrityError
 
+from app.cloudinary_uploader import https_url, thumb_name
 from app.extensions import db
 from app.models.employee import Employee
 from app.models.hr_time import SELFIE_RULES, HrAttendanceDevice
@@ -255,7 +256,7 @@ def save_selfie(value, rule):
     try:
         if not isinstance(value, str) or len(value) > MAX_SELFIE * 4 // 3 + 4:
             raise photos.PhotoError("The selfie is too large")
-        jpeg = photos.prepare(base64.b64decode(value, validate=True))["jpeg"]
+        photo = photos.prepare(base64.b64decode(value, validate=True))
         base, url = os.getenv("MEDIA_BASE_PATH"), os.getenv("MEDIA_BASE_URL")
         if not base or not url:
             raise photos.PhotoError("MEDIA_BASE_PATH or MEDIA_BASE_URL not set on the server")
@@ -263,9 +264,11 @@ def save_selfie(value, rule):
         rel = f"attendance_selfies/{datetime.now():%Y-%m}"
         name = f"{uuid.uuid4().hex}.jpg"
         os.makedirs(os.path.join(base, rel), exist_ok=True)
-        with open(os.path.join(base, rel, name), "wb") as f:
-            f.write(jpeg)
-        return f"{url}/{rel}/{name}", None
+        path = os.path.join(base, rel, name)
+        for to, data in ((path, photo["jpeg"]), (thumb_name(path), photo["thumb"])):
+            with open(to, "wb") as f:
+                f.write(data)
+        return f"{https_url(url)}/{rel}/{name}", None
     except (photos.PhotoError, binascii.Error, ValueError, OSError):
         log.warning("Attendance selfie was not saved", exc_info=True)
         return None, None if rule == "optional" else "The selfie could not be saved. Take it again."

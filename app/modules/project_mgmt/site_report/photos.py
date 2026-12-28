@@ -142,6 +142,8 @@ def store(project_code, report_date, name, jpeg: bytes, thumb: bytes):
         f.write(jpeg)
     with open(os.path.join(folder, f"{name}_t.jpg"), "wb") as f:
         f.write(thumb)
+    from app.cloudinary_uploader import https_url
+    base_url = https_url(base_url)
     return f"{base_url}/{rel}/{name}.jpg", f"{base_url}/{rel}/{name}_t.jpg"
 
 

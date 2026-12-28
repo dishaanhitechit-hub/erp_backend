@@ -7,6 +7,7 @@ is what it is.
 """
 import json
 
+from app.cloudinary_uploader import https_url
 from app.extensions import db
 from app.utils.date_utils import created_ts_db
 
@@ -330,13 +331,13 @@ class HrAttendance(db.Model):
             "check_in_distance_m": self.check_in_distance_m,
             "check_in_lat": _f(self.check_in_lat),
             "check_in_lng": _f(self.check_in_lng),
-            "check_in_selfie": self.check_in_selfie,
+            "check_in_selfie": https_url(self.check_in_selfie),
             "check_out_at": self.check_out_at.isoformat() if self.check_out_at else None,
             "check_out_site": self.check_out_site.name if self.check_out_site else None,
             "check_out_distance_m": self.check_out_distance_m,
             "check_out_lat": _f(self.check_out_lat),
             "check_out_lng": _f(self.check_out_lng),
-            "check_out_selfie": self.check_out_selfie,
+            "check_out_selfie": https_url(self.check_out_selfie),
             "check_in_accuracy": self.check_in_accuracy,
             "check_out_accuracy": self.check_out_accuracy,
             "check_in_place": self.check_in_place,
