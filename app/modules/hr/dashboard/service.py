@@ -75,9 +75,8 @@ def _leave_today(emp_ids, d):
 
 # ─── HR view ─────────────────────────────────────────────────────
 
-def _hr_view(args):
-    today = date.today()
-    s = get_settings()
+def filtered_employees(args):
+    """The employees the project and department filters leave, and what those filters can offer."""
     project = (args.get("project_id") or "").strip()
     dept = (args.get("department") or "").strip()
 
@@ -104,6 +103,16 @@ def _hr_view(args):
             return False
         return not dept or e.department == dept
     emps = [e for e in all_emps if keep(e)]
+    return {"emps": emps, "proj_map": proj_map, "projects": projects, "no_project": no_proj, "departments": departments,
+            "project": project, "department": dept}
+
+
+def _hr_view(args):
+    today = date.today()
+    s = get_settings()
+    f = filtered_employees(args)
+    emps, proj_map, projects, no_proj, departments = (f[k] for k in ("emps", "proj_map", "projects", "no_project", "departments"))
+    project, dept = f["project"], f["department"]
     ids = [e.id for e in emps]
     by_id = {e.id: e for e in emps}
 
@@ -223,7 +232,7 @@ def _hr_view(args):
         "departments_today": sorted(dept_rows.values(), key=lambda r: -r["headcount"]),
         "on_leave_week": [{**r.to_dict(), "department": by_id[r.employee_id].department} for r in week],
         "probation": probation, "birthdays": birthdays, "anniversaries": anniversaries, "holidays": holidays,
-        "exits": [x.to_dict() for x in exits],
+        "exits": [x.to_dict() for x in exits] if perm("employee_fnf", "VIEW") else [],   # settlement figures
         "payroll": payroll, "statutory": statutory,
         "people": today_rows,
     }
