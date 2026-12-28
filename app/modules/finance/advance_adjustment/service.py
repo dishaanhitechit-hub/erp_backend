@@ -35,6 +35,7 @@ from decimal import Decimal
 from datetime import datetime, date
 
 from sqlalchemy import func
+from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.models.advanceAdjustment import AdvanceAdjustmentMaster, AdvanceAdjustmentLine
@@ -142,6 +143,13 @@ def adjusted_on_brr(brr_id):
     q = db.session.query(func.coalesce(func.sum(AdvanceAdjustmentMaster.amount), 0)).filter(
         AdvanceAdjustmentMaster.brr_id == brr_id, AdvanceAdjustmentMaster.workflow_status == _ACTIVE)
     return _D(q.scalar())
+
+
+def adjusted_on_brrs(brr_ids):
+    """{brr id: adjusted_on_brr} for many BRRs at once; a BRR with none is left out."""
+    M = AdvanceAdjustmentMaster
+    return {k: _D(v) for k, v in db.session.query(M.brr_id, func.sum(M.amount))
+            .filter(M.brr_id.in_(list(brr_ids)), M.workflow_status == _ACTIVE).group_by(M.brr_id)}
 
 
 def adjusted_on_journal_vendor(journal_id, vendor_id):
@@ -745,7 +753,10 @@ def get_adjustment_list(data, user_id=None):
             return res("A filter is required", [], 400)
         if data.get("vendorId"):
             q = q.filter(AdvanceAdjustmentMaster.vendor_id == int(data["vendorId"]))
-        rows = [adjustment_payload(a) for a in q.order_by(AdvanceAdjustmentMaster.id.desc()).all()]
+        M = AdvanceAdjustmentMaster
+        q = q.options(selectinload(M.vendor), selectinload(M.payment_request), selectinload(M.purchase_bill),
+                      selectinload(M.creator), selectinload(M.canceller), selectinload(M.lines))
+        rows = [adjustment_payload(a) for a in q.order_by(M.id.desc()).all()]
         return res("Advance adjustments fetched", rows, 200)
     except Exception as e:
         return _err(e, 500)

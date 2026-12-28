@@ -1,6 +1,7 @@
 from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from datetime import datetime, date
 import uuid as _uuid
@@ -248,28 +249,35 @@ def get_available_invoices(params):
             .all()
         )
 
+        # Total received per invoice = basic items + GST across all non-Rejected SRBs
+        def received_by_invoice(Line):
+            return dict(
+                db.session.query(SaleReceiptBillingMaster.invoice_no, func.sum(Line.current_amount))
+                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == Line.receipt_id)
+                .filter(
+                    SaleReceiptBillingMaster.project_code == project_code,
+                    SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
+                )
+                .group_by(SaleReceiptBillingMaster.invoice_no)
+                .all()
+            )
+
+        basic_received = received_by_invoice(SaleReceiptItem)
+        gst_received   = received_by_invoice(SaleReceiptGst)
+        draft_invoices = {no for (no,) in db.session.query(SaleReceiptBillingMaster.invoice_no).filter(
+            SaleReceiptBillingMaster.project_code    == project_code,
+            SaleReceiptBillingMaster.workflow_status == "Draft",
+        )}
+        sale_orders = {so.id: so for so in OgSaleOrderMaster.query
+                       .options(selectinload(OgSaleOrderMaster.debtor))
+                       .filter(OgSaleOrderMaster.id.in_({b.sale_order_id for b in bills if b.sale_order_id}))}
+
         result = []
         for bill in bills:
             booked = Decimal(str(bill.total_invoice_amount or 0))
 
-            # Total received = basic items + GST across all non-Rejected SRBs
-            active_filter = [
-                SaleReceiptBillingMaster.invoice_no    == bill.sale_bill_no,
-                SaleReceiptBillingMaster.project_code  == project_code,
-                SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
-            ]
-            received_basic = Decimal(str(
-                db.session.query(func.sum(SaleReceiptItem.current_amount))
-                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptItem.receipt_id)
-                .filter(*active_filter)
-                .scalar() or 0
-            ))
-            received_gst = Decimal(str(
-                db.session.query(func.sum(SaleReceiptGst.current_amount))
-                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptGst.receipt_id)
-                .filter(*active_filter)
-                .scalar() or 0
-            ))
+            received_basic = Decimal(str(basic_received.get(bill.sale_bill_no) or 0))
+            received_gst   = Decimal(str(gst_received.get(bill.sale_bill_no) or 0))
             received = received_basic + received_gst
             balance = booked - received
 
@@ -278,17 +286,7 @@ def get_available_invoices(params):
                 continue
 
             # Draft SRB in progress — show but disable
-            draft_srb = (
-                SaleReceiptBillingMaster.query
-                .filter(
-                    SaleReceiptBillingMaster.project_code    == project_code,
-                    SaleReceiptBillingMaster.invoice_no      == bill.sale_bill_no,
-                    SaleReceiptBillingMaster.workflow_status == "Draft",
-                )
-                .first()
-            )
-
-            if draft_srb:
+            if bill.sale_bill_no in draft_invoices:
                 receipt_status = "Draft"
             elif received > 0:
                 receipt_status = "Partial"
@@ -299,7 +297,7 @@ def get_available_invoices(params):
             sale_order_date   = None
             debtor_name       = None
             if bill.sale_order_id:
-                so = OgSaleOrderMaster.query.get(bill.sale_order_id)
+                so = sale_orders.get(bill.sale_order_id)
                 if so:
                     customer_order_no = so.order_no
                     sale_order_date   = _fmt_date(so.og_sale_order_date)

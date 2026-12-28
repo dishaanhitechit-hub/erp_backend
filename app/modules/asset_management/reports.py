@@ -309,7 +309,7 @@ def maintenance(args, user_id, admin):
 # ── disposals & write-offs ──────────────────────────────────────────────────
 
 def disposals(args, user_id, admin):
-    from .disposals import out as disp_out
+    from .disposals import out_many
     p = scope(args, user_id, admin)
     d_from, d_to = parse_date(args.get("from"), "from"), parse_date(args.get("to"), "to")
     q = AssetDisposal.query.filter(AssetDisposal.workflow_status == "Approved")
@@ -320,8 +320,7 @@ def disposals(args, user_id, admin):
     if d_to:
         q = q.filter(AssetDisposal.disposal_date <= d_to)
     rows = []
-    for x in q.order_by(AssetDisposal.disposal_date.desc(), AssetDisposal.id.desc()).all():
-        o = disp_out(x, full=True)
+    for o in out_many(q.order_by(AssetDisposal.disposal_date.desc(), AssetDisposal.id.desc())):
         o.pop("lines", None)
         rows.append(o)
     # loan write-offs whose loss is not booked yet (draft / pending disposal)
@@ -334,7 +333,7 @@ def disposals(args, user_id, admin):
         by_type[r["disposalType"]] += d(r["totalValue"])
     return res("Disposals report", {
         "rows": rows, "byType": {k: f(v) for k, v in by_type.items()},
-        "awaitingAccounting": [disp_out(x, full=False) for x in pend.all()],
+        "awaitingAccounting": out_many(pend, full=False),
     }, 200)
 
 

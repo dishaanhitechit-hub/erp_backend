@@ -35,6 +35,7 @@ Rules
 
 from app.utils.date_utils import created_ts
 from decimal import Decimal, InvalidOperation
+from sqlalchemy.orm import selectinload
 from datetime import datetime
 import time as _time
 import uuid as _uuid_lib
@@ -237,16 +238,6 @@ def _approved_brb(brr_id):
     )
 
 
-def _linked_brb(brr_id):
-    """The BRR's billing record (BRB) shown to the user: latest non-Rejected one."""
-    return (
-        BrbMaster.query
-        .filter(BrbMaster.brr_id == brr_id, BrbMaster.workflow_status.notin_(("Rejected", "Cancelled")))
-        .order_by(BrbMaster.id.desc())
-        .first()
-    )
-
-
 def _brr_bill_amount(brr):
     """Approved BRB total when present (actual reconciled bill), else BRR total."""
     brb = _approved_brb(brr.id)
@@ -272,11 +263,47 @@ def brr_request_balance(brr_id):
     return _brr_bill_amount(brr) - _sum_requested(_brr_filters(brr_id)) - _brr_adjusted(brr_id)
 
 
-def _brr_summary(brr, exclude_id=None):
-    bill      = _brr_bill_amount(brr)
-    adjusted  = _brr_adjusted(brr.id)
-    requested = _sum_requested(_brr_filters(brr.id), exclude_id) + adjusted
-    brb       = _linked_brb(brr.id)
+def _brr_figures(brr_ids, exclude_id=None):
+    """{brr id: {approved_brb, linked_brb, adjusted, requested, approved}} — the billing records
+    and amounts of many BRRs, each kind read once. Same rules as _approved_brb,
+    _brr_adjusted and _sum_requested; linked_brb = the latest non-Rejected one, shown to the user."""
+    from app.modules.finance.advance_adjustment.service import adjusted_on_brrs
+    ids = list(brr_ids)
+    zero = Decimal("0.00")
+    out = {i: {"approved_brb": None, "linked_brb": None, "adjusted": zero, "requested": zero, "approved": zero}
+           for i in ids}
+    for brb in (BrbMaster.query
+                .filter(BrbMaster.brr_id.in_(ids), BrbMaster.workflow_status.notin_(("Rejected", "Cancelled")))
+                .order_by(BrbMaster.id.desc())):
+        fig = out[brb.brr_id]
+        fig["linked_brb"] = fig["linked_brb"] or brb
+        if brb.workflow_status == "Approved":
+            fig["approved_brb"] = fig["approved_brb"] or brb
+
+    PR = PaymentRequestMaster
+    q = (db.session.query(PR.brr_id, PR.workflow_status, func.sum(PR.requested_amount))
+         .filter(PR.source_type == SRC_BRR, PR.brr_id.in_(ids),
+                 PR.workflow_status.notin_(("Rejected", "Cancelled"))))
+    if exclude_id:
+        q = q.filter(PR.id != exclude_id)
+    for brr_id, status, amount in q.group_by(PR.brr_id, PR.workflow_status):
+        out[brr_id]["requested"] += Decimal(str(amount or 0))
+        if status == "Approved":
+            out[brr_id]["approved"] += Decimal(str(amount or 0))
+    for fig in out.values():
+        fig["requested"], fig["approved"] = _q(fig["requested"]), _q(fig["approved"])
+    for brr_id, amount in adjusted_on_brrs(ids).items():
+        out[brr_id]["adjusted"] = amount
+    return out
+
+
+def _brr_summary(brr, exclude_id=None, figures=None):
+    """figures: this BRR's entry of _brr_figures, when a list has read them already."""
+    fig       = figures or _brr_figures([brr.id], exclude_id)[brr.id]
+    approved_brb, brb = fig["approved_brb"], fig["linked_brb"]
+    bill      = _q(approved_brb.total_amount if approved_brb else brr.total_amount)
+    adjusted  = fig["adjusted"]
+    requested = fig["requested"] + adjusted
     return {
         "sourceType":      SRC_BRR,
         "brrId":           brr.id,
@@ -295,10 +322,10 @@ def _brr_summary(brr, exclude_id=None):
         "brbStatus":       brb.workflow_status if brb else None,
         "brrTotalAmount":  _f(brr.total_amount),
         "billAmount":      float(bill),
-        "billSource":      "BRB" if _approved_brb(brr.id) else "BRR",
+        "billSource":      "BRB" if approved_brb else "BRR",
         "requestedAmount": float(requested),   # other active requests + advance adjusted
         "advanceAdjusted": float(adjusted),
-        "approvedAmount":  float(_sum_requested(_brr_filters(brr.id), exclude_id, status="Approved") + adjusted),
+        "approvedAmount":  float(fig["approved"] + adjusted),
         "balanceAmount":   float(bill - requested),
     }
 
@@ -666,8 +693,12 @@ def get_eligible_brrs(data):
             query = query.filter(BrrMaster.vendor_id == data.get("vendorId"))
 
         result = []
-        for brr in query.order_by(BrrMaster.id.desc()).all():
-            summary = _brr_summary(brr)
+        brrs = (query.options(selectinload(BrrMaster.vendor), selectinload(BrrMaster.order),
+                              selectinload(BrrMaster.pw_order))
+                .order_by(BrrMaster.id.desc()).all())
+        figures = _brr_figures([b.id for b in brrs])
+        for brr in brrs:
+            summary = _brr_summary(brr, figures=figures[brr.id])
             if summary["balanceAmount"] > 0:
                 result.append(summary)
 

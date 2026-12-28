@@ -12,12 +12,16 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
+from sqlalchemy.orm import selectinload
+
 from app.extensions import db
-from app.models.assetMgmt import AssetLedger, AssetLoan, AssetLoanIncident, AssetLoanLine, AssetPosition, AssetUnit
+from app.models.assetMgmt import (
+    AssetBatch, AssetLedger, AssetLoan, AssetLoanIncident, AssetLoanLine, AssetPosition, AssetUnit,
+)
 from app.models.user import User
 from app.response import res
 
-from .common import LOCK_INCIDENT_NO, AssetError, d, f, iso, next_no, parse_date, parse_qty, ts
+from .common import LOCK_INCIDENT_NO, AssetError, d, f, iso, next_no, parse_date, parse_qty, ts, usernames
 from .doc_flow import EDITABLE, Flow
 from .loans import lock_line, lock_loan, refresh_status, returnable
 from .positions import Slot, move, reverse_rows
@@ -183,7 +187,8 @@ def _username(user_id):
     return u.username if u else None
 
 
-def out(inc):
+def out(inc, names=None):
+    """names: {user id: username} when a list has read them already."""
     ll = inc.loan_line
     return {
         "id": inc.id, "uuid": inc.incident_uuid, "incidentNo": inc.incident_no, "loanId": inc.loan_id,
@@ -196,7 +201,7 @@ def out(inc):
         "batchNo": ll.batch.batch_no if ll and ll.batch else None,
         "unitId": inc.unit_id, "unitTag": inc.unit.unit_tag if inc.unit else None,
         "workflowStatus": inc.workflow_status, "status": inc.status, "currentLevel": inc.current_level,
-        "locked": bool(inc.locked), "createdBy": _username(inc.created_by),
+        "locked": bool(inc.locked), "createdBy": _username(inc.created_by) if names is None else names.get(inc.created_by),
         "createdTs": inc.created_at.isoformat() + "Z" if inc.created_at else None,
         "submittedAt": ts(inc.submitted_at), "finalApprovedAt": ts(inc.final_approved_at),
     }
@@ -222,4 +227,9 @@ def list_(args):
         q = q.filter(AssetLoanIncident.loan_id == int(args["loanId"]))
     if args.get("status"):
         q = q.filter(AssetLoanIncident.workflow_status.in_(args["status"].split(",")))
-    return res("Loan incidents", [out(r) for r in q.order_by(AssetLoanIncident.id.desc()).all()], 200)
+    line = selectinload(AssetLoanIncident.loan_line)
+    rows = (q.options(selectinload(AssetLoanIncident.loan), selectinload(AssetLoanIncident.unit),
+                      line.selectinload(AssetLoanLine.batch).selectinload(AssetBatch.asset))
+            .order_by(AssetLoanIncident.id.desc()).all())
+    names = usernames(r.created_by for r in rows)
+    return res("Loan incidents", [out(r, names) for r in rows], 200)

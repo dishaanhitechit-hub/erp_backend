@@ -26,6 +26,7 @@ from decimal import Decimal
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.models.bankCash import BankCash
@@ -607,6 +608,9 @@ def list_payouts(args):
         q = q.filter(BankPayout.bill_payment_id == int(args["billPaymentId"]))
     if str(args.get("needsAttention") or "").lower() in ("1", "true", "yes"):
         q = q.filter(BankPayout.needs_attention.is_(True))
+    # releaser: _username() then finds the user already loaded
+    q = q.options(selectinload(BankPayout.bill_payment), selectinload(BankPayout.debit_account),
+                  selectinload(BankPayout.vendor), selectinload(BankPayout.releaser))
     return [payout_payload(p) for p in q.order_by(BankPayout.id.desc()).limit(2000).all()]
 
 

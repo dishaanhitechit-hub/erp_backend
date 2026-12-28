@@ -110,6 +110,13 @@ def uid(user_id):
         raise AssetError("Invalid user", 401)
 
 
+def usernames(ids):
+    """{user id: username} for a list screen, read once."""
+    from app.models.user import User
+    ids = {i for i in ids if i}
+    return dict(db.session.query(User.id, User.username).filter(User.id.in_(ids)).all()) if ids else {}
+
+
 def next_no(model, col, prefix, lock_key, width=4):
     """PREFIX0001-style number, serialised with a transaction advisory lock."""
     db.session.execute(db.text(f"SELECT pg_advisory_xact_lock({lock_key})"))

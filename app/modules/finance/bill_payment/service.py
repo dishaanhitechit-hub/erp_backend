@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from sqlalchemy import func
 from app.extensions import db
 from datetime import datetime, date
@@ -1701,7 +1702,10 @@ def get_bill_payment_list(data):
                 )
             )
 
-        rows = query.order_by(BillPaymentReceiptMaster.id.desc()).all()
+        M = BillPaymentReceiptMaster
+        rows = (query.options(selectinload(M.payment_request), selectinload(M.journal_entry),
+                              selectinload(M.purchase_bill), selectinload(M.vendor), selectinload(M.creator))
+                .order_by(M.id.desc()).all())
 
         result = [
             {

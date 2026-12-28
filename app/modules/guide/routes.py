@@ -78,7 +78,7 @@ def feedback_summary():
         .all()
     )
     comments = (
-        db.session.query(GuideFeedback, User.name)
+        db.session.query(GuideFeedback, User.username)
         .outerjoin(User, User.id == GuideFeedback.user_id)
         .filter(GuideFeedback.comment.isnot(None))
         .order_by(GuideFeedback.id.desc())

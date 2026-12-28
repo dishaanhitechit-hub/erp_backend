@@ -4,6 +4,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from datetime import datetime
 from decimal import Decimal
@@ -406,7 +407,10 @@ def get_dc_list(data):
         if data.get("search"):
             query = query.filter(DcMaster.dc_no.ilike(f"%{data.get('search')}%"))
 
-        rows = query.order_by(DcMaster.id.desc()).all()
+        rows = (query.options(selectinload(DcMaster.from_project), selectinload(DcMaster.from_vendor),
+                              selectinload(DcMaster.order), selectinload(DcMaster.to_project),
+                              selectinload(DcMaster.transporter), selectinload(DcMaster.items))
+                .order_by(DcMaster.id.desc()).all())
 
         result = []
         for row in rows:

@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from datetime import datetime
 from collections import defaultdict
@@ -505,7 +506,8 @@ def get_grn_list(data):
                 GrnMaster.grn_no.ilike(f"%{data.get('search')}%")
             )
 
-        rows = query.order_by(GrnMaster.id.desc()).all()
+        rows = (query.options(selectinload(GrnMaster.order), selectinload(GrnMaster.vendor))
+                .order_by(GrnMaster.id.desc()).all())
 
         result = []
         for row in rows:

@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from datetime import datetime
 from decimal import Decimal
@@ -372,6 +373,16 @@ def update_tr(tr_id, data, user_id, files=None):
 # LIST
 # ══════════════════════════════════════════════════════════════════
 
+def _dispatched_by_tr(tr_ids):
+    """{(transit request id, order item id): qty} — _dispatched_qty_for_tr_item for many requests."""
+    return {(tr, item): Decimal(str(qty or 0)) for tr, item, qty in
+            db.session.query(DcMaster.transit_request_id, DcItem.order_item_id, func.sum(DcItem.issue_qty))
+            .join(DcMaster, DcMaster.id == DcItem.dc_id)
+            .filter(DcMaster.transit_request_id.in_(tr_ids),
+                    DcMaster.workflow_status.notin_(("Rejected", "Cancelled")))
+            .group_by(DcMaster.transit_request_id, DcItem.order_item_id)}
+
+
 def get_tr_list(data):
     try:
         project_code = data.get("projectCode")
@@ -390,7 +401,10 @@ def get_tr_list(data):
                 (TransitRequest.tr_no.ilike(s)) | (TransitRequest.purpose.ilike(s))
             )
 
-        rows = query.order_by(TransitRequest.id.desc()).all()
+        rows = (query.options(selectinload(TransitRequest.order), selectinload(TransitRequest.creator),
+                              selectinload(TransitRequest.items))
+                .order_by(TransitRequest.id.desc()).all())
+        dispatched = _dispatched_by_tr([r.id for r in rows])
 
         result = []
         for row in rows:
@@ -400,10 +414,10 @@ def get_tr_list(data):
                 creator_name = row.creator.username
 
             total_requested = sum(
-                float(i.requested_qty or 0) for i in row.items
+                Decimal(str(i.requested_qty or 0)) for i in row.items
             )
             total_dispatched = sum(
-                _dispatched_qty_for_tr_item(row.id, i.order_item_id)
+                dispatched.get((row.id, i.order_item_id), 0)
                 for i in row.items if i.order_item_id
             )
 

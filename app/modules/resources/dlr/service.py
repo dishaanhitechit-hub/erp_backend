@@ -4,6 +4,7 @@ from datetime import datetime
 
 from flask import g
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from app.response import res
 from app.models.dlrMaster import DlrMaster, DlrItem
@@ -76,15 +77,20 @@ def _generate_dlr_no():
     return f"DLR{next_num:04d}"
 
 
-def _serialize_item(item):
-    worker = (
-        ManpowerWorker.query.filter_by(man_id=item.man_id).first()
-        if item.man_id else None
-    )
+def _worker_ids(dlrs):
+    """{man_id: worker id} of every worker named in these DLRs."""
+    codes = {i.man_id for d in dlrs for i in d.items if i.man_id}
+    if not codes:
+        return {}
+    return dict(db.session.query(ManpowerWorker.man_id, ManpowerWorker.id)
+                .filter(ManpowerWorker.man_id.in_(codes)).all())
+
+
+def _serialize_item(item, worker_ids):
     return {
         "id": item.id,
         "slNo": item.sl_no,
-        "manId": worker.id if worker else None,
+        "manId": worker_ids.get(item.man_id),
         "manCode": item.man_id,
         "fullName": item.full_name,
         "category": item.category,
@@ -99,7 +105,9 @@ def _serialize_item(item):
     }
 
 
-def _serialize(d: DlrMaster):
+def _serialize(d: DlrMaster, worker_ids=None):
+    if worker_ids is None:
+        worker_ids = _worker_ids([d])
     return {
         "id": d.id,
         "dlrNo": d.dlr_no,
@@ -124,7 +132,7 @@ def _serialize(d: DlrMaster):
         "submittedAt": d.submitted_at.isoformat() if d.submitted_at else None,
         "finalApprovedAt": d.final_approved_at.isoformat() if d.final_approved_at else None,
         "rejectedAt": d.rejected_at.isoformat() if d.rejected_at else None,
-        "items": [_serialize_item(i) for i in d.items],
+        "items": [_serialize_item(i, worker_ids) for i in d.items],
     }
 
 
@@ -241,8 +249,11 @@ def get_dlr_list():
     query = DlrMaster.query
     if code:
         query = query.filter_by(project_code=code)
-    rows = query.order_by(DlrMaster.id.desc()).all()
-    return res("DLR list fetched", [_serialize(d) for d in rows], 200)
+    rows = (query.options(selectinload(DlrMaster.supplier), selectinload(DlrMaster.vendor),
+                          selectinload(DlrMaster.items))
+            .order_by(DlrMaster.id.desc()).all())
+    worker_ids = _worker_ids(rows)
+    return res("DLR list fetched", [_serialize(d, worker_ids) for d in rows], 200)
 
 
 # ── DETAILS ───────────────────────────────────────────────────────

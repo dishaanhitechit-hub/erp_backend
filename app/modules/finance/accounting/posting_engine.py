@@ -46,6 +46,14 @@ def active_posting(source_type, source_id, for_update=False):
     return q.first()
 
 
+def active_voucher_nos(source_type, source_ids):
+    """{source id: voucher no} of the active postings of many documents (see active_posting)."""
+    L = AccountingLedger
+    return dict(db.session.query(L.source_id, L.voucher_no).filter(
+        L.source_type == source_type, L.source_id.in_(list(source_ids)),
+        L.is_reversal.is_(False), L.is_reversed.is_(False)).order_by(L.id.desc()).all())
+
+
 def _already_posted(source_type, source_id):
     """Check if an active (not reversed) posting already exists."""
     return active_posting(source_type, source_id)

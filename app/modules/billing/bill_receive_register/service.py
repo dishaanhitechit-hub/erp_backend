@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from datetime import datetime
 import uuid as _uuid_lib
@@ -272,24 +273,22 @@ def get_brr_list(data):
         if data.get("search"):
             query = query.filter(BrrMaster.brr_no.ilike(f"%{data.get('search')}%"))
 
-        rows = query.order_by(BrrMaster.id.desc()).all()
+        rows = (query.options(selectinload(BrrMaster.vendor), selectinload(BrrMaster.order),
+                              selectinload(BrrMaster.pw_order))
+                .order_by(BrrMaster.id.desc()).all())
+
+        # 1 BRR → 1 BRB: the latest BRB (non-rejected preferred; fallback to latest rejected)
+        latest, latest_active = {}, {}
+        for b in (BrbMaster.query.options(selectinload(BrbMaster.items))
+                  .filter(BrbMaster.brr_id.in_([r.id for r in rows]))
+                  .order_by(BrbMaster.id.desc())):
+            latest.setdefault(b.brr_id, b)
+            if b.workflow_status is not None and b.workflow_status not in ("Rejected", "Cancelled"):
+                latest_active.setdefault(b.brr_id, b)
 
         result = []
         for row in rows:
-
-            # 1 BRR → 1 BRB: return the latest BRB (non-rejected preferred; fallback to latest rejected)
-            active_brb = (
-                BrbMaster.query
-                .filter(BrbMaster.brr_id == row.id, BrbMaster.workflow_status.notin_(("Rejected", "Cancelled")))
-                .order_by(BrbMaster.id.desc())
-                .first()
-            )
-            brb = active_brb or (
-                BrbMaster.query
-                .filter_by(brr_id=row.id)
-                .order_by(BrbMaster.id.desc())
-                .first()
-            )
+            brb = latest_active.get(row.id) or latest.get(row.id)
 
             brb_payload = {
                 "brbId":          brb.id,

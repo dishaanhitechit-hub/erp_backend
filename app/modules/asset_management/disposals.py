@@ -14,6 +14,8 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
+from sqlalchemy.orm import selectinload
+
 from app.extensions import db
 from app.models.asset import Asset
 from app.models.assetMgmt import AssetBatch, AssetDisposal, AssetDisposalLine, AssetLedger
@@ -21,7 +23,7 @@ from app.models.issueTracker import AppSetting
 from app.models.user import User
 from app.response import res
 
-from .common import LOCK_DISPOSAL_NO, AssetError, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts
+from .common import LOCK_DISPOSAL_NO, AssetError, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts, usernames
 from .doc_flow import EDITABLE, Flow
 from .held import allocate_held, get_asset
 from .positions import Slot, move, reverse_rows
@@ -290,10 +292,28 @@ def undo_disposal(record, user_id=None, remarks=None):
 
 # ── read ─────────────────────────────────────────────────────────────────────
 
-def out(x, full=True):
-    codes = {ln.asset_code for ln in x.lines}
-    names = {a.asset_code: a.asset_name for a in Asset.query.filter(Asset.asset_code.in_(codes)).all()} \
+def _asset_names(codes):
+    return dict(db.session.query(Asset.asset_code, Asset.asset_name).filter(Asset.asset_code.in_(codes)).all()) \
         if codes else {}
+
+
+def out_many(q, full=True):
+    """out() of every disposal of the query, with everything the rows share read once."""
+    line = selectinload(AssetDisposal.lines)
+    rows = q.options(selectinload(AssetDisposal.incident), line.selectinload(AssetDisposalLine.batch),
+                     line.selectinload(AssetDisposalLine.unit)).all()
+    shared = {"assets": _asset_names({ln.asset_code for x in rows for ln in x.lines}),
+              "users": usernames(x.created_by for x in rows), "vouchers": {}}
+    if full and rows:
+        from app.modules.finance.accounting.posting_engine import active_voucher_nos
+        shared["vouchers"] = active_voucher_nos(SOURCE_TYPE, [x.id for x in rows])
+    return [out(x, full, shared) for x in rows]
+
+
+def out(x, full=True, shared=None):
+    """shared: what out_many has read for the whole list."""
+    codes = {ln.asset_code for ln in x.lines}
+    names = shared["assets"] if shared else _asset_names(codes)
     est = sum((d(ln.qty) * d(ln.batch.unit_cost if ln.batch else 0) for ln in x.lines), Decimal(0))
     o = {
         "id": x.id, "uuid": x.disposal_uuid, "disposalNo": x.disposal_no, "projectCode": x.project_code,
@@ -305,7 +325,7 @@ def out(x, full=True):
         "assets": ", ".join(f"{k} {names.get(k) or ''}".strip() for k in sorted(codes)),
         "totalQty": f(sum((d(ln.qty) for ln in x.lines), Decimal(0))), "lineCount": len(x.lines),
         "workflowStatus": x.workflow_status, "status": x.status, "currentLevel": x.current_level,
-        "locked": bool(x.locked), "createdBy": _username(x.created_by),
+        "locked": bool(x.locked), "createdBy": shared["users"].get(x.created_by) if shared else _username(x.created_by),
         "createdTs": x.created_at.isoformat() + "Z" if x.created_at else None,
         "submittedAt": ts(x.submitted_at), "finalApprovedAt": ts(x.final_approved_at),
     }
@@ -321,9 +341,12 @@ def out(x, full=True):
                         else d(ln.qty) * d(ln.batch.unit_cost if ln.batch else 0)),
             "remarks": ln.remarks,
         } for ln in x.lines]
-        from app.modules.finance.accounting.posting_engine import active_posting
-        p = active_posting(SOURCE_TYPE, x.id)
-        o["voucherNo"] = p.voucher_no if p else None
+        if shared:
+            o["voucherNo"] = shared["vouchers"].get(x.id)
+        else:
+            from app.modules.finance.accounting.posting_engine import active_posting
+            p = active_posting(SOURCE_TYPE, x.id)
+            o["voucherNo"] = p.voucher_no if p else None
     return o
 
 
@@ -344,4 +367,4 @@ def list_(args):
         q = q.filter(AssetDisposal.project_code == args["projectCode"])
     if args.get("status"):
         q = q.filter(AssetDisposal.workflow_status.in_(args["status"].split(",")))
-    return res("Asset disposals", [out(x, full=False) for x in q.order_by(AssetDisposal.id.desc()).all()], 200)
+    return res("Asset disposals", out_many(q.order_by(AssetDisposal.id.desc()), full=False), 200)

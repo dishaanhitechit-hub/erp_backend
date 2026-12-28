@@ -3,10 +3,11 @@ from collections import defaultdict
 from decimal import Decimal
 
 from sqlalchemy import func, or_
+from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.models.asset import Asset
-from app.models.assetMgmt import AssetBatch, AssetLedger, AssetPosition, AssetUnit
+from app.models.assetMgmt import AssetBatch, AssetLedger, AssetOpeningRegistration, AssetPosition, AssetUnit
 from app.models.user import User
 from app.response import res
 
@@ -25,7 +26,8 @@ def _project_filter(col_owner, col_holder, project_code):
 def _asset_info(codes):
     if not codes:
         return {}
-    rows = Asset.query.filter(Asset.asset_code.in_(list(codes))).all()
+    rows = (Asset.query.options(selectinload(Asset.cc_code), selectinload(Asset.category), selectinload(Asset.unit))
+            .filter(Asset.asset_code.in_(list(codes))).all())
     return {a.asset_code: a for a in rows}
 
 
@@ -108,7 +110,7 @@ def register(args):
     return res("Asset register", out, 200)
 
 
-def _batch_row(b, p=None, pos=None, tagged=None):
+def _batch_row(b, p=None, pos=None, tagged=None, openings=None):
     grn = b.grn
     order = b.order
     out = {
@@ -124,8 +126,7 @@ def _batch_row(b, p=None, pos=None, tagged=None):
         "createdTs": b.created_at.isoformat() + "Z" if b.created_at else None,
     }
     if b.source_type == "OPENING":
-        from app.models.assetMgmt import AssetOpeningRegistration
-        reg = AssetOpeningRegistration.query.get(b.source_id)
+        reg = AssetOpeningRegistration.query.get(b.source_id) if openings is None else openings.get(b.source_id)
         out["sourceNo"], out["sourceUuid"] = (reg.reg_no, reg.reg_uuid) if reg else (None, None)
     else:
         out["sourceNo"], out["sourceUuid"] = out["grnNo"], out["grnUuid"]
@@ -152,7 +153,10 @@ def batches(args):
         q = q.filter(AssetBatch.asset_code == args["assetCode"])
     if args.get("includeReversed") not in ("1", "true"):
         q = q.filter(AssetBatch.is_reversed.is_(False))
-    rows = q.order_by(AssetBatch.receipt_date.desc(), AssetBatch.id.desc()).all()
+    rows = (q.options(selectinload(AssetBatch.grn), selectinload(AssetBatch.order), selectinload(AssetBatch.vendor))
+            .order_by(AssetBatch.receipt_date.desc(), AssetBatch.id.desc()).all())
+    openings = {r.id: r for r in AssetOpeningRegistration.query.filter(
+        AssetOpeningRegistration.id.in_({b.source_id for b in rows if b.source_type == "OPENING"}))}
     ids = [b.id for b in rows]
     pos = defaultdict(list)
     for x in AssetPosition.query.filter(AssetPosition.batch_id.in_(ids or [-1]), AssetPosition.qty > 0).all():
@@ -166,7 +170,7 @@ def batches(args):
     info = _asset_info({b.asset_code for b in rows})
     out = []
     for b in rows:
-        r = _batch_row(b, p, pos[b.id], tagged)
+        r = _batch_row(b, p, pos[b.id], tagged, openings)
         r["untagged"] = untagged.get(b.id, 0)
         r.update({k: v for k, v in _asset_dict(info.get(b.asset_code)).items() if k != "assetCode"})
         out.append(r)

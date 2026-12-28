@@ -139,57 +139,71 @@ def delete_holiday(hid):
 
 # ─── balances ────────────────────────────────────────────────────
 
-def ensure_quota(emp, year):
+def ensure_quotas(emps, year):
     """Credit each yearly quota once per employee per year (part year for joiners)."""
-    if not emp:
-        return
-    done = {r[0] for r in db.session.query(HrLeaveLedger.leave_type_id)
-            .filter_by(employee_id=emp.id, year=year, entry_type="Quota").all()}
+    done = set(db.session.query(HrLeaveLedger.employee_id, HrLeaveLedger.leave_type_id)
+               .filter(HrLeaveLedger.employee_id.in_([e.id for e in emps]), HrLeaveLedger.year == year,
+                       HrLeaveLedger.entry_type == "Quota").all())
+    quotas = [(t.id, float(t.annual_quota or 0)) for t in active_types()]
     added = False
-    for t in active_types():
-        q = float(t.annual_quota or 0)
-        if q <= 0 or t.id in done:
-            continue
+    for emp in emps:
         doj = emp.date_of_joining
         if doj and doj.year > year:
             continue
-        months = 12
-        if doj and doj.year == year:
-            months = 12 - doj.month + 1
-        days = round(q * months / 12 * 2) / 2      # nearest half day
-        if days <= 0:
-            continue
-        db.session.add(HrLeaveLedger(employee_id=emp.id, leave_type_id=t.id, year=year, entry_type="Quota",
-                                     days=days, entry_date=date(year, 1, 1) if months == 12 else doj,
-                                     remarks=f"Yearly quota {year}" + ("" if months == 12 else f" ({months} months)")))
-        added = True
+        months = 12 - doj.month + 1 if doj and doj.year == year else 12
+        for type_id, q in quotas:
+            if q <= 0 or (emp.id, type_id) in done:
+                continue
+            days = round(q * months / 12 * 2) / 2      # nearest half day
+            if days <= 0:
+                continue
+            db.session.add(HrLeaveLedger(employee_id=emp.id, leave_type_id=type_id, year=year, entry_type="Quota",
+                                         days=days, entry_date=date(year, 1, 1) if months == 12 else doj,
+                                         remarks=f"Yearly quota {year}" + ("" if months == 12 else f" ({months} months)")))
+            added = True
     if added:
         db.session.commit()
 
 
 def balances(emp, year):
-    ensure_quota(emp, year)
-    out = []
-    for t in active_types():
-        q = db.session.query(HrLeaveLedger.entry_type, func.sum(HrLeaveLedger.days)).filter(
-            HrLeaveLedger.employee_id == emp.id, HrLeaveLedger.leave_type_id == t.id)
-        q = q.filter(HrLeaveLedger.year <= year) if t.carry_forward else q.filter(HrLeaveLedger.year == year)
-        sums = {k: float(v or 0) for k, v in q.group_by(HrLeaveLedger.entry_type).all()}
-        credited = sum(v for k, v in sums.items() if k in ("Opening", "Quota", "Comp-off", "Adjustment"))
-        balance = round(sum(sums.values()), 2)
-        pending = float(db.session.query(func.coalesce(func.sum(HrLeaveRequest.days), 0)).filter(
-            HrLeaveRequest.employee_id == emp.id, HrLeaveRequest.leave_type_id == t.id,
-            HrLeaveRequest.status == "Pending").scalar() or 0)
-        out.append({
-            **t.to_dict(),
-            "credited": round(credited, 2),
-            "comp_off": round(sums.get("Comp-off", 0), 2),
-            "taken": round(-sums.get("Taken", 0) - sums.get("Reversal", 0), 2),
-            "balance": balance,
-            "pending": round(pending, 2),
-            "available": round(balance - pending, 2),
-        })
-    return out
+    ensure_quotas([emp], year)
+    return _balances_of([emp.id], year, active_types())[emp.id]
+
+
+def _balances_of(emp_ids, year, types):
+    """{employee id: [balance of each leave type]}. Quotas must be credited first (ensure_quotas)."""
+    carry = {t.id for t in types if t.carry_forward}
+    sums = {}                       # (employee, leave type) -> {entry type: days}
+    L = HrLeaveLedger
+    for emp_id, type_id, yr, entry, days in (
+            db.session.query(L.employee_id, L.leave_type_id, L.year, L.entry_type, func.sum(L.days))
+            .filter(L.employee_id.in_(emp_ids), L.year <= year)
+            .group_by(L.employee_id, L.leave_type_id, L.year, L.entry_type)):
+        if yr == year or type_id in carry:
+            mine = sums.setdefault((emp_id, type_id), {})
+            mine[entry] = mine.get(entry, 0) + (days or 0)
+    R = HrLeaveRequest
+    waiting = {(e, t): float(days or 0) for e, t, days in
+               db.session.query(R.employee_id, R.leave_type_id, func.sum(R.days))
+               .filter(R.employee_id.in_(emp_ids), R.status == "Pending")
+               .group_by(R.employee_id, R.leave_type_id)}
+    base = [(t.id, t.to_dict()) for t in types]
+    return {e: [_balance_row(d, {k: float(v) for k, v in sums.get((e, tid), {}).items()}, waiting.get((e, tid), 0.0))
+                for tid, d in base] for e in emp_ids}
+
+
+def _balance_row(leave_type, sums, pending):
+    credited = sum(v for k, v in sums.items() if k in ("Opening", "Quota", "Comp-off", "Adjustment"))
+    balance = round(sum(sums.values()), 2)
+    return {
+        **leave_type,
+        "credited": round(credited, 2),
+        "comp_off": round(sums.get("Comp-off", 0), 2),
+        "taken": round(-sums.get("Taken", 0) - sums.get("Reversal", 0), 2),
+        "balance": balance,
+        "pending": round(pending, 2),
+        "available": round(balance - pending, 2),
+    }
 
 
 def all_balances(args):
@@ -199,12 +213,13 @@ def all_balances(args):
     q = Employee.query.filter(Employee.employee_status != "Inactive")
     if args.get("department"):
         q = q.filter(Employee.department == args["department"])
+    q = q.order_by(Employee.full_name)
+    ensure_quotas(q.all(), year)
+    emps = q.all()                  # again: crediting quotas commits, which drops what was loaded
     types = active_types()
-    rows = []
-    for e in q.order_by(Employee.full_name).all():
-        b = {x["id"]: x for x in balances(e, year)}
-        rows.append({**emp_brief(e), "balances": {str(t.id): {"balance": b[t.id]["balance"], "pending": b[t.id]["pending"],
-                                                              "taken": b[t.id]["taken"]} for t in types}})
+    found = _balances_of([e.id for e in emps], year, types)
+    rows = [{**emp_brief(e), "balances": {str(b["id"]): {"balance": b["balance"], "pending": b["pending"],
+                                                         "taken": b["taken"]} for b in found[e.id]}} for e in emps]
     return res("ok", {"types": [t.to_dict() for t in types], "rows": rows, "year": year})
 
 
