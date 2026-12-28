@@ -7,6 +7,7 @@ from flask import Blueprint, request
 from flask_jwt_extended import jwt_required
 
 from . import attendance_service as att
+from . import device_service as dev
 from . import leave_service as lv
 from . import statutory_service as st
 
@@ -207,6 +208,36 @@ def att_setup():
 @jwt_required()
 def att_setup_save(emp_id):
     return att.save_setup(emp_id, _body())
+
+
+@attendance_bp.route("/phones", methods=["GET"])
+@jwt_required()
+def att_phones():
+    return dev.list_phones()
+
+
+@attendance_bp.route("/phones/request", methods=["POST"])
+@jwt_required()
+def att_phone_request():
+    return dev.request_change(_body())
+
+
+@attendance_bp.route("/phones/<int:rid>/decide", methods=["POST"])
+@jwt_required()
+def att_phone_decide(rid):
+    return dev.decide(rid, _body())
+
+
+@attendance_bp.route("/phones/<int:rid>/remove", methods=["POST"])
+@jwt_required()
+def att_phone_remove(rid):
+    return dev.remove(rid, _body())
+
+
+@attendance_bp.route("/rules", methods=["PUT"])
+@jwt_required()
+def att_rules():
+    return dev.save_rules(_body())
 
 
 # ─── statutory ───────────────────────────────────────────────────

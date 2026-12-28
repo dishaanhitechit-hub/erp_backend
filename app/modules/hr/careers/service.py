@@ -16,6 +16,7 @@ from app.extensions import db
 from app.models.recruitment import Candidate, CandidateStageHistory, JobOpening, today_ist
 from app.modules.hr.recruitment.cv_reader import MAX_CV_BYTES, CvError, check_file
 from app.modules.hr.recruitment.service import _mobile_key, fill_from_cv, find_duplicates
+from app.modules.hr.timeoff.common import page_editors
 from app.response import res
 from app.utils.background import run_in_background
 from app.utils.runtime_store import hit_rate
@@ -207,27 +208,4 @@ def after_apply(candidate_id, data, filename):
 
 
 def recruitment_editors():
-    """Active users holding recruitment.EDIT in any project: through their designation or
-    given to them alone (the same two sources as get_user_permissions)."""
-    from app.models.feature_page import FeaturePage
-    from app.models.permission_action import PermissionAction
-    from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
-    from app.models.project_role import ProjectUserRole
-    from app.models.project_user_permission import ProjectUserPermission as UserPerm
-    from app.models.user import User
-
-    roles = (db.session.query(ProjectUserRole.user_id)
-             .join(User, User.id == ProjectUserRole.user_id).filter(User.is_active.isnot(False)))
-    by_designation = roles.join(
-        DesigPerm, (DesigPerm.project_id == ProjectUserRole.project_id)
-        & (DesigPerm.designation_id == ProjectUserRole.designation_id)
-        & (DesigPerm.team_id == ProjectUserRole.team_id))
-    by_user = roles.join(UserPerm, UserPerm.project_user_role_id == ProjectUserRole.id)
-    out = set()
-    for q, perm in ((by_designation, DesigPerm), (by_user, UserPerm)):
-        out |= {u for (u,) in (
-            q.join(FeaturePage, FeaturePage.id == perm.page_id)
-            .join(PermissionAction, PermissionAction.id == perm.action_id)
-            .filter(FeaturePage.page_code == "recruitment", PermissionAction.action_name == "EDIT",
-                    perm.allowed.is_(True)))}
-    return sorted(out)
+    return page_editors("recruitment")

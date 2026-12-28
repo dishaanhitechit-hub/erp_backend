@@ -79,6 +79,33 @@ def emp_brief(e):
     }
 
 
+def page_editors(page):
+    """Active users holding <page>.EDIT in any project: through their designation or
+    given to them alone (the same two sources as get_user_permissions)."""
+    from app.models.feature_page import FeaturePage
+    from app.models.permission_action import PermissionAction
+    from app.models.project_designation_permission import ProjectDesignationPermission as DesigPerm
+    from app.models.project_role import ProjectUserRole
+    from app.models.project_user_permission import ProjectUserPermission as UserPerm
+    from app.models.user import User
+
+    roles = (db.session.query(ProjectUserRole.user_id)
+             .join(User, User.id == ProjectUserRole.user_id).filter(User.is_active.isnot(False)))
+    by_designation = roles.join(
+        DesigPerm, (DesigPerm.project_id == ProjectUserRole.project_id)
+        & (DesigPerm.designation_id == ProjectUserRole.designation_id)
+        & (DesigPerm.team_id == ProjectUserRole.team_id))
+    by_user = roles.join(UserPerm, UserPerm.project_user_role_id == ProjectUserRole.id)
+    out = set()
+    for q, perm in ((by_designation, DesigPerm), (by_user, UserPerm)):
+        out |= {u for (u,) in (
+            q.join(FeaturePage, FeaturePage.id == perm.page_id)
+            .join(PermissionAction, PermissionAction.id == perm.action_id)
+            .filter(FeaturePage.page_code == page, PermissionAction.action_name == "EDIT",
+                    perm.allowed.is_(True)))}
+    return sorted(out)
+
+
 # ─── settings ────────────────────────────────────────────────────
 
 def _merge(base, over):

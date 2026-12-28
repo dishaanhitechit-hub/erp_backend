@@ -123,7 +123,14 @@ COMPANY_WIDE = {
     "/finance/accounting/fix-gst-lines":      ("accounting_posting_status",),
 }
 
-_SORTED_PREFIXES = sorted([*RULES, *COMPANY_WIDE], key=len, reverse=True)
+# POSTs that only read a file and save nothing. The id in their URL is not a record of the
+# module (here a supplier's), so it must not be looked up as one: EDIT on the page in any of
+# the user's projects is enough.
+READ_ONLY = {
+    "/resource/dlr/labour-sheet-match": ("dlr",),
+}
+
+_SORTED_PREFIXES = sorted([*RULES, *COMPANY_WIDE, *READ_ONLY], key=len, reverse=True)
 _model_cache = {}
 
 
@@ -196,13 +203,13 @@ def _user_has_edit(project_code, user_id, page_codes):
     return any(perms.get(f"{pc}.EDIT") for pc in page_codes)
 
 
-def _may_act_company_wide(user_id, page_codes):
+def _may_act_company_wide(user_id, page_codes, any_project=False):
     """EDIT on the page in the project the user is working in (any of theirs when the token names
-    none), or an admin."""
+    none, or with any_project), or an admin."""
     from app.middleware.role_middleware import role_of
     from app.models.project_role import ProjectUserRole
     from app.modules.setting.permission_service import get_user_permissions
-    current = get_jwt().get("projectId")
+    current = None if any_project else get_jwt().get("projectId")
     projects = [current] if current else [
         pid for (pid,) in ProjectUserRole.query.with_entities(ProjectUserRole.project_id)
         .filter_by(user_id=user_id).distinct()]
@@ -255,6 +262,11 @@ def register_project_guard(app):
         user_id = int(get_jwt_identity())
         if prefix in COMPANY_WIDE:
             if _is_preview(prefix) or _may_act_company_wide(user_id, COMPANY_WIDE[prefix]):
+                return None
+            return res("You need edit permission for this page to do this", [], 403)
+
+        if prefix in READ_ONLY:
+            if _may_act_company_wide(user_id, READ_ONLY[prefix], any_project=True):
                 return None
             return res("You need edit permission for this page to do this", [], 403)
 

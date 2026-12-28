@@ -3,6 +3,9 @@ and comp-off (leave credit) for working on a weekly off or a holiday."""
 import calendar
 from datetime import date, datetime, time, timedelta
 
+from sqlalchemy.exc import IntegrityError
+
+from app.cloudinary_uploader import delete_file_from_storage
 from app.extensions import db
 from app.models.employee import Employee
 from app.models.hr_time import (
@@ -11,6 +14,7 @@ from app.models.hr_time import (
 from app.models.user import User
 from app.response import res
 
+from . import device_service as dev
 from .common import (
     day_type, distance_m, emp_brief, employee_of_user, get_settings, holidays_between, is_hr, notify, perm,
     to_date, tracking_from, uid, user_of_employee,
@@ -165,6 +169,7 @@ def my_attendance(args):
         "sites": [x.to_dict() for x in sites_for(me)],
         "days": days,
         "summary": summary,
+        **dev.my_phone(me.id),
     })
     return res("ok", out)
 
@@ -184,6 +189,12 @@ def mark(data):
         return res("Location not received. Allow location access in the browser and try again.", [], 400)
     acc = int(float(data.get("accuracy") or 0))
     s = get_settings()
+    phone = None
+    if s["attendance"]["device_lock"]:
+        phone, refused = dev.check_phone(me, data)
+        if refused:
+            db.session.commit()              # keeps a phone freed from somebody who left
+            return refused
 
     sites = sites_for(me)
     site, dist = None, None
@@ -203,12 +214,18 @@ def mark(data):
     if action == "in":
         if a and a.check_in_at:
             return res(f"Already checked in at {a.check_in_at:%I:%M %p}", a.to_dict(), 409)
+        selfie, problem = dev.save_selfie(data.get("selfie"), s["attendance"]["selfie"])
+        if problem:
+            return res(problem, {"selfie_required": True}, 400)
         if not a:
             a = HrAttendance(employee_id=me.id, att_date=today, day_type=day_type(today, s), status="Present", source="GPS")
             db.session.add(a)
         a.check_in_at, a.check_in_lat, a.check_in_lng, a.check_in_accuracy = now, lat, lng, acc
         a.check_in_site_id, a.check_in_distance_m = (site.id if site else None), dist
-        db.session.commit()
+        a.check_in_selfie = selfie
+        refused = _commit(phone, now, selfie)
+        if refused:
+            return refused
         msg = f"Checked in at {now:%I:%M %p}" + (f" — {site.name}" if site else "")
         if a.day_type != "Working":
             msg += f". Today is a {'weekly off' if a.day_type == 'Sunday' else 'holiday'}: check out when you finish to claim comp-off."
@@ -218,10 +235,16 @@ def mark(data):
         return res("Check in first", [], 400)
     if a.check_out_at:
         return res(f"Already checked out at {a.check_out_at:%I:%M %p}", a.to_dict(), 409)
+    selfie, problem = dev.save_selfie(data.get("selfie"), s["attendance"]["selfie"])
+    if problem:
+        return res(problem, {"selfie_required": True}, 400)
     a.check_out_at, a.check_out_lat, a.check_out_lng, a.check_out_accuracy = now, lat, lng, acc
     a.check_out_site_id, a.check_out_distance_m = (site.id if site else None), dist
+    a.check_out_selfie = selfie
     credit = _apply_hours(a, s)
-    db.session.commit()
+    refused = _commit(phone, now, selfie)
+    if refused:
+        return refused
     msg = f"Checked out at {now:%I:%M %p} — {float(a.work_hours or 0):g} hours"
     if credit:
         if a.comp_off_status == "Pending":
@@ -230,6 +253,21 @@ def mark(data):
         else:
             msg += f". {credit:g} day(s) added to your leave."
     return res(msg, a.to_dict())
+
+
+def _commit(phone, now, selfie):
+    """Save the attendance together with the phone it came from. Two people registering one phone, or
+    one person two phones, at the same moment: the database lets only the first through."""
+    if phone:
+        phone.last_used_at = now
+        db.session.add(phone)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        delete_file_from_storage(selfie)
+        return res("Attendance was not saved. Please try again.", [], 409)
+    return None
 
 
 def _ask_comp_off(a):
@@ -288,7 +326,9 @@ def register(args):
                                 "in": a.check_in_at.strftime("%H:%M") if a and a.check_in_at else None,
                                 "out": a.check_out_at.strftime("%H:%M") if a and a.check_out_at else None,
                                 "hours": float(a.work_hours) if a and a.work_hours is not None else None,
-                                "src": a.source if a else None, "remarks": a.remarks if a else None}
+                                "src": a.source if a else None, "remarks": a.remarks if a else None,
+                                "in_selfie": a.check_in_selfie if a else None,
+                                "out_selfie": a.check_out_selfie if a else None}
         rows.append({**emp_brief(e), "cells": cells, "totals": tot})
     return res("ok", {"month": start.strftime("%Y-%m"), "dates": dates, "rows": rows, "can_manage": is_hr(PAGE),
                       "tracking_from": str(track)})

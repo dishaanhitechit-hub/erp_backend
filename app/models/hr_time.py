@@ -12,6 +12,7 @@ from app.utils.date_utils import created_ts_db
 
 HOLIDAY_TYPES = ["National", "Festival", "Company", "Optional"]
 LEDGER_TYPES = ["Opening", "Quota", "Comp-off", "Taken", "Adjustment", "Reversal"]
+SELFIE_RULES = ["off", "optional", "required"]
 REQUEST_STATUSES = ["Pending", "Approved", "Rejected", "Cancelled"]
 DAY_STATUSES = ["Present", "Half Day", "Absent", "On Leave", "Holiday", "Week Off"]
 
@@ -34,6 +35,8 @@ DEFAULT_SETTINGS = {
         "half_day_hours": 4,
         "allow_outside_if_no_site": False,   # employee with no site mapped and no site at all
         "tracking_from": None,               # absences count from this date (default: first attendance marked)
+        "device_lock": True,                 # only from the Edox Flow app, one phone per employee (HR approves a change)
+        "selfie": "optional",                # off / optional / required at check-in and check-out
     },
 }
 
@@ -261,12 +264,15 @@ class HrAttendance(db.Model):
     check_in_site_id = db.Column(db.Integer, db.ForeignKey("hr_attendance_sites.id"))
     check_in_distance_m = db.Column(db.Integer)
 
+    check_in_selfie = db.Column(db.Text)
+
     check_out_at = db.Column(db.DateTime)
     check_out_lat = db.Column(db.Numeric(10, 7))
     check_out_lng = db.Column(db.Numeric(10, 7))
     check_out_accuracy = db.Column(db.Integer)
     check_out_site_id = db.Column(db.Integer, db.ForeignKey("hr_attendance_sites.id"))
     check_out_distance_m = db.Column(db.Integer)
+    check_out_selfie = db.Column(db.Text)
 
     work_hours = db.Column(db.Numeric(5, 2))
     source = db.Column(db.String(10), default="GPS")           # GPS / HR
@@ -307,11 +313,13 @@ class HrAttendance(db.Model):
             "check_in_distance_m": self.check_in_distance_m,
             "check_in_lat": _f(self.check_in_lat),
             "check_in_lng": _f(self.check_in_lng),
+            "check_in_selfie": self.check_in_selfie,
             "check_out_at": self.check_out_at.isoformat() if self.check_out_at else None,
             "check_out_site": self.check_out_site.name if self.check_out_site else None,
             "check_out_distance_m": self.check_out_distance_m,
             "check_out_lat": _f(self.check_out_lat),
             "check_out_lng": _f(self.check_out_lng),
+            "check_out_selfie": self.check_out_selfie,
             "work_hours": _f(self.work_hours),
             "source": self.source,
             "remarks": self.remarks,
@@ -319,6 +327,52 @@ class HrAttendance(db.Model):
             "comp_off_days": _f(self.comp_off_days),
             "comp_off_leave": self.comp_off_leave_type.name if self.comp_off_leave_type else None,
             "comp_off_remarks": self.comp_off_remarks,
+            "createdTs": created_ts_db(self.created_at),
+        }
+
+
+class HrAttendanceDevice(db.Model):
+    """The phone an employee marks attendance from, and their requests to change it.
+
+    One Active row per employee and per phone (the database enforces both), so a phone stays with its
+    employee when the app is deleted, or when somebody else logs in on it."""
+    __tablename__ = "hr_attendance_devices"
+
+    id = db.Column(db.Integer, primary_key=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey("employees.id", ondelete="CASCADE"), nullable=False, index=True)
+    device_hash = db.Column(db.String(64), nullable=False, index=True)   # sha256 of the phone's own id
+    model = db.Column(db.String(120))
+    status = db.Column(db.String(20), nullable=False)          # Active / Pending / Rejected / Removed
+    reason = db.Column(db.Text)                                # why the employee asks for a change
+    remarks = db.Column(db.Text)
+    decided_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    decided_at = db.Column(db.DateTime)
+    last_used_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
+    employee = db.relationship("Employee")
+    decider = db.relationship("User")
+
+    __table_args__ = (
+        db.Index("uq_hr_att_device_phone", "device_hash", unique=True, postgresql_where=db.text("status = 'Active'")),
+        db.Index("uq_hr_att_device_employee", "employee_id", unique=True, postgresql_where=db.text("status = 'Active'")),
+        db.Index("uq_hr_att_device_pending", "employee_id", unique=True, postgresql_where=db.text("status = 'Pending'")),
+    )
+
+    def to_dict(self):
+        e = self.employee
+        return {
+            "id": self.id,
+            "employee_id": self.employee_id,
+            "employee_name": e.full_name if e else None,
+            "emp_code": e.emp_code if e else None,
+            "model": self.model,
+            "status": self.status,
+            "reason": self.reason,
+            "remarks": self.remarks,
+            "decided_by": self.decider.username if self.decider else None,
+            "decided_at": self.decided_at.isoformat() if self.decided_at else None,
+            "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
             "createdTs": created_ts_db(self.created_at),
         }
 
