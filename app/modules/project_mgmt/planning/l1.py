@@ -173,7 +173,9 @@ def list_l1(args):
         q = q.filter(db.or_(PlanL1Schedule.l1_no.ilike(t), PlanL1Schedule.title.ilike(t),
                             PlanL1Schedule.sale_order_no.ilike(t), PlanL1Schedule.sale_order_title.ilike(t)))
     out = []
-    for doc in q.order_by(PlanL1Schedule.id.desc()).all():
+    docs = q.order_by(PlanL1Schedule.id.desc()).all()
+    c.read_usernames(docs)
+    for doc in docs:
         starts = [a.planned_start for a in doc.activities if a.planned_start]
         ends = [a.planned_finish for a in doc.activities if a.planned_finish]
         out.append({

@@ -77,9 +77,9 @@ def _generate_dlr_no():
     return f"DLR{next_num:04d}"
 
 
-def _worker_ids(dlrs):
-    """{man_id: worker id} of every worker named in these DLRs."""
-    codes = {i.man_id for d in dlrs for i in d.items if i.man_id}
+def _worker_ids(d):
+    """{man_id: worker id} of the workers named in a DLR."""
+    codes = {i.man_id for i in d.items if i.man_id}
     if not codes:
         return {}
     return dict(db.session.query(ManpowerWorker.man_id, ManpowerWorker.id)
@@ -105,9 +105,16 @@ def _serialize_item(item, worker_ids):
     }
 
 
-def _serialize(d: DlrMaster, worker_ids=None):
-    if worker_ids is None:
-        worker_ids = _worker_ids([d])
+def _serialize(d: DlrMaster):
+    worker_ids = _worker_ids(d)
+    return {
+        **_header(d),
+        "items": [_serialize_item(i, worker_ids) for i in d.items],
+    }
+
+
+def _header(d: DlrMaster):
+    """A DLR without its worker lines: what the list shows."""
     return {
         "id": d.id,
         "dlrNo": d.dlr_no,
@@ -132,7 +139,6 @@ def _serialize(d: DlrMaster, worker_ids=None):
         "submittedAt": d.submitted_at.isoformat() if d.submitted_at else None,
         "finalApprovedAt": d.final_approved_at.isoformat() if d.final_approved_at else None,
         "rejectedAt": d.rejected_at.isoformat() if d.rejected_at else None,
-        "items": [_serialize_item(i, worker_ids) for i in d.items],
     }
 
 
@@ -249,11 +255,9 @@ def get_dlr_list():
     query = DlrMaster.query
     if code:
         query = query.filter_by(project_code=code)
-    rows = (query.options(selectinload(DlrMaster.supplier), selectinload(DlrMaster.vendor),
-                          selectinload(DlrMaster.items))
+    rows = (query.options(selectinload(DlrMaster.supplier), selectinload(DlrMaster.vendor))
             .order_by(DlrMaster.id.desc()).all())
-    worker_ids = _worker_ids(rows)
-    return res("DLR list fetched", [_serialize(d, worker_ids) for d in rows], 200)
+    return res("DLR list fetched", [_header(d) for d in rows], 200)
 
 
 # ── DETAILS ───────────────────────────────────────────────────────
@@ -758,15 +762,12 @@ def get_dlr_report(request):
     query = query.order_by(DlrMaster.dlr_date.asc(), DlrMaster.id.asc(), DlrItem.sl_no.asc())
     rows = query.all()
 
-    # cache worker rates to avoid N+1 queries
-    rate_cache = {}
+    man_ids = {item.man_id for _, item in rows if item.man_id}
+    rates = dict(db.session.query(ManpowerWorker.man_id, ManpowerWorker.rate_per_manday)
+                 .filter(ManpowerWorker.man_id.in_(man_ids)).all()) if man_ids else {}
     result = []
     for master, item in rows:
-        man_id = item.man_id
-        if man_id and man_id not in rate_cache:
-            worker = ManpowerWorker.query.filter_by(man_id=man_id).first()
-            rate_cache[man_id] = float(worker.rate_per_manday or 0) if worker else 0.0
-        rate = rate_cache.get(man_id, 0.0)
+        rate = float(rates.get(item.man_id) or 0)
 
         result.append({
             "dlrNo": master.dlr_no,

@@ -7,7 +7,7 @@ from app.models.asset import Asset
 from app.models.assetMgmt import AssetLedger, AssetLoan, AssetLoanIncident, AssetLoanReturn, AssetReceipt, AssetUnit
 from app.response import res
 
-from .common import AssetError, d, f, iso, parse_date, ts
+from .common import AssetError, asset_names, d, f, iso, parse_date, ts
 from .loans import free_positions, in_flight, outstanding, pending_transit, receipt_out
 from .positions import slot
 
@@ -65,9 +65,10 @@ def _overdue(loan):
                 and loan.status in ("IN_TRANSIT", "OPEN", "PARTIALLY_RETURNED"))
 
 
-def _loan_out(loan, project=None):
+def _loan_out(loan, project=None, names=None):
+    """names: {asset code: name} when a list has read them for all its rows."""
     codes = sorted({x.asset_code for x in loan.lines if x.asset_code})
-    names = {a.asset_code: a.asset_name for a in Asset.query.filter(Asset.asset_code.in_(codes)).all()} if codes else {}
+    names = asset_names(codes) if names is None else names
     item_labels = sorted({f"{x.item_code} {x.item.item_name if x.item else ''}".strip()
                           for x in loan.lines if x.is_item})
     return {
@@ -97,7 +98,9 @@ def loans(args):
             q = q.filter(db.or_(AssetLoan.lender_project_code == p, AssetLoan.borrower_project_code == p))
     if args.get("status"):
         q = q.filter(AssetLoan.status.in_(args["status"].split(",")))
-    rows = [_loan_out(x, p) for x in q.order_by(AssetLoan.id.desc()).all()]
+    found = q.order_by(AssetLoan.id.desc()).all()
+    names = asset_names(ln.asset_code for x in found for ln in x.lines)
+    rows = [_loan_out(x, p, names) for x in found]
     if args.get("overdue") in ("1", "true"):
         rows = [r for r in rows if r["overdue"]]
     return res("Loans", rows, 200)

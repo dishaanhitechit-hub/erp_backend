@@ -170,12 +170,14 @@ def list_monthly(args):
         q = q.filter(PlanMonthlyPlan.is_current.is_(True))
     if args.get("month"):
         q = q.filter(PlanMonthlyPlan.plan_month == c.parse_month(args["month"]))
+    docs = q.order_by(PlanMonthlyPlan.plan_month.desc(), PlanMonthlyPlan.id.desc()).all()
+    c.read_usernames(docs)
     out = [{
         "id": doc.id, "monthlyNo": doc.monthly_no, "month": doc.plan_month.strftime("%Y-%m"),
         "monthLabel": doc.plan_month.strftime("%b %Y"), "revisionNo": doc.revision_no or 0,
         "itemCount": len(doc.items), "workflowStatus": doc.workflow_status, "isCurrent": bool(doc.is_current),
         "status": doc.status, "createdBy": c.username(doc.created_by), "createdTs": created_ts(doc.created_at),
-    } for doc in q.order_by(PlanMonthlyPlan.plan_month.desc(), PlanMonthlyPlan.id.desc()).all()]
+    } for doc in docs]
     return res("Monthly plans", out, 200)
 
 

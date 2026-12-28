@@ -17,13 +17,12 @@ from decimal import Decimal
 from sqlalchemy.orm import selectinload
 
 from app.extensions import db
-from app.models.asset import Asset
 from app.models.assetMgmt import AssetBatch, AssetDisposal, AssetDisposalLine, AssetLedger
 from app.models.issueTracker import AppSetting
 from app.models.user import User
 from app.response import res
 
-from .common import LOCK_DISPOSAL_NO, AssetError, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts, usernames
+from .common import LOCK_DISPOSAL_NO, AssetError, asset_names, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts, usernames
 from .doc_flow import EDITABLE, Flow
 from .held import allocate_held, get_asset
 from .positions import Slot, move, reverse_rows
@@ -292,17 +291,12 @@ def undo_disposal(record, user_id=None, remarks=None):
 
 # ── read ─────────────────────────────────────────────────────────────────────
 
-def _asset_names(codes):
-    return dict(db.session.query(Asset.asset_code, Asset.asset_name).filter(Asset.asset_code.in_(codes)).all()) \
-        if codes else {}
-
-
 def out_many(q, full=True):
     """out() of every disposal of the query, with everything the rows share read once."""
     line = selectinload(AssetDisposal.lines)
     rows = q.options(selectinload(AssetDisposal.incident), line.selectinload(AssetDisposalLine.batch),
                      line.selectinload(AssetDisposalLine.unit)).all()
-    shared = {"assets": _asset_names({ln.asset_code for x in rows for ln in x.lines}),
+    shared = {"assets": asset_names({ln.asset_code for x in rows for ln in x.lines}),
               "users": usernames(x.created_by for x in rows), "vouchers": {}}
     if full and rows:
         from app.modules.finance.accounting.posting_engine import active_voucher_nos
@@ -313,7 +307,7 @@ def out_many(q, full=True):
 def out(x, full=True, shared=None):
     """shared: what out_many has read for the whole list."""
     codes = {ln.asset_code for ln in x.lines}
-    names = shared["assets"] if shared else _asset_names(codes)
+    names = shared["assets"] if shared else asset_names(codes)
     est = sum((d(ln.qty) * d(ln.batch.unit_cost if ln.batch else 0) for ln in x.lines), Decimal(0))
     o = {
         "id": x.id, "uuid": x.disposal_uuid, "disposalNo": x.disposal_no, "projectCode": x.project_code,

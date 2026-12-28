@@ -91,12 +91,30 @@ def _uid(user_id):
 # ══════════════════════════════════════════════════════════════════
 
 def advance_paid_approved(pr_id):
-    q = db.session.query(func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0)).filter(
-        BillPaymentReceiptMaster.payment_type       == "advance",
-        BillPaymentReceiptMaster.payment_request_id == pr_id,
-        BillPaymentReceiptMaster.workflow_status    == "Approved",
-    )
-    return _D(q.scalar())
+    return _advances_paid([pr_id]).get(pr_id, Decimal("0.00"))
+
+
+def _advances_paid(pr_ids):
+    """{advance request id: Approved payments}; a request with none is left out."""
+    P = BillPaymentReceiptMaster
+    return {k: _D(v) for k, v in db.session.query(P.payment_request_id, func.sum(P.total_invoice_amount))
+            .filter(P.payment_type == "advance", P.payment_request_id.in_(pr_ids), P.workflow_status == "Approved")
+            .group_by(P.payment_request_id)}
+
+
+def adjustments_by_request(pr_ids):
+    """{advance request id: its adjustments, oldest first}."""
+    out = {i: [] for i in pr_ids}
+    for a in (AdvanceAdjustmentMaster.query.filter(AdvanceAdjustmentMaster.payment_request_id.in_(list(out)))
+              .order_by(AdvanceAdjustmentMaster.id.asc())):
+        out[a.payment_request_id].append(a)
+    return out
+
+
+def _adjusted_so_far(adjustments):
+    """(active adjusted amount, bill type they are locked to or None) of one advance's adjustments."""
+    active = [a for a in adjustments if a.workflow_status == _ACTIVE]
+    return _D(sum((a.amount or 0 for a in active), Decimal("0"))), active[0].link_type if active else None
 
 
 def adjusted_on_request(pr_id, exclude_id=None):
@@ -158,6 +176,13 @@ def adjusted_on_journal_vendor(journal_id, vendor_id):
         AdvanceAdjustmentMaster.vendor_id == vendor_id,
         AdvanceAdjustmentMaster.workflow_status == _ACTIVE)
     return _D(q.scalar())
+
+
+def adjusted_on_journals(journal_ids):
+    """{(journal id, vendor id): adjusted_on_journal_vendor} of many journals; none = left out."""
+    M = AdvanceAdjustmentMaster
+    return {(j, v): _D(amount) for j, v, amount in db.session.query(M.journal_id, M.vendor_id, func.sum(M.amount))
+            .filter(M.journal_id.in_(journal_ids), M.workflow_status == _ACTIVE).group_by(M.journal_id, M.vendor_id)}
 
 
 def adjusted_row_maps(purchase_bill_ids=(), je_ids=(), exclude_id=None):
@@ -510,16 +535,30 @@ def adjustment_payload(a, with_lines=True):
 def advance_status(pr):
     """Paid / adjusted / outstanding of one advance request (+ its adjustments)."""
     paid = advance_paid_approved(pr.id)
-    adjusted = adjusted_on_request(pr.id)
-    adjs = (AdvanceAdjustmentMaster.query.filter_by(payment_request_id=pr.id)
-            .order_by(AdvanceAdjustmentMaster.id.asc()).all())
+    adjs = adjustments_by_request([pr.id])[pr.id]
+    adjusted, adjust_type = _adjusted_so_far(adjs)
     return {
         "advancePaidApproved": float(paid),
         "advanceAdjusted":     float(adjusted),
         "advanceOutstanding":  float(max(paid - adjusted, Decimal("0.00"))),
-        "adjustType":          locked_type(pr),
+        "adjustType":          adjust_type,
         "adjustments":         [adjustment_payload(a, with_lines=False) for a in adjs],
     }
+
+
+def advance_figures(pr_ids):
+    """{advance request id: the figures a list shows of it}, read once for all its rows."""
+    paid, adjs, out = _advances_paid(pr_ids), adjustments_by_request(pr_ids), {}
+    for pr_id in pr_ids:
+        adjusted, adjust_type = _adjusted_so_far(adjs[pr_id])
+        out[pr_id] = {
+            "advanceAdjusted":    float(adjusted),
+            "advanceOutstanding": float(max(paid.get(pr_id, Decimal("0.00")) - adjusted, Decimal("0.00"))),
+            "adjustType":         adjust_type,
+            "adjustedBills":      sorted({a.bill_no for a in adjs[pr_id]
+                                          if a.workflow_status == _ACTIVE and a.bill_no}),
+        }
+    return out
 
 
 def _generate_no():
@@ -560,10 +599,12 @@ def get_register(data, user_id=None):
             q = q.filter(PaymentRequestMaster.vendor_id == int(data["vendorId"]))
         only_open = str(data.get("outstandingOnly") or "").lower() in ("1", "true", "yes")
 
+        requests = q.order_by(PaymentRequestMaster.id.asc()).all()
+        paid_on, adjs = _advances_paid([p.id for p in requests]), adjustments_by_request([p.id for p in requests])
         vendors = {}
-        for pr in q.order_by(PaymentRequestMaster.id.asc()).all():
-            paid = advance_paid_approved(pr.id)
-            adjusted = adjusted_on_request(pr.id)
+        for pr in requests:
+            paid = paid_on.get(pr.id, Decimal("0.00"))
+            adjusted, adjust_type = _adjusted_so_far(adjs[pr.id])
             outstanding = max(paid - adjusted, Decimal("0.00"))
             if only_open and outstanding <= 0:
                 continue
@@ -580,7 +621,7 @@ def get_register(data, user_id=None):
             v["advances"].append({
                 "paymentRequestId": pr.id, "uuid": pr.pr_uuid, "prNo": pr.pr_no, "prDate": _fmt(pr.pr_date),
                 "netPayable": _f(pr.net_payable), "paid": float(paid), "adjusted": float(adjusted),
-                "outstanding": float(outstanding), "adjustType": locked_type(pr),
+                "outstanding": float(outstanding), "adjustType": adjust_type,
                 "createdTs": created_ts(pr.created_at),
             })
         rows = sorted(vendors.values(), key=lambda r: (r["partyName"] or ""))

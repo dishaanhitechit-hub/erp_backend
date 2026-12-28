@@ -55,32 +55,18 @@ def _generate_ua_no():
     return str(last_serial + 1)
 
 
-def _fetch_claim_amount(erp_doc_no, project_code):
-    result = (
-        db.session.query(func.coalesce(func.sum(BillingMaster.this_bill_claim), 0))
+def _approved_amounts(erp_doc_nos, project_code):
+    """{(erp doc no, mode): Approved amount} — mode is sale_claim_bill or sale_certified_bill."""
+    rows = (
+        db.session.query(BillingMaster.erp_no, BillingMaster.mode, func.sum(BillingMaster.this_bill_claim))
         .filter(
-            BillingMaster.erp_no == erp_doc_no,
-            BillingMaster.project_code     == project_code,
-            BillingMaster.mode             == "sale_claim_bill",
-            BillingMaster.workflow_status  == "Approved",
+            BillingMaster.erp_no.in_(erp_doc_nos),
+            BillingMaster.project_code    == project_code,
+            BillingMaster.workflow_status == "Approved",
         )
-        .scalar()
+        .group_by(BillingMaster.erp_no, BillingMaster.mode)
     )
-    return Decimal(str(result or 0))
-
-
-def _fetch_certified_amount(erp_doc_no, project_code):
-    result = (
-        db.session.query(func.coalesce(func.sum(BillingMaster.this_bill_claim), 0))
-        .filter(
-            BillingMaster.erp_no == erp_doc_no,
-            BillingMaster.project_code     == project_code,
-            BillingMaster.mode             == "sale_certified_bill",
-            BillingMaster.workflow_status  == "Approved",
-        )
-        .scalar()
-    )
-    return Decimal(str(result or 0))
+    return {(no, mode): Decimal(str(amount or 0)) for no, mode, amount in rows}
 
 
 def _fetch_item_claim_amount(og_sale_order_id, item_code, item_type):
@@ -207,10 +193,11 @@ def get_sale_orders_for_lookup(data):
 
         rows = query.order_by(OgSaleOrderMaster.id.desc()).all()
 
+        amounts = _approved_amounts([r.erp_no for r in rows], project_code)
         result = []
         for r in rows:
-            claim_amt = _fetch_claim_amount(r.erp_no, project_code)
-            cert_amt  = _fetch_certified_amount(r.erp_no, project_code)
+            claim_amt = amounts.get((r.erp_no, "sale_claim_bill"), Decimal("0"))
+            cert_amt  = amounts.get((r.erp_no, "sale_certified_bill"), Decimal("0"))
             diff      = claim_amt - cert_amt
             result.append({
                 "ogSaleOrderId":   r.id,

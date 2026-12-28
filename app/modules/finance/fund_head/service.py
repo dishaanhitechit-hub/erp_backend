@@ -640,11 +640,14 @@ def list_transfers(args, user_id=None):
             q = q.filter(db.or_(FundHeadTransfer.from_head_id == hid, FundHeadTransfer.to_head_id == hid))
         rows = q.order_by(FundHeadTransfer.id.desc()).all()
         out = []
+        approver_of = {}                    # (project, level) -> is this user its approver
         for t in rows:
             j = _transfer_json(t)
             pending = (t.workflow_status or "").startswith("Pending")
-            j["canAct"] = bool(pending and user_id and
-                               is_current_approver(t.project_code, MODULE, t.current_level, user_id))
+            step = (t.project_code, t.current_level)
+            if pending and user_id and step not in approver_of:
+                approver_of[step] = is_current_approver(t.project_code, MODULE, t.current_level, user_id)
+            j["canAct"] = bool(pending and user_id and approver_of[step])
             j["canEdit"] = t.workflow_status in ("Draft", "Reback") and t.created_by == user_id
             j["canDelete"] = t.workflow_status in ("Draft", "Reback", "Rejected") and t.created_by == user_id
             out.append(j)

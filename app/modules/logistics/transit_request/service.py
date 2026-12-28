@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid
 import json
+import logging
 
 from app.models.transitRequest import TransitRequest, TransitRequestItem
 from app.models.orderMaster import OrderMaster, OrderItem
@@ -20,9 +21,9 @@ from app.modules.work_flow import (
     is_current_approver,
     get_first_approver,
     get_next_approver,
+    get_gap_level,
     create_history,
-    get_history,
-    get_approval_steps,
+    get_history_view,
     get_my_approval_status,
 )
 from app.models.user import User
@@ -30,8 +31,41 @@ from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
 
 MODULE_CODE = "transit_request"
+
+log = logging.getLogger(__name__)
 PURCHASE_ORDER_TYPE = "Purchase_Order"
 SITE_TRANSFER_TYPE = "Site_Transfer_Order"
+
+
+def _name_of(user_id):
+    user = User.query.get(user_id) if user_id else None
+    return user.username if user else str(user_id)
+
+
+def _log_step(tr, action, user_id, comments=None, level=None):
+    create_history(
+        project_code=tr.project_code,
+        module_code=MODULE_CODE,
+        record_id=tr.id,
+        level_no=level,
+        action=action,
+        action_by=user_id,
+        comments=comments,
+    )
+
+
+def _state(tr):
+    """The new status, so the page shows it at once."""
+    return {"workflowStatus": tr.workflow_status, "currentLevel": tr.current_level}
+
+
+def _notify(event, tr, **details):
+    """WhatsApp message about a step that is already saved: if it fails, the step stands."""
+    try:
+        event(module_code="transit_request", doc_no=tr.tr_no, uuid=tr.tr_uuid,
+              project_code=tr.project_code, record_id=tr.id, **details)
+    except Exception:
+        log.exception("WhatsApp message for transit request %s failed", tr.id)
 
 
 def _fmt_date(d):
@@ -599,16 +633,13 @@ def submit_tr(tr_id, submitted_by):
             tr.current_level = first.level_no
             tr.locked = True
 
-        create_history(
-            module_code=MODULE_CODE,
-            record_id=tr.id,
-            action="Submitted",
-            done_by=submitted_by,
-        )
+        _log_step(tr, "SUBMIT", submitted_by, level=tr.current_level)
 
         db.session.commit()
-        wa.on_submit(tr.id, MODULE_CODE)
-        return res("Transit Request submitted", {}, 200)
+        if first:
+            _notify(wa.on_submit, tr, submitter_name=_name_of(submitted_by),
+                    approver_user=first.user, current_level=first.level_no)
+        return res("Transit Request submitted", _state(tr), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -630,31 +661,29 @@ def approve_tr(tr_id, approved_by, comments=None):
         if not is_current_approver(tr.project_code, MODULE_CODE, tr.current_level, approved_by):
             return res("You are not the current approver", [], 403)
 
-        next_approver = get_next_approver(tr.project_code, MODULE_CODE, tr.current_level)
+        gap = get_gap_level(tr.project_code, MODULE_CODE, tr.current_level)
+        if gap:
+            return res(f"L{gap} is not assigned. Please assign it before approving.", [], 400)
 
-        create_history(
-            module_code=MODULE_CODE,
-            record_id=tr.id,
-            action="Approved",
-            done_by=approved_by,
-            comments=comments,
-            level=tr.current_level,
-        )
+        level = tr.current_level
+        next_approver = get_next_approver(tr.project_code, MODULE_CODE, level)
+        _log_step(tr, "APPROVE" if next_approver else "FINAL_APPROVE", approved_by, comments, level)
 
         if next_approver:
             tr.current_level = next_approver.level_no
             tr.workflow_status = f"Pending_L{next_approver.level_no}"
             db.session.commit()
-            wa.on_approve(tr.id, MODULE_CODE)
+            _notify(wa.on_approve, tr, approver_name=_name_of(approved_by), prev_level=level,
+                    next_approver_user=next_approver.user, next_level=next_approver.level_no)
         else:
             tr.workflow_status = "Approved"
             tr.approved_by = approved_by
             tr.final_approved_at = datetime.utcnow()
             tr.locked = True
             db.session.commit()
-            wa.on_final_approve(tr.id, MODULE_CODE)
+            _notify(wa.on_final_approve, tr, approver_name=_name_of(approved_by), creator_user=tr.creator)
 
-        return res("Transit Request approved", {}, 200)
+        return res("Transit Request approved", _state(tr), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -673,25 +702,23 @@ def reback_tr(tr_id, reback_by, comments=None):
         if not (tr.workflow_status or "").startswith("Pending"):
             return res("Only Pending TRs can be sent for correction", [], 400)
 
+        if not (comments or "").strip():
+            return res("Comments required", [], 400)
+
         if not is_current_approver(tr.project_code, MODULE_CODE, tr.current_level, reback_by):
             return res("You are not the current approver", [], 403)
 
+        level = tr.current_level
         tr.workflow_status = "Correction"
         tr.current_level = 0
         tr.locked = False
         tr.correction_sent_at = datetime.utcnow()
 
-        create_history(
-            module_code=MODULE_CODE,
-            record_id=tr.id,
-            action="Reback",
-            done_by=reback_by,
-            comments=comments,
-        )
+        _log_step(tr, "REBACK", reback_by, comments, level)
 
         db.session.commit()
-        wa.on_reback(tr.id, MODULE_CODE)
-        return res("Transit Request sent for correction", {}, 200)
+        _notify(wa.on_reback, tr, approver_name=_name_of(reback_by), creator_user=tr.creator, comments=comments)
+        return res("Transit Request sent for correction", _state(tr), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -710,6 +737,9 @@ def reject_tr(tr_id, rejected_by, comments=None):
         if not (tr.workflow_status or "").startswith("Pending"):
             return res("Only Pending TRs can be rejected", [], 400)
 
+        if not (comments or "").strip():
+            return res("Comments required", [], 400)
+
         if not is_current_approver(tr.project_code, MODULE_CODE, tr.current_level, rejected_by):
             return res("You are not the current approver", [], 403)
 
@@ -718,17 +748,11 @@ def reject_tr(tr_id, rejected_by, comments=None):
         tr.rejected_at = datetime.utcnow()
         tr.locked = False
 
-        create_history(
-            module_code=MODULE_CODE,
-            record_id=tr.id,
-            action="Rejected",
-            done_by=rejected_by,
-            comments=comments,
-        )
+        _log_step(tr, "REJECT", rejected_by, comments, tr.current_level)
 
         db.session.commit()
-        wa.on_reject(tr.id, MODULE_CODE)
-        return res("Transit Request rejected", {}, 200)
+        _notify(wa.on_reject, tr, approver_name=_name_of(rejected_by), creator_user=tr.creator, comments=comments)
+        return res("Transit Request rejected", _state(tr), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -745,10 +769,7 @@ def get_tr_history(tr_id):
         if not tr:
             return res("Transit Request not found", [], 404)
 
-        history = get_history(MODULE_CODE, tr_id)
-        steps = get_approval_steps(tr.project_code, MODULE_CODE)
-
-        return res("History fetched", {"history": history, "steps": steps}, 200)
+        return res("History fetched", get_history_view(tr.project_code, MODULE_CODE, tr), 200)
 
     except Exception as e:
         return res(str(e), [], 500)
@@ -816,12 +837,7 @@ def update_transit_status(tr_id, new_status, user_id):
         tr.updated_by = user_id
         tr.updated_at = datetime.utcnow()
 
-        create_history(
-            module_code=MODULE_CODE,
-            record_id=tr.id,
-            action=f"Transit Status: {new_status}",
-            done_by=user_id,
-        )
+        _log_step(tr, "TRANSIT_STATUS", user_id, comments=new_status.replace("_", " "))
 
         db.session.commit()
         return res(f"Transit status updated to {new_status}", {"transitStatus": new_status}, 200)
@@ -846,12 +862,13 @@ def get_approved_trs_for_dc(project_code, order_id=None):
             query = query.filter(TransitRequest.order_id == order_id)
 
         rows = query.order_by(TransitRequest.id.desc()).all()
+        dispatched = _dispatched_by_tr([tr.id for tr in rows])
         result = []
         for tr in rows:
             remaining = sum(
                 float(
                     Decimal(str(i.requested_qty or 0))
-                    - _dispatched_qty_for_tr_item(tr.id, i.order_item_id)
+                    - dispatched.get((tr.id, i.order_item_id), 0)
                 )
                 for i in tr.items if i.order_item_id
             )

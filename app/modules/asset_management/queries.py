@@ -267,10 +267,10 @@ def unit_detail(unit_id):
                                          (AssetLedger.batch_id == u.batch_id) & AssetLedger.unit_id.is_(None)))
             .order_by(AssetLedger.id).all())
     out["ledger"] = _ledger_rows(rows)
-    from .maintenance import out as maint_out
+    from .maintenance import out_many as maint_out
     from app.models.assetMgmt import AssetCustody, AssetCustodyLine, AssetMaintenance
-    out["maintenance"] = [maint_out(m) for m in AssetMaintenance.query.filter_by(unit_id=u.id)
-                          .order_by(AssetMaintenance.id.desc()).all()]
+    out["maintenance"] = maint_out(AssetMaintenance.query.filter_by(unit_id=u.id)
+                                   .order_by(AssetMaintenance.id.desc()).all())
     out["custody"] = [{"id": c.id, "custodyNo": c.custody_no, "custodianName": c.custodian_name,
                        "issueDate": c.issue_date.isoformat(), "status": c.status,
                        "returned": float(ln.qty_returned or 0) >= float(ln.qty),

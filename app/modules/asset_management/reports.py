@@ -285,10 +285,10 @@ def service_due(project=None, within_days=0, today=None):
 
 
 def maintenance(args, user_id, admin):
-    from .maintenance import out as maint_out
+    from .maintenance import out_many as maint_out
     p = scope(args, user_id, admin)
     d_from, d_to = parse_date(args.get("from"), "from"), parse_date(args.get("to"), "to")
-    rows = [maint_out(m) for m in _maint_query(p, d_from, d_to).order_by(AssetMaintenance.id.desc()).all()]
+    rows = maint_out(_maint_query(p, d_from, d_to).order_by(AssetMaintenance.id.desc()).all())
     by_code, by_vendor = defaultdict(lambda: [0, Z, Z]), defaultdict(lambda: [0, Z, Z])
     for r in rows:
         for key, agg in ((r["assetCode"], by_code), (r["vendorName"] if r["doneBy"] == "VENDOR" else "In-house", by_vendor)):
@@ -302,7 +302,7 @@ def maintenance(args, user_id, admin):
         for k, v in sorted(agg.items(), key=lambda kv: -kv[1][2])]
     return res("Maintenance report", {
         "rows": rows, "byAsset": summ(by_code, "assetCode"), "byVendor": summ(by_vendor, "vendor"),
-        "serviceDue": [maint_out(m) for m in service_due(p, within_days=int(args.get("dueWithin") or 7))],
+        "serviceDue": maint_out(service_due(p, within_days=int(args.get("dueWithin") or 7))),
     }, 200)
 
 

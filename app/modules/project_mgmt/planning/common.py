@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from app.models.user import User
 from app.response import res
+from app.utils.batch_reads import read_ahead
 from app.modules.work_flow import (
     get_first_approver, get_next_approver, get_gap_level, is_current_approver,
     create_history, get_history, get_approval_steps, get_my_approval_status,
@@ -103,6 +104,11 @@ def d(v):
 
 def ts(v):
     return v.strftime("%Y-%m-%d %H:%M") if v else None
+
+
+def read_usernames(docs):
+    """Before a list calls username() for each row: read its creators once."""
+    read_ahead(User, [d.created_by for d in docs])
 
 
 def username(user_id):

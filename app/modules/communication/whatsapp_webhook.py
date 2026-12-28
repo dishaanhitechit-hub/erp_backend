@@ -120,6 +120,14 @@ _REGISTRY = {
         "mod": "app.modules.project_mgmt.register.concrete_registry.service",
         "approve": "approve_registry", "reback": "reback_registry", "reject": "reject_registry",
     },
+    "transit_request": {
+        "mod": "app.modules.logistics.transit_request.service",
+        "approve": "approve_tr", "reback": "reback_tr", "reject": "reject_tr",
+    },
+    "logistics_bill": {
+        "mod": "app.modules.logistics.bill_register.service",
+        "approve": "approve_lb", "reback": "reback_lb", "reject": "reject_lb",
+    },
     "billing": {
         "mod": "app.modules.project_mgmt.custom_billing.billing.service",
         "approve": "approve_billing", "reback": "reback_billing", "reject": "reject_billing",

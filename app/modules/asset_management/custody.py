@@ -11,14 +11,13 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from app.extensions import db
-from app.models.asset import Asset
 from app.models.assetMgmt import (
     AssetCustody, AssetCustodyLine, AssetCustodyReturn, AssetCustodyReturnLine, AssetLedger, AssetUnit,
 )
 from app.models.employee import Employee
 from app.response import res
 
-from .common import LOCK_CUSTODY_NO, AssetError, d, f, iso, next_no, parse_date, parse_qty, ts
+from .common import LOCK_CUSTODY_NO, AssetError, asset_names, d, f, iso, next_no, parse_date, parse_qty, ts
 from .held import allocate_held, get_asset
 from .positions import Slot, move, reverse_rows
 
@@ -225,11 +224,10 @@ def _overdue(c):
     return bool(c.expected_return_date and c.expected_return_date < date.today() and c.status in LIVE)
 
 
-def out(c, full=True):
-    names = {}
+def out(c, full=True, names=None):
+    """names: {asset code: name} when a list has read them for all its rows."""
     codes = {x.asset_code for x in c.lines}
-    if codes:
-        names = {a.asset_code: a.asset_name for a in Asset.query.filter(Asset.asset_code.in_(codes)).all()}
+    names = asset_names(codes) if names is None else names
     total = sum((d(x.qty) for x in c.lines), Decimal(0))
     back = sum((d(x.qty_returned) for x in c.lines), Decimal(0))
     o = {
@@ -277,7 +275,9 @@ def list_(args):
         q = q.filter(AssetCustody.status.in_(args["status"].split(",")))
     if args.get("employeeId"):
         q = q.filter(AssetCustody.employee_id == int(args["employeeId"]))
-    rows = [out(c, full=False) for c in q.order_by(AssetCustody.id.desc()).all()]
+    slips = q.order_by(AssetCustody.id.desc()).all()
+    names = asset_names(x.asset_code for c in slips for x in c.lines)
+    rows = [out(c, full=False, names=names) for c in slips]
     if args.get("overdue") in ("1", "true"):
         rows = [r for r in rows if r["overdue"]]
     return res("Custody slips", rows, 200)

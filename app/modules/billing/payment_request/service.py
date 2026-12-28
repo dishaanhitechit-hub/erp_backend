@@ -33,7 +33,9 @@ Rules
   legacy — see scripts/convert_advance_links.py.)
 """
 
+from app.utils.batch_reads import read_ahead
 from app.utils.date_utils import created_ts
+from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 from sqlalchemy.orm import selectinload
 from datetime import datetime
@@ -382,12 +384,39 @@ def journal_request_balance(journal_id, vendor_id):
             - _journal_adjusted(journal_id, vendor_id))
 
 
-def _journal_summary(je, vendor_id, exclude_id=None):
+def _journal_figures(journal_ids, exclude_id=None):
+    """{(journal id, vendor id): {bill, adjusted, requested, approved}} of many journals, each kind read
+    once. Same rules as _journal_vendor_bill, _journal_adjusted and _sum_requested."""
+    from app.modules.finance.advance_adjustment.service import adjusted_on_journals
+    ids = list(journal_ids)
+    zero = Decimal("0.00")
+    out = defaultdict(lambda: {"bill": zero, "adjusted": zero, "requested": zero, "approved": zero})
+    L, PR = JournalEntryLine, PaymentRequestMaster
+    for journal_id, vendor_id, amount in (
+            db.session.query(L.journal_id, L.vendor_id, func.sum(L.credit_amount))
+            .filter(L.journal_id.in_(ids), L.dr_cr == "Cr").group_by(L.journal_id, L.vendor_id)):
+        out[journal_id, vendor_id]["bill"] = _q(amount)
+    q = (db.session.query(PR.journal_id, PR.vendor_id, PR.workflow_status, func.sum(PR.requested_amount))
+         .filter(PR.source_type == SRC_JOURNAL, PR.journal_id.in_(ids),
+                 PR.workflow_status.notin_(("Rejected", "Cancelled"))))
+    if exclude_id:
+        q = q.filter(PR.id != exclude_id)
+    for journal_id, vendor_id, status, amount in q.group_by(PR.journal_id, PR.vendor_id, PR.workflow_status):
+        out[journal_id, vendor_id]["requested"] += _q(amount)
+        if status == "Approved":
+            out[journal_id, vendor_id]["approved"] += _q(amount)
+    for key, amount in adjusted_on_journals(ids).items():
+        out[key]["adjusted"] = amount
+    return out
+
+
+def _journal_summary(je, vendor_id, exclude_id=None, figures=None):
+    """figures: _journal_figures, when a list has read them already."""
     vendor    = Vendor.query.get(vendor_id) if vendor_id else None
-    bill      = _journal_vendor_bill(je.id, vendor_id)
-    filters   = _journal_filters(je.id, vendor_id)
-    adjusted  = _journal_adjusted(je.id, vendor_id)
-    requested = _sum_requested(filters, exclude_id) + adjusted
+    fig       = (_journal_figures([je.id], exclude_id) if figures is None else figures)[je.id, vendor_id]
+    bill      = fig["bill"]
+    adjusted  = fig["adjusted"]
+    requested = fig["requested"] + adjusted
     return {
         "sourceType":      SRC_JOURNAL,
         "journalId":       je.id,
@@ -402,7 +431,7 @@ def _journal_summary(je, vendor_id, exclude_id=None):
         "billSource":      "JOURNAL",
         "requestedAmount": float(requested),   # other active requests + advance adjusted
         "advanceAdjusted": float(adjusted),
-        "approvedAmount":  float(_sum_requested(filters, exclude_id, status="Approved") + adjusted),
+        "approvedAmount":  float(fig["approved"] + adjusted),
         "balanceAmount":   float(bill - requested),
     }
 
@@ -474,23 +503,24 @@ def _validate_advance(project_code, vendor_id, requested, deduction):
 def advance_paid(pr_id, exclude_receipt_id=None):
     """(approved, in_progress) amounts paid from Account › Payment against an
     ADVANCE request. Rejected / Cancelled payments are ignored."""
-    q = db.session.query(
-        BillPaymentReceiptMaster.workflow_status,
-        func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0),
-    ).filter(
-        BillPaymentReceiptMaster.payment_type       == "advance",
-        BillPaymentReceiptMaster.payment_request_id == pr_id,
-        BillPaymentReceiptMaster.workflow_status.notin_(_DEAD),
+    return _advances_paid([pr_id], exclude_receipt_id)[pr_id]
+
+
+def _advances_paid(pr_ids, exclude_receipt_id=None):
+    """{request id: advance_paid} of many ADVANCE requests, read once."""
+    P = BillPaymentReceiptMaster
+    q = db.session.query(P.payment_request_id, P.workflow_status, func.sum(P.total_invoice_amount)).filter(
+        P.payment_type == "advance",
+        P.payment_request_id.in_(pr_ids),
+        P.workflow_status.notin_(_DEAD),
     )
     if exclude_receipt_id:
-        q = q.filter(BillPaymentReceiptMaster.id != exclude_receipt_id)
-    approved = in_progress = Decimal("0.00")
-    for status, amt in q.group_by(BillPaymentReceiptMaster.workflow_status).all():
-        if status == "Approved":
-            approved += _q(amt)
-        else:
-            in_progress += _q(amt)
-    return approved, in_progress
+        q = q.filter(P.id != exclude_receipt_id)
+    out = {i: (Decimal("0.00"), Decimal("0.00")) for i in pr_ids}
+    for pr_id, status, amt in q.group_by(P.payment_request_id, P.workflow_status):
+        approved, in_progress = out[pr_id]
+        out[pr_id] = (approved + _q(amt), in_progress) if status == "Approved" else (approved, in_progress + _q(amt))
+    return out
 
 
 def _advance_payments(pr):
@@ -577,7 +607,17 @@ def _source_filters(pr):
     return _brr_filters(pr.brr_id)
 
 
-def _payload(pr, with_summary=True):
+def _list_payloads(rows):
+    """_payload of every request of a list; what was paid and adjusted on its advances is read once."""
+    from app.modules.finance.advance_adjustment.service import advance_figures
+    ids = [r.id for r in rows if r.source_type == SRC_ADVANCE]
+    paid, figures = (_advances_paid(ids), advance_figures(ids)) if ids else ({}, {})
+    return [_payload(r, with_summary=False, advance=(paid[r.id], figures[r.id]) if r.id in figures else None)
+            for r in rows]
+
+
+def _payload(pr, with_summary=True, advance=None):
+    """advance: (paid, figures) of an ADVANCE request when _list_payloads has read them."""
     data = {
         "id":                  pr.id,
         "uuid":                pr.pr_uuid,
@@ -618,19 +658,14 @@ def _payload(pr, with_summary=True):
         "finalApprovedAt":     _fmt_date(pr.final_approved_at),
     }
     if pr.source_type == SRC_ADVANCE:
-        approved, in_progress = advance_paid(pr.id)
+        from app.modules.finance.advance_adjustment.service import advance_figures, advance_status
+        (approved, in_progress), figures = advance or (advance_paid(pr.id), advance_figures([pr.id])[pr.id])
         data["advancePaid"]       = float(approved)
         data["advanceInProgress"] = float(in_progress)
         data["advanceBalance"]    = float(max(_q(pr.net_payable) - approved - in_progress, Decimal("0.00")))
-        from app.modules.finance.advance_adjustment.service import advance_status
-        status = advance_status(pr)
-        data["advanceAdjusted"]    = status["advanceAdjusted"]
-        data["advanceOutstanding"] = status["advanceOutstanding"]
-        data["adjustType"]         = status["adjustType"]
-        data["adjustedBills"]      = sorted({a["billNo"] for a in status["adjustments"]
-                                             if a["workflowStatus"] == "Approved" and a["billNo"]})
+        data.update(figures)
         if with_summary:
-            data["adjustments"] = status["adjustments"]
+            data["adjustments"] = advance_status(pr)["adjustments"]
     if with_summary:
         summary = _source_summary(pr)
         filters = _source_filters(pr)
@@ -743,9 +778,11 @@ def get_eligible_journals(data, user_id):
 
         rows = query.distinct().order_by(JournalEntryMaster.id.desc()).all()
 
+        figures = _journal_figures({je.id for je, _ in rows})
+        read_ahead(Vendor, [vendor_id for _, vendor_id in rows])
         result = []
         for je, vendor_id in rows:
-            summary = _journal_summary(je, vendor_id)
+            summary = _journal_summary(je, vendor_id, figures=figures)
             if summary["balanceAmount"] > 0:
                 result.append(summary)
 
@@ -921,7 +958,7 @@ def get_payment_request_list(data, user_id=None):
             ))
 
         rows = query.order_by(PaymentRequestMaster.id.desc()).all()
-        return res("Payment Request list fetched", [_payload(r, with_summary=False) for r in rows], 200)
+        return res("Payment Request list fetched", _list_payloads(rows), 200)
 
     except ValueError as e:
         return _rollback_res(e, 400)
@@ -1476,9 +1513,8 @@ def get_payable_advances(data):
         include_id = int(data.get("includeId")) if data.get("includeId") else None
 
         result = []
-        for pr in query.order_by(PaymentRequestMaster.id.desc()).all():
-            row = _payload(pr, with_summary=False)
-            if row["advanceBalance"] > 0 or pr.id == include_id:
+        for row in _list_payloads(query.order_by(PaymentRequestMaster.id.desc()).all()):
+            if row["advanceBalance"] > 0 or row["id"] == include_id:
                 result.append(row)
         return res("Payable advance requests fetched", result, 200)
     except Exception as e:

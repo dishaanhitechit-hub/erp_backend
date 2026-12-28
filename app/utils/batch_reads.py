@@ -13,12 +13,13 @@ same list needs 3. The answer is the same; only the number of trips to the datab
     that needs the items of one order does not fetch those of all.
   * Rows changed or expired in this request are left to the usual way.
 
-It does not help a loop that runs its own query per row (Model.query.filter_by(...).first()):
-there, read all of them before the loop.
+A loop that asks by itself, row by row, needs a hand:
+  * Model.query.get(row.some_id)  →  read_ahead(Model, [r.some_id for r in rows]) before the loop
+  * anything else                 →  one query for all rows before the loop
+  * the same question again and again (settings)  →  once(key, load)
 
 BATCH_READS=off in .env switches it off.
 """
-import logging
 import os
 from collections import defaultdict
 
@@ -30,8 +31,6 @@ from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import BinaryExpression
 
 from app.extensions import db
-
-log = logging.getLogger(__name__)
 
 _KEY = "batch_reads"            # session.info key: what this request has read
 _MARK = "erp.batch_reads"       # request.environ key: this request switched it on
@@ -48,6 +47,7 @@ class _Read:
         self.rows = defaultdict(list)       # class -> its records, in the order they were read
         self.done = defaultdict(int)        # relation -> how many of those rows were looked at
         self.asked = defaultdict(int)       # relation -> how often a row needed a query
+        self.answers = {}                   # key -> answer, see once()
 
 
 def register_batch_reads(app):
@@ -69,6 +69,24 @@ def register_batch_reads(app):
     def _end_batch_reads(_error=None):
         if request.environ.pop(_MARK, None):
             db.session().info.pop(_KEY, None)
+
+
+def read_ahead(model, ids):
+    """In a GET: read these records in one query, so that model.query.get(id) finds them in memory.
+    Anywhere else it does nothing."""
+    ids = {i for i in ids if i}
+    if _KEY in db.session().info and len(ids) > 1:
+        model.query.filter(inspect(model).primary_key[0].in_(ids)).all()
+
+
+def once(key, load):
+    """load(), asked only once per GET for this key. Anywhere else it is asked every time."""
+    read = db.session().info.get(_KEY)
+    if read is None:
+        return load()
+    if key not in read.answers:
+        read.answers[key] = load()
+    return read.answers[key]
 
 
 def _remember(session, record):

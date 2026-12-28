@@ -122,7 +122,7 @@ UNAPPROVE_MODULES = {
     "transit_request": {"model": "app.models.transitRequest:TransitRequest", "dep": "TR",
                         "history": "transit_request", "status": "Correction", "reset": True, "doc": "tr_no"},
     "logistics_bill":  {"model": "app.models.logisticsBill:LogisticsBill", "dep": "LB",
-                        "history": "logistics_bill", "status": "Correction", "reset": True, "doc": "lb_no"},
+                        "history": "logistics_bill_register", "status": "Correction", "reset": True, "doc": "lb_no"},
     # ── Sub-contractor billing
     "brr":             {"model": "app.models.brrMaster:BrrMaster", "dep": "BRR",
                         "history": "bill_receive_register", "wa": "brr", "doc": "brr_no"},

@@ -852,7 +852,6 @@ def get_ref_bills(params):
         from app.models.saleBill import SaleBillMaster
         from app.models.purchaseBill import PurchaseBillMaster
         from app.models.saleReceiptBilling import SaleReceiptBillingMaster
-        from app.models.vendor import Vendor
 
         result = []
 
@@ -868,7 +867,7 @@ def get_ref_bills(params):
             })
 
         for bill in PurchaseBillMaster.query.filter_by(project_code=project_code, workflow_status="Approved").all():
-            vendor = Vendor.query.get(bill.vendor_id) if bill.vendor_id else None
+            vendor = bill.vendor
             result.append({
                 "billType":  "purchase_bill",
                 "billLabel": "Purchase Bill",

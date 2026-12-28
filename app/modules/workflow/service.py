@@ -26,6 +26,8 @@ from app.models.ORDER_projectwork import ProjectWorkOrderMaster
 # model     : SQLAlchemy model class
 # no_field  : document-number attribute name
 # dc        : True for DeliveryChallan (dual project_code columns)
+# approval  : approval path code, when it is not the key itself
+# project   : project column, when it is not project_code
 # ==========================================
 
 MODULE_MAP = {
@@ -64,6 +66,8 @@ MODULE_MAP = {
     "concrete_registry": {
         "model":    ConcreteRegistry,
         "no_field": "batch_no",
+        "approval": "concrete_register",      # the code its approval path is saved under
+        "project":  "projectcode",
     },
 
     "drawing_register": {
@@ -142,7 +146,7 @@ def find_pending_records(module_code, project_code, user_id):
     if not entry:
         raise ValueError("Invalid module code")
 
-    approval_code = get_approval_module(module_code)
+    approval_code = get_approval_module(entry.get("approval", module_code))
 
     user_paths = (
         ApprovalPath.query
@@ -169,7 +173,7 @@ def find_pending_records(module_code, project_code, user_id):
             Model.from_project_code == project_code,
         )
     else:
-        project_filter = (Model.project_code == project_code)
+        project_filter = (getattr(Model, entry.get("project", "project_code")) == project_code)
 
     query = Model.query.filter(project_filter, Model.workflow_status.in_(pending_statuses))
 

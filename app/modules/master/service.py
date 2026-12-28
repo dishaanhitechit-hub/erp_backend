@@ -21,7 +21,7 @@ from app.modules.helper import get_category_by_head_under,get_cc_code_list
 from app.modules.master.asset_cc import fixed_asset_cc_condition
 from app.modules.master.supplier_service import sync_vendor_to_suppliers, auto_create_or_link_supplier
 from app.modules.master.sub_group_service import sub_group_path_fields
-from app.utils.audit_utils import audit_fields as _audit
+from app.utils.audit_utils import audit_fields as _audit, read_audit_users
 from app.utils.cache_registry import cached_list
 from sqlalchemy.orm import joinedload, noload, selectinload
 
@@ -869,6 +869,7 @@ def _load_cc_code_rows(data):
     ).all()
 
 
+    read_audit_users(ccCodes)
     return [_cc_row(cc) for cc in ccCodes]
 
 def get_cc_code_by_id(ccId):

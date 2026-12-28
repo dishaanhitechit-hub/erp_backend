@@ -332,8 +332,10 @@ def _get_order_financials(og_sale_order_no, project_code):
         erp_no=og_sale_order_no,
         project_code=project_code,
     ).first()
-    if not og_so:
-        return None
+    return _financials(og_so) if og_so else None
+
+
+def _financials(og_so):
     return {
         "ogSaleOrderId":   og_so.id,
         "ogSaleOrderNo":   og_so.erp_no,
@@ -393,16 +395,35 @@ def _bills_under_og_so(og_sale_order_no, project_code, mode):
         .order_by(BillingMaster.id.asc())
         .all()
     )
-    return [
-        {
-            "id":             r.id,
-            "erpNo":       r.erp_no,
-            "billingDate":    _fmt_date(r.billing_date),
-            "thisBillClaim":  float(r.this_bill_claim or 0),
-            "workflowStatus": r.workflow_status,
-        }
-        for r in rows
-    ]
+    return [_bill_under(r) for r in rows]
+
+
+def _bill_under(r):
+    return {
+        "id":             r.id,
+        "erpNo":          r.erp_no,
+        "billingDate":    _fmt_date(r.billing_date),
+        "thisBillClaim":  float(r.this_bill_claim or 0),
+        "workflowStatus": r.workflow_status,
+    }
+
+
+def _order_figures(project_code):
+    """{(order no, mode): (billed amount, bills under the order)} and {order no: order financials} of a
+    project, read once for the bill list. Same as _get_billed_amount, _bills_under_og_so and
+    _get_order_financials, which answer for one order."""
+    B = BillingMaster
+    billed, bills = {}, {}
+    for r in (db.session.query(B.id, B.erp_no, B.billing_date, B.this_bill_claim, B.workflow_status,
+                               B.og_sale_order_erp_no, B.mode)
+              .filter(B.project_code == project_code).order_by(B.id.asc())):
+        key = (r.og_sale_order_erp_no, r.mode)
+        bills.setdefault(key, []).append(_bill_under(r))
+        if r.workflow_status == "Approved":
+            billed[key] = billed.get(key, 0) + (r.this_bill_claim or 0)
+    orders = {o.erp_no: _financials(o) for o in OgSaleOrderMaster.query
+              .filter_by(project_code=project_code).order_by(OgSaleOrderMaster.id.desc())}
+    return {key: (Decimal(str(billed.get(key) or 0)), rows) for key, rows in bills.items()}, orders
 
 
 def _cc_name_map(cc_codes):
@@ -1165,20 +1186,11 @@ def get_billing_list(data):
                 kept.append(row)
             rows = kept
 
-        # order-level figures are the same for every bill of a sale order:
-        # compute them once per (order, mode), not once per row
-        per_order = {}
+        figures, orders = _order_figures(project_code)
         result = []
         for row in rows:
-            mode = row.mode
-            key = (row.og_sale_order_erp_no, row.project_code, mode)
-            if key not in per_order:
-                per_order[key] = (
-                    _get_billed_amount(row.og_sale_order_erp_no, row.project_code, mode),
-                    _get_order_financials(row.og_sale_order_erp_no, row.project_code),
-                    _bills_under_og_so(row.og_sale_order_erp_no, row.project_code, mode),
-                )
-            billed, order_fin, bills = per_order[key]
+            billed, bills = figures.get((row.og_sale_order_erp_no, row.mode), (Decimal("0"), []))
+            order_fin = orders.get(row.og_sale_order_erp_no)
 
             order_basic = Decimal(str(order_fin["basicAmount"])) if order_fin else Decimal('0')
             job_balance = float(order_basic - billed)

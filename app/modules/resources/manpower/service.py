@@ -12,7 +12,7 @@ from sqlalchemy.orm import joinedload
 from app.cloudinary_uploader import upload_file_to_bunny
 from app.modules.resources.manpower.constants import LABOUR_CATEGORY_LIST
 from app.modules.work_flow import is_creator
-from app.utils.audit_utils import audit_fields as _audit
+from app.utils.audit_utils import audit_fields as _audit, read_audit_users
 
 MODULE_CODE = "labour_id"
 
@@ -220,6 +220,7 @@ def get_all_manpower():
         .order_by(ManpowerWorker.id.desc())
         .all()
     )
+    read_audit_users(workers)
     return res("Manpower workers fetched", [_serialize(w) for w in workers], 200)
 
 

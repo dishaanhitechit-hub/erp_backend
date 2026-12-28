@@ -644,3 +644,28 @@ def get_my_approval_status(project_code, module_code, record, user_id):
         "workflowStatus": record.workflow_status,
         "currentLevel":   record.current_level,
     }
+
+
+# ==========================================
+# HISTORY SCREEN
+# ==========================================
+
+def get_history_view(project_code, module_code, record):
+    """What the approval history screen shows: status, level, the approval steps and every action."""
+    rows = get_history(module_code, record.id)
+    return {
+        "workflowStatus": record.workflow_status,
+        "currentLevel":   record.current_level,
+        "approvalSteps":  get_approval_steps(project_code, module_code, record, rows),
+        "history": [
+            {
+                "id":        row.id,
+                "action":    row.action,
+                "level":     row.level_no,
+                "comments":  row.comments,
+                "actionBy":  row.user.username if row.user else None,
+                "createdAt": row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else None,
+            }
+            for row in rows
+        ],
+    }

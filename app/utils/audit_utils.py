@@ -1,6 +1,13 @@
 """Shared helper to include audit fields in any service response dict."""
 
 
+def read_audit_users(records):
+    """Before a list calls audit_fields() for each row: read the users it will name once."""
+    from app.models.user import User
+    from app.utils.batch_reads import read_ahead
+    read_ahead(User, [i for r in records for i in (getattr(r, "created_by", None), getattr(r, "updated_by", None))])
+
+
 def audit_fields(record):
     """Return createdAt / updatedAt / createdBy / updatedBy for any model record.
 

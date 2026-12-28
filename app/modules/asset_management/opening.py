@@ -17,6 +17,7 @@ from app.modules.work_flow import (
     create_history, get_approval_steps, get_first_approver, get_gap_level, get_history,
     get_my_approval_status, get_next_approver, is_current_approver,
 )
+from app.utils.batch_reads import read_ahead
 
 from .common import (
     AssetError, LOCK_OPENING_NO, f, iso, next_no, parse_date, parse_money, parse_qty, ts, whole,
@@ -333,4 +334,5 @@ def list_(args):
     if args.get("status"):
         q = q.filter(AssetOpeningRegistration.workflow_status.in_(args["status"].split(",")))
     rows = q.order_by(AssetOpeningRegistration.id.desc()).all()
+    read_ahead(User, [i for r in rows for i in (r.created_by, r.approved_by)])
     return res("Opening registrations", [_out(r, full=False) for r in rows], 200)

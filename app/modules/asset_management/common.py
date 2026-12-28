@@ -110,6 +110,14 @@ def uid(user_id):
         raise AssetError("Invalid user", 401)
 
 
+def asset_names(codes):
+    """{asset code: asset name}, read once."""
+    from app.models.asset import Asset
+    codes = {c for c in codes if c}
+    return dict(db.session.query(Asset.asset_code, Asset.asset_name).filter(Asset.asset_code.in_(codes)).all()) \
+        if codes else {}
+
+
 def usernames(ids):
     """{user id: username} for a list screen, read once."""
     from app.models.user import User

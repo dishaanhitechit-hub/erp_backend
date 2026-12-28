@@ -536,7 +536,7 @@ def _line_label(ll_or_line):
                 "unit": it.unit.unit_name if it and it.unit else None,
                 "stockLocation": ll.stock_location}
     b, u = ll_or_line.batch, ll_or_line.unit
-    asset = Asset.query.filter_by(asset_code=b.asset_code).first() if b else None
+    asset = b.asset if b else None
     return {
         "assetCode": b.asset_code if b else None, "assetName": asset.asset_name if asset else None,
         "batchId": b.id if b else None, "batchNo": b.batch_no if b else None,

@@ -52,6 +52,13 @@ def create_app():
     # guard, so requests it blocks are logged too)
     register_request_logging(app)
 
+
+
+    # JSON goes out compressed. Flask runs these hooks last to first: registered before every hook
+    # that changes the answer (pages, guest mask), so it packs the final one.
+    from .response import register_compression
+    register_compression(app)
+
     # JSON answer + rollback + log for errors no module handled
     from .error_handlers import register_error_handlers
     register_error_handlers(app)

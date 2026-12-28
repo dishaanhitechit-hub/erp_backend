@@ -14,7 +14,7 @@ from app.extensions import db
 from app.models.assetMgmt import AssetLedger, AssetMaintenance
 from app.response import res
 
-from .common import LOCK_MAINT_NO, AssetError, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts
+from .common import LOCK_MAINT_NO, AssetError, asset_names, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts
 from .held import allocate_held, get_asset
 from .positions import Slot, move, reverse_rows
 
@@ -177,12 +177,17 @@ def cancel(mid, data, user_id):
 
 # ── read ─────────────────────────────────────────────────────────────────────
 
-def out(m):
-    from app.models.asset import Asset
-    a = Asset.query.filter_by(asset_code=m.asset_code).first()
+def out_many(records):
+    names = asset_names(m.asset_code for m in records)
+    return [out(m, names) for m in records]
+
+
+def out(m, names=None):
+    """names: {asset code: name} when out_many has read them."""
+    names = asset_names([m.asset_code]) if names is None else names
     return {
         "id": m.id, "maintNo": m.maint_no, "projectCode": m.project_code, "assetCode": m.asset_code,
-        "assetName": a.asset_name if a else None, "batchId": m.batch_id,
+        "assetName": names.get(m.asset_code), "batchId": m.batch_id,
         "batchNo": m.batch.batch_no if m.batch else None, "unitId": m.unit_id,
         "unitTag": m.unit.unit_tag if m.unit else None, "ownerProjectCode": m.owner_project_code,
         "borrowed": m.owner_project_code != m.project_code, "qty": f(m.qty), "fromBucket": m.from_bucket,
@@ -213,4 +218,4 @@ def list_(args):
         q = q.filter(AssetMaintenance.unit_id == int(args["unitId"]))
     if args.get("batchId"):
         q = q.filter(AssetMaintenance.batch_id == int(args["batchId"]))
-    return res("Maintenance", [out(m) for m in q.order_by(AssetMaintenance.id.desc()).all()], 200)
+    return res("Maintenance", out_many(q.order_by(AssetMaintenance.id.desc()).all()), 200)
