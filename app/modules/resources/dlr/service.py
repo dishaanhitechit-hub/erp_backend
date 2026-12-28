@@ -6,6 +6,7 @@ from flask import g
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.dlrMaster import DlrMaster, DlrItem
 from app.models.manpower import ManpowerWorker
@@ -255,8 +256,8 @@ def get_dlr_list():
     query = DlrMaster.query
     if code:
         query = query.filter_by(project_code=code)
-    rows = (query.options(selectinload(DlrMaster.supplier), selectinload(DlrMaster.vendor))
-            .order_by(DlrMaster.id.desc()).all())
+    rows = (paginate_query(query.options(selectinload(DlrMaster.supplier), selectinload(DlrMaster.vendor))
+            .order_by(DlrMaster.id.desc()))[0])
     return res("DLR list fetched", [_header(d) for d in rows], 200)
 
 

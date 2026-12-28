@@ -5,6 +5,7 @@ from decimal import Decimal
 from sqlalchemy import func, case, text
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 import time
 from datetime import datetime,date
 from app.models.orderMaster import OrderMaster
@@ -928,11 +929,10 @@ def get_order_list(
 
 
         rows=(
-            query
+            paginate_query(query
             .order_by(
                 OrderMaster.id.desc()
-            )
-            .all()
+            ))[0]
         )
 
 

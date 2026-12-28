@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from datetime import datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.pmMaster import PMServiceSchedule, PMMaster
 from app.utils.audit_utils import audit_fields as _audit
@@ -73,7 +74,7 @@ def get_service_schedule_list(pm_id=None):
         query = PMServiceSchedule.query.filter_by(status="Active")
         if pm_id:
             query = query.filter_by(pm_id=pm_id)
-        rows = query.order_by(PMServiceSchedule.id.desc()).all()
+        rows = paginate_query(query.order_by(PMServiceSchedule.id.desc()))[0]
         return res("Service Schedule list fetched", [_serialize(s) for s in rows], 200)
 
     except Exception as e:

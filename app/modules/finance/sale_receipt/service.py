@@ -7,6 +7,7 @@ from app.modules.finance.fund_head.loans import (
 )
 from decimal import Decimal
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 from types import SimpleNamespace
 import uuid as _uuid
@@ -153,7 +154,7 @@ def get_sale_receipt_list(data):
                 )
             )
 
-        rows = query.order_by(SaleReceiptMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(SaleReceiptMaster.id.desc()))[0]
 
         result = [
             {

@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.bbsRegister import BbsRegister
 from app.response import res
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
@@ -178,7 +179,7 @@ def get_bbs_register_list(data):
                 BbsRegister.bbs_title.ilike(s)
             )
 
-        rows = query.order_by(BbsRegister.id.desc()).all()
+        rows = paginate_query(query.order_by(BbsRegister.id.desc()))[0]
 
         result = [
             {

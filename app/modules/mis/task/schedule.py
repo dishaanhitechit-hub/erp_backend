@@ -411,7 +411,7 @@ def list_requests(args, user_id):
     user_id = _uid(user_id)
     if (args.get("scope") or "decide") == "mine":
         rows = (MisTaskReschedule.query.filter_by(requested_by=user_id)
-                .order_by(MisTaskReschedule.id.desc()).limit(100).all())
+                .order_by(MisTaskReschedule.id.desc()).all())
     else:
         rows = decidable(user_id)
     return res("ok", [r.to_dict() for r in rows])

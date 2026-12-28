@@ -4,6 +4,7 @@ import uuid as _uuid
 from sqlalchemy import func
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.planning import PlanL1Schedule, PlanL1Activity, PlanProgressEntry
 from app.response import res
@@ -173,7 +174,7 @@ def list_l1(args):
         q = q.filter(db.or_(PlanL1Schedule.l1_no.ilike(t), PlanL1Schedule.title.ilike(t),
                             PlanL1Schedule.sale_order_no.ilike(t), PlanL1Schedule.sale_order_title.ilike(t)))
     out = []
-    docs = q.order_by(PlanL1Schedule.id.desc()).all()
+    docs = paginate_query(q.order_by(PlanL1Schedule.id.desc()))[0]
     c.read_usernames(docs)
     for doc in docs:
         starts = [a.planned_start for a in doc.activities if a.planned_start]

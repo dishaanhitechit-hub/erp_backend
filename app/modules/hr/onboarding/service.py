@@ -88,7 +88,7 @@ def get_pending_start():
     started = db.session.query(OnboardingTask.employee_id)
     emps = (Employee.query.filter(~Employee.id.in_(started))
             .filter(db.or_(Employee.employee_status.is_(None), Employee.employee_status != "Inactive"))
-            .order_by(Employee.date_of_joining.desc().nullslast(), Employee.id.desc()).limit(200).all())
+            .order_by(Employee.date_of_joining.desc().nullslast(), Employee.id.desc()).all())
     return res("ok", [_emp_brief(e) for e in emps])
 
 

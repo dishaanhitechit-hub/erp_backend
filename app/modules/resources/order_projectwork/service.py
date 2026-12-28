@@ -22,6 +22,7 @@ from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 import json
 from datetime import datetime
 
@@ -831,7 +832,7 @@ def get_pw_order_list(data: dict):
                 )
             )
 
-        rows = query.order_by(ProjectWorkOrderMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(ProjectWorkOrderMaster.id.desc()))[0]
 
         result = []
         for row in rows:

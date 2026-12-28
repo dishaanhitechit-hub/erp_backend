@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from unicodedata import decimal
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.project import Project
 from app.models.category_group import CategoryMaster
@@ -322,11 +323,7 @@ def get_indent_list(filters=None):
                     filters.get("categoryCode")
                 )
 
-        indents = (
-            query
-            .order_by(IndentMaster.id.desc())
-            .all()
-        )
+        indents = paginate_query(query.order_by(IndentMaster.id.desc()))[0]
 
         # ── batch: booked qty per indent item (excludes rejected orders) ──
         indent_ids = [row.id for row in indents]

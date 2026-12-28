@@ -24,7 +24,8 @@ Response (always the same shape when paginated):
 How endpoints get it
 --------------------
 1. Nothing to do (most list APIs): a GET whose JSON body has a list in
-   ``data`` is sliced by ``register_pagination`` after the view returns.
+   ``data`` (or in ``data.list``, next to totals of the whole list) is sliced
+   by ``register_pagination`` after the view returns.
 2. Heavy lists page in the database with ``paginate_query(query)`` - the view
    returns only that page and the hook leaves it alone.
 3. Endpoints with their own paging (custom body shape) call
@@ -35,6 +36,7 @@ How endpoints get it
 from math import ceil
 
 from flask import g, json, request
+from sqlalchemy import inspect
 
 DEFAULT_LIMIT = 25
 MAX_LIMIT = 500
@@ -90,6 +92,14 @@ def set_pagination(total, page, limit):
     return meta
 
 
+def _in_fixed_order(query):
+    """Rows with the same date or name keep one order, so none is shown on two pages or on none."""
+    entity = query.column_descriptions[0]["entity"]
+    if entity is None or query.column_descriptions[0]["expr"] is not entity or query._group_by_clauses or query._distinct:
+        return query
+    return query.order_by(*[c.desc() for c in inspect(entity).primary_key])
+
+
 def paginate_query(query, default_limit=DEFAULT_LIMIT):
     """Page a SQLAlchemy query in the database.
 
@@ -104,7 +114,7 @@ def paginate_query(query, default_limit=DEFAULT_LIMIT):
     if limit is None:
         rows = query.all()
     else:
-        rows = query.limit(limit).offset((page - 1) * limit).all()
+        rows = _in_fixed_order(query).limit(limit).offset((page - 1) * limit).all()
     return rows, set_pagination(total, page, limit)
 
 
@@ -138,14 +148,17 @@ def register_pagination(app):
             return response
 
         if meta is None:
-            rows = body.get("data")
+            holder, key = body, "data"
+            if isinstance(body.get("data"), dict) and isinstance(body["data"].get("list"), list):
+                holder, key = body["data"], "list"
+            rows = holder.get(key)
             if not isinstance(rows, list):
                 return response  # detail / summary endpoints: nothing to page
             page, limit = params
             meta = build_meta(len(rows), page, limit)
             if limit is not None:
                 start = (page - 1) * limit
-                body["data"] = rows[start:start + limit]
+                holder[key] = rows[start:start + limit]
         elif "pagination" in body and body["pagination"] == meta:
             return response
 

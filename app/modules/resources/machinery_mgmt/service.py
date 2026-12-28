@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 
 from app.models.machineryLogBook import MachineryLogBook, LogBookEntry
@@ -151,9 +152,9 @@ def get_log_book_list(data):
                 MachineryLogBook.log_book_no.ilike(f"%{data.get('search')}%")
             )
 
-        rows = query.options(
+        rows = paginate_query(query.options(
             joinedload(MachineryLogBook.party_order).joinedload(ProjectWorkOrderMaster.vendor)
-        ).order_by(MachineryLogBook.id.desc()).all()
+        ).order_by(MachineryLogBook.id.desc()))[0]
 
         summaries = book_summaries(data.get("projectCode"))
 
@@ -719,7 +720,7 @@ def get_log_entry_list(data):
             query = query.filter(LogBookEntry.log_uid.ilike(f"%{data.get('search')}%"))
 
         # newest running time first (entries without a date last)
-        rows = query.options(
+        rows = paginate_query(query.options(
             joinedload(LogBookEntry.log_book)
             .joinedload(MachineryLogBook.party_order)
             .joinedload(ProjectWorkOrderMaster.vendor)
@@ -728,7 +729,7 @@ def get_log_entry_list(data):
             LogBookEntry.running_date.desc(),
             LogBookEntry.running_start_time.desc(),
             LogBookEntry.id.desc(),
-        ).all()
+        ))[0]
 
         result = []
         for row in rows:

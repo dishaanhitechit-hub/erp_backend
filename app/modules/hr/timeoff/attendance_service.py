@@ -410,7 +410,7 @@ def comp_offs(args):
     q = HrAttendance.query.filter(HrAttendance.comp_off_status.isnot(None))
     if status != "All":
         q = q.filter(HrAttendance.comp_off_status == status)
-    rows = [a for a in q.order_by(HrAttendance.att_date.desc()).limit(500).all() if _can_decide_comp_off(a)]
+    rows = [a for a in q.order_by(HrAttendance.att_date.desc()).all() if _can_decide_comp_off(a)]
     return res("ok", [a.to_dict() for a in rows])
 
 

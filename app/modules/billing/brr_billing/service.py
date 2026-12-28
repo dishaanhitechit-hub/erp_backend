@@ -1,6 +1,7 @@
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from decimal import Decimal
 import json
@@ -598,7 +599,7 @@ def get_brb_list(data):
         if data.get("search"):
             query = query.filter(BrbMaster.brb_no.ilike(f"%{data.get('search')}%"))
 
-        rows = query.order_by(BrbMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(BrbMaster.id.desc()))[0]
 
         result = []
         for row in rows:

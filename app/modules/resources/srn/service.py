@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from collections import defaultdict
 from decimal import Decimal
@@ -401,7 +402,7 @@ def get_srn_list(data):
                 SrnMaster.srn_no.ilike(f"%{data.get('search')}%")
             )
 
-        rows = query.order_by(SrnMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(SrnMaster.id.desc()))[0]
 
         result = []
         for row in rows:

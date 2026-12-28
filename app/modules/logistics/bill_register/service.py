@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid
@@ -451,7 +452,7 @@ def get_lb_list(data):
                 (LogisticsBill.vendor_invoice_no.ilike(s))
             )
 
-        rows = query.order_by(LogisticsBill.id.desc()).all()
+        rows = paginate_query(query.order_by(LogisticsBill.id.desc()))[0]
 
         result = []
         for row in rows:

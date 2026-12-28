@@ -6,6 +6,7 @@ that has no gang yet creates the gang, and the member too if the name is new (se
 from datetime import datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.gang_tracker import LabourGang, GangMember, GangMobilization, GANG_STATUSES, canonical_trade
 
@@ -165,7 +166,7 @@ def list_gangs(params):
                             LabourGang.leader_phone.ilike(like), LabourGang.trade.ilike(like),
                             LabourGang.contractor.ilike(like), LabourGang.origin_state.ilike(like)))
     stats = _stats()
-    rows = q.order_by(LabourGang.code, LabourGang.id).all()
+    rows = paginate_query(q.order_by(LabourGang.code, LabourGang.id))[0]
     return res("ok", [g.to_dict(stats.get(g.id)) for g in rows])
 
 

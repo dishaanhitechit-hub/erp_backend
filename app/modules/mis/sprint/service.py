@@ -91,7 +91,7 @@ def list_sprints(args, user_id):
         q = q.filter(MisSprint.status.in_([s for s in args["status"].split(",") if s]))
     if args.get("sprintType"):
         q = q.filter(MisSprint.sprint_type == choice(args["sprintType"], SPRINT_TYPES, "sprintType"))
-    rows = q.order_by(MisSprint.start_date.desc(), MisSprint.id.desc()).limit(200).all()
+    rows = q.order_by(MisSprint.start_date.desc(), MisSprint.id.desc()).all()
     counts = _counts([s.id for s in rows])
     return res("ok", [s.to_dict(counts[s.id]) for s in rows])
 

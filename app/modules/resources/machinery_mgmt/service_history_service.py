@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from datetime import datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.pmMaster import PMServiceHistory, PMMaster
 from app.cloudinary_uploader import upload_file_to_bunny
@@ -87,7 +88,7 @@ def get_service_history_list(pm_id=None):
         query = PMServiceHistory.query.filter_by(status="Active")
         if pm_id:
             query = query.filter_by(pm_id=pm_id)
-        rows = query.order_by(PMServiceHistory.id.desc()).all()
+        rows = paginate_query(query.order_by(PMServiceHistory.id.desc()))[0]
         return res("Service History list fetched", [_serialize(h) for h in rows], 200)
 
     except Exception as e:

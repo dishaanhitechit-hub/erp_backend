@@ -133,7 +133,7 @@ def list_items():
         q = q.filter(ConnectTodo.status != "OPEN").order_by(ConnectTodo.remind_at.desc())
     else:
         q = q.order_by(ConnectTodo.remind_at.desc())
-    rows = q.limit(1000).all()
+    rows = q.all()
     names = _user_names(rows)
     return res("OK", {"items": [to_dict(t, names) for t in rows]})
 

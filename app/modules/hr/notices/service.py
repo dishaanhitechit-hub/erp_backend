@@ -12,6 +12,7 @@ from datetime import date
 from sqlalchemy import func, or_
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.employee import Employee
 from app.models.hr_notice import KINDS, HrNotice, HrNoticeRead, HrNoticeRecipient
 from app.models.recruitment import today_ist, website_base_url
@@ -180,7 +181,8 @@ def mine(kind=None, unread_only=False):
         q = q.filter(or_(HrNotice.show_until.is_(None), HrNotice.show_until >= today_ist()))
         if read:
             q = q.filter(HrNotice.id.notin_(read))
-    rows = q.order_by(HrNotice.published_at.desc(), HrNotice.id.desc()).limit(20 if unread_only else 100).all()
+    q = q.order_by(HrNotice.published_at.desc(), HrNotice.id.desc())
+    rows = q.limit(20).all() if unread_only else paginate_query(q)[0]
     return res("ok", [{**_brief(n), "read": n.id in read} for n in rows])
 
 

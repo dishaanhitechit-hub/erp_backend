@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from datetime import datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.pmMaster import PMMaster
 from app.cloudinary_uploader import upload_file_to_bunny
@@ -100,7 +101,7 @@ def create_pm_id(request, user_id):
 
 def get_pm_id_list():
     try:
-        rows = PMMaster.query.filter_by(status="Active").order_by(PMMaster.id.desc()).all()
+        rows = paginate_query(PMMaster.query.filter_by(status="Active").order_by(PMMaster.id.desc()))[0]
         data = []
         for p in rows:
             data.append({

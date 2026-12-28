@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 from decimal import Decimal
 import uuid as _uuid
@@ -303,7 +304,7 @@ def get_journal_entry_list(data):
         if data.get("toDate"):
             query = query.filter(JournalEntryMaster.entry_date <= data["toDate"])
 
-        rows = query.order_by(JournalEntryMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(JournalEntryMaster.id.desc()))[0]
 
         def _cr_label(entry):
             for line in entry.lines:

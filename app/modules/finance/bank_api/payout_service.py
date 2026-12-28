@@ -29,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.bankCash import BankCash
 from app.models.bankPayout import ACTIVE_STATUSES, FINAL_STATUSES, OPEN_STATUSES, BankApiLog, BankPayout
 from app.models.billPaymentReceipt import BillPaymentReceiptMaster
@@ -611,7 +612,7 @@ def list_payouts(args):
     # releaser: _username() then finds the user already loaded
     q = q.options(selectinload(BankPayout.bill_payment), selectinload(BankPayout.debit_account),
                   selectinload(BankPayout.vendor), selectinload(BankPayout.releaser))
-    return [payout_payload(p) for p in q.order_by(BankPayout.id.desc()).limit(2000).all()]
+    return [payout_payload(p) for p in paginate_query(q.order_by(BankPayout.id.desc()))[0]]
 
 
 def get_payout(payout_id):

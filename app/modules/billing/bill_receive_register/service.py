@@ -3,6 +3,7 @@ from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 import uuid as _uuid_lib
 
@@ -273,9 +274,9 @@ def get_brr_list(data):
         if data.get("search"):
             query = query.filter(BrrMaster.brr_no.ilike(f"%{data.get('search')}%"))
 
-        rows = (query.options(selectinload(BrrMaster.vendor), selectinload(BrrMaster.order),
+        rows = (paginate_query(query.options(selectinload(BrrMaster.vendor), selectinload(BrrMaster.order),
                               selectinload(BrrMaster.pw_order))
-                .order_by(BrrMaster.id.desc()).all())
+                .order_by(BrrMaster.id.desc()))[0])
 
         # 1 BRR → 1 BRB: the latest BRB (non-rejected preferred; fallback to latest rejected)
         latest, latest_active = {}, {}

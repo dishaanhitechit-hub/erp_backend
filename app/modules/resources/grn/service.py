@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from collections import defaultdict
 from decimal import Decimal
@@ -506,8 +507,8 @@ def get_grn_list(data):
                 GrnMaster.grn_no.ilike(f"%{data.get('search')}%")
             )
 
-        rows = (query.options(selectinload(GrnMaster.order), selectinload(GrnMaster.vendor))
-                .order_by(GrnMaster.id.desc()).all())
+        rows = (paginate_query(query.options(selectinload(GrnMaster.order), selectinload(GrnMaster.vendor))
+                .order_by(GrnMaster.id.desc()))[0])
 
         result = []
         for row in rows:

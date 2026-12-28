@@ -2,6 +2,7 @@
 from datetime import timedelta
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.planning import PlanMonthlyPlan, PlanMicroItem, PlanProgressEntry
 from app.models.user import User
 from app.response import res
@@ -196,7 +197,7 @@ def list_entries(args):
     if args.get("activityKey"):
         q = q.filter(PlanProgressEntry.activity_key == args["activityKey"])
     acts = current_activities(project)
-    rows = q.order_by(PlanProgressEntry.entry_date.desc(), PlanProgressEntry.id.desc()).limit(2000).all()
+    rows = paginate_query(q.order_by(PlanProgressEntry.entry_date.desc(), PlanProgressEntry.id.desc()))[0]
     return res("Progress entries", [_entry_dict(e, acts) for e in rows], 200)
 
 

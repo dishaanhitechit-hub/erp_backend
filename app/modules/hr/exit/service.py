@@ -17,6 +17,7 @@ from flask_jwt_extended import get_jwt, get_jwt_identity
 from sqlalchemy import func
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.employee import Employee
 from app.models.employee_exit import EmployeeExit, EXIT_TYPES, DEFAULT_CLEARANCE
@@ -147,7 +148,7 @@ def list_exits(args):
     if search:
         q = q.filter(db.or_(Employee.full_name.ilike(f"%{search}%"), Employee.emp_code.ilike(f"%{search}%"),
                             EmployeeExit.exit_no.ilike(f"%{search}%")))
-    rows = q.order_by(EmployeeExit.id.desc()).all()
+    rows = paginate_query(q.order_by(EmployeeExit.id.desc()))[0]
     today = date.today()
     out = []
     for x in rows:

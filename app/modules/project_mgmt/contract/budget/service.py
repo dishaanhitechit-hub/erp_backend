@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 import uuid as _uuid
 
@@ -592,7 +593,7 @@ def get_budget_list(args):
             )
 
         from sqlalchemy.orm import joinedload
-        rows = query.options(joinedload(BudgetMaster.creator)).order_by(BudgetMaster.id.desc()).all()
+        rows = paginate_query(query.options(joinedload(BudgetMaster.creator)).order_by(BudgetMaster.id.desc()))[0]
 
         result = [
             {

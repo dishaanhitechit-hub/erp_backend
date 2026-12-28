@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 import uuid as _uuid
 
@@ -624,7 +625,7 @@ def get_srb_list(data):
                 SaleReceiptBillingMaster.workflow_status == data.get("workflowStatus")
             )
 
-        rows = query.order_by(SaleReceiptBillingMaster.id.asc()).all()
+        rows = paginate_query(query.order_by(SaleReceiptBillingMaster.id.asc()))[0]
 
         result = [
             {
@@ -1137,7 +1138,7 @@ def get_srb_list_by_project(params):
                 SaleReceiptBillingMaster.srb_no.ilike(term)
             )
 
-        rows = query.order_by(SaleReceiptBillingMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(SaleReceiptBillingMaster.id.desc()))[0]
 
         result = [
             {

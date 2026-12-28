@@ -38,6 +38,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.advanceAdjustment import AdvanceAdjustmentMaster, AdvanceAdjustmentLine
 from app.models.billPaymentReceipt import (
     BillPaymentReceiptMaster, BillPaymentReceiptItem, BillPaymentReceiptGst,
@@ -797,7 +798,7 @@ def get_adjustment_list(data, user_id=None):
         M = AdvanceAdjustmentMaster
         q = q.options(selectinload(M.vendor), selectinload(M.payment_request), selectinload(M.purchase_bill),
                       selectinload(M.creator), selectinload(M.canceller), selectinload(M.lines))
-        rows = [adjustment_payload(a) for a in q.order_by(M.id.desc()).all()]
+        rows = [adjustment_payload(a) for a in paginate_query(q.order_by(M.id.desc()))[0]]
         return res("Advance adjustments fetched", rows, 200)
     except Exception as e:
         return _err(e, 500)

@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.batchingPlant import BatchingPlantMaster
 from app.models.ORDER_projectwork import ProjectWorkOrderMaster
 from app.models.vendor import Vendor
@@ -218,7 +219,7 @@ def get_batching_plant_list(data):
                 BatchingPlantMaster.despatch_no.ilike(f"%{data['search']}%")
             )
 
-        rows = query.order_by(BatchingPlantMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(BatchingPlantMaster.id.desc()))[0]
 
         result = []
         for row in rows:

@@ -4,6 +4,7 @@ from datetime import datetime, date, time
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.project import Project
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
@@ -144,7 +145,7 @@ def get_registry_list(request):
         query = ConcreteRegistry.query
         if project_code:
             query = query.filter_by(projectcode=project_code)
-        registries = query.order_by(ConcreteRegistry.id.desc()).all()
+        registries = paginate_query(query.order_by(ConcreteRegistry.id.desc()))[0]
         data = [_registry_dict(r) for r in registries]
         return res("Concrete Registry list", data, 200)
     except ValueError as e:

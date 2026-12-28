@@ -228,7 +228,7 @@ def _mine(series_id, user_id):
 def list_series(user_id):
     user_id = _uid(user_id)
     rows = (MisTaskSeries.query.filter_by(user_id=user_id)
-            .order_by(MisTaskSeries.is_active.desc(), MisTaskSeries.id.desc()).limit(200).all())
+            .order_by(MisTaskSeries.is_active.desc(), MisTaskSeries.id.desc()).all())
     made = dict(db.session.query(MisTask.series_id, db.func.count()).filter(
         MisTask.series_id.in_([s.id for s in rows] or [-1])).group_by(MisTask.series_id))
     return res("ok", [_out(s, made.get(s.id)) for s in rows])

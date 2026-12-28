@@ -344,7 +344,7 @@ def list_requests(args):
         rows = q.offset((page - 1) * limit).limit(limit).all() if limit else q.all()
         set_pagination(total, page, limit)
     else:
-        rows = q.limit(2000).all()
+        rows = q.all()
 
     names = _names({r.requested_by for r in rows} | {r.decided_by for r in rows if r.decided_by})
     data = [_payload(r, names=names, user_id=user_id) for r in rows]

@@ -4,6 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from sqlalchemy import func
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 import uuid as _uuid
 
@@ -1703,9 +1704,9 @@ def get_bill_payment_list(data):
             )
 
         M = BillPaymentReceiptMaster
-        rows = (query.options(selectinload(M.payment_request), selectinload(M.journal_entry),
+        rows = (paginate_query(query.options(selectinload(M.payment_request), selectinload(M.journal_entry),
                               selectinload(M.purchase_bill), selectinload(M.vendor), selectinload(M.creator))
-                .order_by(M.id.desc()).all())
+                .order_by(M.id.desc()))[0])
 
         result = [
             {

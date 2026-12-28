@@ -206,7 +206,7 @@ def list_people(params):
     search = (params.get("search") or "").strip()
     if search:
         q = q.filter(db.or_(GangMember.name.ilike(f"%{search}%"), GangMember.mobile.ilike(f"%{search}%")))
-    rows = q.order_by(GangMember.name).limit(500).all()
+    rows = q.order_by(GangMember.name).all()
     return res("ok", [{"id": m.id, "name": m.name, "skill": m.skill, "mobile": m.mobile, "location": m.location}
                       for m in rows])
 
