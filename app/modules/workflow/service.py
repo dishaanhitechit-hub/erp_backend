@@ -16,7 +16,7 @@ from app.models.brrMaster import BrrMaster
 from app.models.paymentRequest import PaymentRequestMaster
 from app.models.bvsMaster import BvsMaster
 from app.models.bssMaster import BssMaster
-from app.models.machineryLogBook import MachineryLogBook
+from app.models.machineryLogBook import LogBookEntry, MachineryLogBook
 from app.models.enquiry_master import EnquiryMaster
 from app.models.ORDER_projectwork import ProjectWorkOrderMaster
 
@@ -107,6 +107,12 @@ MODULE_MAP = {
     "log_sheet": {
         "model":    MachineryLogBook,
         "no_field": "log_book_no",
+    },
+
+    # same approval path as log_sheet (workflow_module_alias), own history
+    "log_entry": {
+        "model":    LogBookEntry,
+        "no_field": "log_uid",
     },
 
     "enquiry": {

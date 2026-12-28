@@ -113,7 +113,7 @@ UNAPPROVE_MODULES = {
                                    "Log Book Entry")],
                         "history": "log_sheet", "doc": "log_book_no"},
     "log_entry":       {"model": "app.models.machineryLogBook:LogBookEntry",
-                        "history": "log_sheet", "doc": "log_uid"},
+                        "history": "log_entry", "doc": "log_uid"},
     "batching":        {"model": "app.models.batchingPlant:BatchingPlantMaster", "dep": "BATCHING_PLANT",
                         "history": "batching", "wa": "batching_plant", "doc": "despatch_no"},
     "dlr":             {"model": "app.models.dlrMaster:DlrMaster", "dep": "DLR",

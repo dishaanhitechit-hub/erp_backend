@@ -14,6 +14,7 @@ from app.modules.resources.machinery_mgmt.service import (
     reback_log_book,
     reject_log_book,
     get_log_book_history,
+    get_log_book_last_entry,
     # log entry
     create_log_entry,
     get_log_entry_list,
@@ -127,6 +128,20 @@ def api_log_book_history(log_book_id):
     if not _can_view():
         return _no_access()
     return get_log_book_history(log_book_id)
+
+
+# Last entry of the log book and from when the next one may start.
+# entryId: the entry being edited (left out of the search).
+@machinery_bp.route("/log-book/last-entry/<int:log_book_id>", methods=["GET"])
+@jwt_required()
+def api_log_book_last_entry(log_book_id):
+    if not _can_view():
+        return _no_access()
+    return get_log_book_last_entry(
+        log_book_id,
+        project_code=request.args.get("projectCode"),
+        entry_id=request.args.get("entryId", type=int),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════

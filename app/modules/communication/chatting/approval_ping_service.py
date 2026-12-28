@@ -18,6 +18,7 @@ APPROVAL_PING_MODULES = [
     "payment_request",
     "payment_request_journal",
     "log_sheet",
+    "log_entry",
 ]
 
 

@@ -1,13 +1,23 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
 from app.extensions import db
 from datetime import datetime
 
 from app.models.machineryLogBook import MachineryLogBook, LogBookEntry
 from app.models.ORDER_projectwork import ProjectWorkOrderMaster
 from app.response import res
-from app.utils.date_utils import parse_date
+from app.utils.date_utils import parse_date, parse_time
 from app.utils.audit_utils import audit_fields as _audit
+from app.modules.resources.machinery_mgmt.log_chronology import (
+    book_summaries,
+    check_order,
+    entry_window,
+    fmt_at,
+    lock_log_book,
+    period_of,
+    running_minutes,
+)
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -20,7 +30,8 @@ from app.modules.work_flow import (
     get_my_approval_status,
 )
 
-_MODULE = "log_sheet"
+_MODULE = "log_sheet"           # approval path (creators, approvers) of log books and log entries
+_ENTRY_HISTORY = "log_entry"    # log entries keep their own approval history; log books use _MODULE
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -140,12 +151,20 @@ def get_log_book_list(data):
                 MachineryLogBook.log_book_no.ilike(f"%{data.get('search')}%")
             )
 
-        rows = query.order_by(MachineryLogBook.id.desc()).all()
+        rows = query.options(
+            joinedload(MachineryLogBook.party_order).joinedload(ProjectWorkOrderMaster.vendor)
+        ).order_by(MachineryLogBook.id.desc()).all()
+
+        summaries = book_summaries(data.get("projectCode"))
 
         result = []
         for row in rows:
+            summary = summaries.get(row.id) or {}
             result.append({
                 "id":               row.id,
+                "createdTs":        created_ts(row.created_at),
+                "entryCount":       summary.get("entryCount", 0),
+                "lastEntryTill":    summary.get("lastEntryTill"),
                 "logBookNo":        row.log_book_no,
                 "createDate":       _fmt_date(row.create_date),
                 "projectCode":      row.project_code,
@@ -592,6 +611,32 @@ def get_pw_orders_for_log_book(data):
 
 
 # ══════════════════════════════════════════════════════════════════
+# LOG BOOK — 11. LAST ENTRY (from when the next log entry may start)
+# ══════════════════════════════════════════════════════════════════
+
+def get_log_book_last_entry(log_book_id, project_code, entry_id=None):
+    try:
+
+        if not project_code:
+            return res("projectCode required", [], 400)
+
+        lb = MachineryLogBook.query.get(log_book_id)
+        if not lb or lb.project_code != project_code:
+            return res("Log Book not found in this project", [], 404)
+
+        entry = LogBookEntry.query.filter_by(id=entry_id, log_book_id=lb.id).first() if entry_id else None
+
+        return res("Last log entry fetched", {
+            "logBookId": lb.id,
+            "logBookNo": lb.log_book_no,
+            **entry_window(lb.id, entry),
+        }, 200)
+
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
 # ENTRY — 1. CREATE
 # ══════════════════════════════════════════════════════════════════
 
@@ -606,17 +651,23 @@ def create_log_entry(data, user_id):
         if not log_book_id:
             return res("logBookId required", [], 400)
 
-        lb = MachineryLogBook.query.get(log_book_id)
-        if not lb:
-            return res("Log Book not found", [], 404)
+        lb = lock_log_book(log_book_id)
+        if not lb or lb.project_code != data.get("projectCode"):
+            db.session.rollback()
+            return res("Log Book not found in this project", [], 404)
+
+        running_date = parse_date(data.get("runningDate"), "runningDate")
+        start_time   = parse_time(data.get("runningStartTime"), "runningStartTime")
+        finish_time  = parse_time(data.get("runningFinishTime"), "runningFinishTime")
+        check_order(lb, running_date, start_time, finish_time)
 
         entry = LogBookEntry(
             log_uid              = generate_log_uid(),
-            log_book_id          = log_book_id,
-            project_code         = data.get("projectCode"),
-            running_date         = parse_date(data.get("runningDate"), "runningDate") or None,
-            running_start_time   = data.get("runningStartTime") or None,
-            running_finish_time  = data.get("runningFinishTime") or None,
+            log_book_id          = lb.id,
+            project_code         = lb.project_code,
+            running_date         = running_date,
+            running_start_time   = start_time,
+            running_finish_time  = finish_time,
             project_sub_location = data.get("projectSubLocation"),
             segment_layer        = data.get("segmentLayer"),
             work_monitoring_by   = data.get("workMonitoringBy"),
@@ -667,10 +718,21 @@ def get_log_entry_list(data):
         if data.get("search"):
             query = query.filter(LogBookEntry.log_uid.ilike(f"%{data.get('search')}%"))
 
-        rows = query.order_by(LogBookEntry.id.desc()).all()
+        # newest running time first (entries without a date last)
+        rows = query.options(
+            joinedload(LogBookEntry.log_book)
+            .joinedload(MachineryLogBook.party_order)
+            .joinedload(ProjectWorkOrderMaster.vendor)
+        ).order_by(
+            LogBookEntry.running_date.is_(None),
+            LogBookEntry.running_date.desc(),
+            LogBookEntry.running_start_time.desc(),
+            LogBookEntry.id.desc(),
+        ).all()
 
         result = []
         for row in rows:
+            period = period_of(row)
             result.append({
                 "id":               row.id,
                 "createdTs": created_ts(getattr(row, "created_at", None)),
@@ -683,6 +745,9 @@ def get_log_entry_list(data):
                 "runningDate":      _fmt_date(row.running_date),
                 "runningStartTime": _fmt_time(row.running_start_time),
                 "runningFinishTime":_fmt_time(row.running_finish_time),
+                "runningTill":      fmt_at(period[1]) if period and row.running_finish_time else None,
+                "runningMinutes":   running_minutes(row),
+                "operatorName":     row.operator_name,
                 "workflowStatus":   row.workflow_status,
             })
 
@@ -762,12 +827,22 @@ def edit_log_entry(entry_id, data, user_id):
         if not allowed:
             return res("You are not Log Entry creator", [], 403)
 
-        if data.get("runningDate"):
-            entry.running_date = parse_date(data.get("runningDate"), "runningDate")
-        if data.get("runningStartTime"):
-            entry.running_start_time = data.get("runningStartTime")
-        if data.get("runningFinishTime"):
-            entry.running_finish_time = data.get("runningFinishTime")
+        lb = lock_log_book(data.get("logBookId") or entry.log_book_id)
+        if not lb or lb.project_code != entry.project_code:
+            db.session.rollback()
+            return res("Log Book not found in this project", [], 404)
+
+        running_date = parse_date(data.get("runningDate"), "runningDate") or entry.running_date
+        start_time   = parse_time(data.get("runningStartTime"), "runningStartTime") or entry.running_start_time
+        finish_time  = parse_time(data.get("runningFinishTime"), "runningFinishTime") or entry.running_finish_time
+        # moved to another log book: it has no place there yet, so it goes after the last entry
+        check_order(lb, running_date, start_time, finish_time,
+                    entry=entry if entry.log_book_id == lb.id else None)
+
+        entry.log_book_id         = lb.id
+        entry.running_date        = running_date
+        entry.running_start_time  = start_time
+        entry.running_finish_time = finish_time
         if data.get("projectSubLocation"):
             entry.project_sub_location = data.get("projectSubLocation")
         if data.get("segmentLayer"):
@@ -813,6 +888,9 @@ def submit_log_entry(entry_id, submitted_by=None):
         if entry.workflow_status not in ["Draft", "Reback"]:
             return res("Log Entry already submitted", [], 400)
 
+        check_order(lock_log_book(entry.log_book_id), entry.running_date,
+                    entry.running_start_time, entry.running_finish_time, entry=entry)
+
         if entry.workflow_status == "Reback":
             entry.current_level = 0
 
@@ -832,7 +910,7 @@ def submit_log_entry(entry_id, submitted_by=None):
 
         create_history(
             project_code = entry.project_code,
-            module_code  = _MODULE,
+            module_code  = _ENTRY_HISTORY,
             record_id    = entry.id,
             level_no     = entry.current_level,
             action       = "SUBMIT",
@@ -889,7 +967,7 @@ def approve_log_entry(entry_id, approved_by=None, comments=None):
         if next_level:
             create_history(
                 project_code = entry.project_code,
-                module_code  = _MODULE,
+                module_code  = _ENTRY_HISTORY,
                 record_id    = entry.id,
                 level_no     = entry.current_level,
                 action       = "APPROVE",
@@ -901,7 +979,7 @@ def approve_log_entry(entry_id, approved_by=None, comments=None):
         else:
             create_history(
                 project_code = entry.project_code,
-                module_code  = _MODULE,
+                module_code  = _ENTRY_HISTORY,
                 record_id    = entry.id,
                 level_no     = entry.current_level,
                 action       = "FINAL_APPROVE",
@@ -964,7 +1042,7 @@ def reback_log_entry(entry_id, reback_by=None, comments=None):
 
         create_history(
             project_code = entry.project_code,
-            module_code  = _MODULE,
+            module_code  = _ENTRY_HISTORY,
             record_id    = entry.id,
             level_no     = entry.current_level,
             action       = "REBACK",
@@ -1022,7 +1100,7 @@ def reject_log_entry(entry_id, rejected_by=None, comments=None):
 
         create_history(
             project_code = entry.project_code,
-            module_code  = _MODULE,
+            module_code  = _ENTRY_HISTORY,
             record_id    = entry.id,
             level_no     = entry.current_level,
             action       = "REJECT",
@@ -1060,7 +1138,7 @@ def get_log_entry_history(entry_id):
         if not entry:
             return res("Log Entry not found", [], 404)
 
-        rows = get_history(_MODULE, entry.id)
+        rows = get_history(_ENTRY_HISTORY, entry.id)
 
         data = []
         for row in rows:
