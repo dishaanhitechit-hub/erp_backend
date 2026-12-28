@@ -2,6 +2,7 @@ import json
 import time
 from datetime import date, timedelta
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.employee import Employee
 from app.cloudinary_uploader import upload_file_to_bunny
@@ -26,7 +27,7 @@ def get_all_employees(data):
     if status:
         q = q.filter(Employee.employee_status == status)
 
-    employees = q.order_by(Employee.full_name).all()
+    employees = paginate_query(q.order_by(Employee.full_name))[0]
     return res("ok", [e.to_dict() for e in employees])
 
 

@@ -34,6 +34,7 @@ from flask import g
 from sqlalchemy import and_, func, or_
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.bankCash import BankCash, BankCashProject
 from app.models.bankStatement import BankStatementBatch, BankTransaction, BankTransactionLink, BankTransactionLog
@@ -522,7 +523,7 @@ def list_batches(args, user_id):
             if not allowed:
                 return res("History fetched", [], 200)
             q = q.filter(BankStatementBatch.bank_account_id.in_(allowed))
-        batches = q.order_by(BankStatementBatch.id.desc()).limit(500).all()
+        batches = paginate_query(q.order_by(BankStatementBatch.id.desc()))[0]
         linked = dict(db.session.query(BankTransaction.import_batch_id, func.count(BankTransaction.id))
                       .filter(BankTransaction.import_batch_id.in_([b.id for b in batches] or [0]),
                               _status_filter("Mapped"))

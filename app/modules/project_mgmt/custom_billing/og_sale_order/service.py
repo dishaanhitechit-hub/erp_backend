@@ -2,6 +2,7 @@ from app.utils.date_utils import created_ts
 from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 import uuid as _uuid
 import json
@@ -318,7 +319,7 @@ def get_og_sale_order_list(data):
                 )
             )
 
-        rows = query.order_by(OgSaleOrderMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(OgSaleOrderMaster.id.desc()))[0]
 
         from app.models.ogSaleOrder import OgSaleOrderAmendment
         amd_count, amd_open = {}, {}

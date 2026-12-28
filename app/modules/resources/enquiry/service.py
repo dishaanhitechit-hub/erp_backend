@@ -2,6 +2,7 @@ from datetime import datetime
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.indent_master import IndentMaster
 from app.models.indent_item import IndentItem
@@ -304,9 +305,8 @@ def get_enquiry_list(filters=None):
                 )
 
         enquiries = (
-            query
-            .order_by(EnquiryMaster.id.desc())
-            .all()
+            paginate_query(query
+            .order_by(EnquiryMaster.id.desc()))[0]
         )
 
         data = []

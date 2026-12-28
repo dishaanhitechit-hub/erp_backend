@@ -1057,7 +1057,7 @@ def list_reopen_requests(args, user_id):
         rows = _decidable_requests(user_id)
     elif scope == "mine":
         rows = (MisTaskReopenRequest.query.filter_by(requested_by=user_id)
-                .order_by(MisTaskReopenRequest.created_at.desc()).limit(100).all())
+                .order_by(MisTaskReopenRequest.created_at.desc()).all())
     else:
         raise _Err("scope must be decide or mine")
     return res("ok", [r.to_dict() for r in rows])

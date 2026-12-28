@@ -3,6 +3,7 @@ from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 import uuid as _uuid
 import json
@@ -763,7 +764,7 @@ def get_purchase_bill_list(data):
                 )
             )
 
-        rows = query.order_by(PurchaseBillMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(PurchaseBillMaster.id.desc()))[0]
 
         result = [
             {

@@ -8,6 +8,7 @@ import uuid
 from datetime import date, datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.asset import Asset
 from app.models.assetMgmt import AssetBatch, AssetOpeningLine, AssetOpeningRegistration
 from app.models.project import Project
@@ -333,6 +334,6 @@ def list_(args):
         q = q.filter(AssetOpeningRegistration.project_code == args["projectCode"])
     if args.get("status"):
         q = q.filter(AssetOpeningRegistration.workflow_status.in_(args["status"].split(",")))
-    rows = q.order_by(AssetOpeningRegistration.id.desc()).all()
+    rows = paginate_query(q.order_by(AssetOpeningRegistration.id.desc()))[0]
     read_ahead(User, [i for r in rows for i in (r.created_by, r.approved_by)])
     return res("Opening registrations", [_out(r, full=False) for r in rows], 200)

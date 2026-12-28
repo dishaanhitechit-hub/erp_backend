@@ -13,6 +13,8 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from app.extensions import db
+from app.utils.batch_reads import read_ahead
+from app.utils.pagination import paginate_query
 from app.models.asset import Asset
 from app.models.assetMgmt import (
     AssetBatch, AssetEarmark, AssetLedger, AssetLoan, AssetLoanLine, AssetLoanReturn, AssetLoanReturnLine,
@@ -416,4 +418,6 @@ def list_(args):
         q = q.filter(AssetLoanReturn.loan_id == int(args["loanId"]))
     if args.get("status"):
         q = q.filter(AssetLoanReturn.workflow_status.in_(args["status"].split(",")))
-    return res("Loan returns", [out(r, full=False) for r in q.order_by(AssetLoanReturn.id.desc()).all()], 200)
+    rows = paginate_query(q.order_by(AssetLoanReturn.id.desc()))[0]
+    read_ahead(User, [r.created_by for r in rows])
+    return res("Loan returns", [out(r, full=False) for r in rows], 200)

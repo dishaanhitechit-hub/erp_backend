@@ -15,6 +15,7 @@ from flask_jwt_extended import get_jwt, get_jwt_identity
 from sqlalchemy import func
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.hr_letter import HrLetter, LETTER_TYPES
 from app.models.recruitment import Candidate, REASONS
@@ -145,7 +146,7 @@ def list_letters(args):
         q = q.filter(HrLetter.candidate_id == args["candidate_id"])
     if args.get("employee_id"):
         q = q.filter(HrLetter.employee_id == args["employee_id"])
-    return res("ok", [l.to_dict() for l in q.order_by(HrLetter.id.desc()).all()])
+    return res("ok", [l.to_dict() for l in paginate_query(q.order_by(HrLetter.id.desc()))[0]])
 
 
 def get_letter(letter_id):

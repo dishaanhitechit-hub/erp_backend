@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import func
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.employee import Employee
 from app.models.hr_time import (
     DEFAULT_LEAVE_TYPES, HOLIDAY_TYPES, HrAttendance, HrHoliday, HrLeaveLedger, HrLeaveRequest, HrLeaveType,
@@ -386,7 +387,7 @@ def list_requests(args):
         q = q.filter(HrLeaveRequest.to_date >= to_date(args["from"]))
     if args.get("to"):
         q = q.filter(HrLeaveRequest.from_date <= to_date(args["to"]))
-    rows = q.order_by(HrLeaveRequest.id.desc()).limit(1000).all()
+    rows = paginate_query(q.order_by(HrLeaveRequest.id.desc()))[0]
     return res("ok", [r.to_dict() for r in rows])
 
 

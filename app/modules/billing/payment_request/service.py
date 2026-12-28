@@ -46,6 +46,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.brrMaster import BrrMaster
 from app.models.brbMaster import BrbMaster
 from app.models.journalEntry import JournalEntryMaster, JournalEntryLine
@@ -957,7 +958,7 @@ def get_payment_request_list(data, user_id=None):
                 PaymentRequestMaster.journal_voucher_no.ilike(term),
             ))
 
-        rows = query.order_by(PaymentRequestMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(PaymentRequestMaster.id.desc()))[0]
         return res("Payment Request list fetched", _list_payloads(rows), 200)
 
     except ValueError as e:

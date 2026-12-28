@@ -15,6 +15,7 @@ from decimal import Decimal
 from sqlalchemy.orm import selectinload
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.assetMgmt import (
     AssetBatch, AssetLedger, AssetLoan, AssetLoanIncident, AssetLoanLine, AssetPosition, AssetUnit,
 )
@@ -228,8 +229,8 @@ def list_(args):
     if args.get("status"):
         q = q.filter(AssetLoanIncident.workflow_status.in_(args["status"].split(",")))
     line = selectinload(AssetLoanIncident.loan_line)
-    rows = (q.options(selectinload(AssetLoanIncident.loan), selectinload(AssetLoanIncident.unit),
+    rows = (paginate_query(q.options(selectinload(AssetLoanIncident.loan), selectinload(AssetLoanIncident.unit),
                       line.selectinload(AssetLoanLine.batch).selectinload(AssetBatch.asset))
-            .order_by(AssetLoanIncident.id.desc()).all())
+            .order_by(AssetLoanIncident.id.desc()))[0])
     names = usernames(r.created_by for r in rows)
     return res("Loan incidents", [out(r, names) for r in rows], 200)

@@ -6,6 +6,7 @@ per-site / per-status totals so they follow its filters without another call.
 from datetime import datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.gang_tracker import (
     GangMember, GangMobilization, GangMobilizationHistory, GangThread, LabourGang, MOBILIZATION_STATUSES,
@@ -50,7 +51,7 @@ def list_mobilizations(params):
         q = q.filter(db.or_(LabourGang.code.ilike(like), LabourGang.leader_name.ilike(like),
                             GangMobilization.site.ilike(like), LabourGang.trade.ilike(like),
                             LabourGang.contractor.ilike(like), GangMobilization.remarks.ilike(like)))
-    rows = q.order_by(GangMobilization.planned_report_date.asc().nullslast(), GangMobilization.id).all()
+    rows = paginate_query(q.order_by(GangMobilization.planned_report_date.asc().nullslast(), GangMobilization.id))[0]
     return res("ok", [r.to_dict() for r in rows])
 
 

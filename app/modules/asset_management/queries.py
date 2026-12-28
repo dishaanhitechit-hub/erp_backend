@@ -6,6 +6,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import selectinload
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.asset import Asset
 from app.models.assetMgmt import AssetBatch, AssetLedger, AssetOpeningRegistration, AssetPosition, AssetUnit
 from app.models.user import User
@@ -302,6 +303,6 @@ def ledger(args):
         q = q.filter(AssetLedger.txn_date >= d_from)
     if d_to:
         q = q.filter(AssetLedger.txn_date <= d_to)
-    rows = q.order_by(AssetLedger.id.desc()).limit(5000).all()
+    rows = paginate_query(q.order_by(AssetLedger.id.desc()))[0]
     return res("Asset ledger", _ledger_rows(rows), 200)
 

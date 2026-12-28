@@ -6,6 +6,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid
@@ -407,10 +408,10 @@ def get_dc_list(data):
         if data.get("search"):
             query = query.filter(DcMaster.dc_no.ilike(f"%{data.get('search')}%"))
 
-        rows = (query.options(selectinload(DcMaster.from_project), selectinload(DcMaster.from_vendor),
+        rows = (paginate_query(query.options(selectinload(DcMaster.from_project), selectinload(DcMaster.from_vendor),
                               selectinload(DcMaster.order), selectinload(DcMaster.to_project),
                               selectinload(DcMaster.transporter), selectinload(DcMaster.items))
-                .order_by(DcMaster.id.desc()).all())
+                .order_by(DcMaster.id.desc()))[0])
 
         result = []
         for row in rows:

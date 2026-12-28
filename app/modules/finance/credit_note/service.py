@@ -3,6 +3,7 @@ from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime, date
 import uuid as _uuid
 
@@ -218,7 +219,7 @@ def get_credit_note_list(data):
                 )
             )
 
-        rows = query.order_by(CreditNoteMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(CreditNoteMaster.id.desc()))[0]
 
         result = [
             {

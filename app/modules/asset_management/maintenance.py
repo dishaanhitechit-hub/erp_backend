@@ -11,6 +11,7 @@ SRN / bill posts the expense.
 from datetime import date, datetime
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.assetMgmt import AssetLedger, AssetMaintenance
 from app.response import res
 
@@ -218,4 +219,4 @@ def list_(args):
         q = q.filter(AssetMaintenance.unit_id == int(args["unitId"]))
     if args.get("batchId"):
         q = q.filter(AssetMaintenance.batch_id == int(args["batchId"]))
-    return res("Maintenance", out_many(q.order_by(AssetMaintenance.id.desc()).all()), 200)
+    return res("Maintenance", out_many(paginate_query(q.order_by(AssetMaintenance.id.desc()))[0]), 200)

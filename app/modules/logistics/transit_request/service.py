@@ -3,6 +3,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid
@@ -435,9 +436,9 @@ def get_tr_list(data):
                 (TransitRequest.tr_no.ilike(s)) | (TransitRequest.purpose.ilike(s))
             )
 
-        rows = (query.options(selectinload(TransitRequest.order), selectinload(TransitRequest.creator),
+        rows = (paginate_query(query.options(selectinload(TransitRequest.order), selectinload(TransitRequest.creator),
                               selectinload(TransitRequest.items))
-                .order_by(TransitRequest.id.desc()).all())
+                .order_by(TransitRequest.id.desc()))[0])
         dispatched = _dispatched_by_tr([r.id for r in rows])
 
         result = []

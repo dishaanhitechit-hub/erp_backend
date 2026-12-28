@@ -3,6 +3,7 @@ import uuid as _uuid
 from datetime import timedelta
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.planning import PlanMonthlyPlan, PlanMonthlyItem
 from app.response import res
 from app.utils.date_utils import created_ts
@@ -170,7 +171,7 @@ def list_monthly(args):
         q = q.filter(PlanMonthlyPlan.is_current.is_(True))
     if args.get("month"):
         q = q.filter(PlanMonthlyPlan.plan_month == c.parse_month(args["month"]))
-    docs = q.order_by(PlanMonthlyPlan.plan_month.desc(), PlanMonthlyPlan.id.desc()).all()
+    docs = paginate_query(q.order_by(PlanMonthlyPlan.plan_month.desc(), PlanMonthlyPlan.id.desc()))[0]
     c.read_usernames(docs)
     out = [{
         "id": doc.id, "monthlyNo": doc.monthly_no, "month": doc.plan_month.strftime("%Y-%m"),

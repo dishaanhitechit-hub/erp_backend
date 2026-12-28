@@ -21,6 +21,7 @@ from app.models.assetMgmt import AssetBatch, AssetDisposal, AssetDisposalLine, A
 from app.models.issueTracker import AppSetting
 from app.models.user import User
 from app.response import res
+from app.utils.pagination import paginate_query
 
 from .common import LOCK_DISPOSAL_NO, AssetError, asset_names, d, f, iso, next_no, parse_date, parse_money, parse_qty, ts, usernames
 from .doc_flow import EDITABLE, Flow
@@ -291,11 +292,13 @@ def undo_disposal(record, user_id=None, remarks=None):
 
 # ── read ─────────────────────────────────────────────────────────────────────
 
-def out_many(q, full=True):
-    """out() of every disposal of the query, with everything the rows share read once."""
+def out_many(q, full=True, paged=False):
+    """out() of every disposal of the query, with everything the rows share read once.
+    paged: only the page the caller asked for, if any (the list screen)."""
     line = selectinload(AssetDisposal.lines)
-    rows = q.options(selectinload(AssetDisposal.incident), line.selectinload(AssetDisposalLine.batch),
-                     line.selectinload(AssetDisposalLine.unit)).all()
+    q = q.options(selectinload(AssetDisposal.incident), line.selectinload(AssetDisposalLine.batch),
+                  line.selectinload(AssetDisposalLine.unit))
+    rows = paginate_query(q)[0] if paged else q.all()
     shared = {"assets": asset_names({ln.asset_code for x in rows for ln in x.lines}),
               "users": usernames(x.created_by for x in rows), "vouchers": {}}
     if full and rows:
@@ -361,4 +364,4 @@ def list_(args):
         q = q.filter(AssetDisposal.project_code == args["projectCode"])
     if args.get("status"):
         q = q.filter(AssetDisposal.workflow_status.in_(args["status"].split(",")))
-    return res("Asset disposals", out_many(q.order_by(AssetDisposal.id.desc()), full=False), 200)
+    return res("Asset disposals", out_many(q.order_by(AssetDisposal.id.desc()), full=False, paged=True), 200)

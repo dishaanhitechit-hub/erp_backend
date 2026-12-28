@@ -24,6 +24,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.models.bankCash import BankCash
 from app.models.fundHead import (
     FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadPercent, FundHeadShare, FundHeadTransfer,
@@ -638,7 +639,7 @@ def list_transfers(args, user_id=None):
         if args.get("headId"):
             hid = int(args["headId"])
             q = q.filter(db.or_(FundHeadTransfer.from_head_id == hid, FundHeadTransfer.to_head_id == hid))
-        rows = q.order_by(FundHeadTransfer.id.desc()).all()
+        rows = paginate_query(q.order_by(FundHeadTransfer.id.desc()))[0]
         out = []
         approver_of = {}                    # (project, level) -> is this user its approver
         for t in rows:
@@ -1077,7 +1078,7 @@ def list_adjustments(args):
             q = q.filter(FundHeadAdjustment.project_code == args["projectCode"])
         if args.get("status"):
             q = q.filter(FundHeadAdjustment.status == args["status"])
-        rows = q.order_by(FundHeadAdjustment.id.desc()).all()
+        rows = paginate_query(q.order_by(FundHeadAdjustment.id.desc()))[0]
         return res("Adjustments fetched", [_adjustment_json(a) for a in rows], 200)
     except Exception as e:
         return res(str(e), [], 500)

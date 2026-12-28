@@ -8,6 +8,7 @@ from flask import g
 # from pandas.io.pytables import Term
 
 from app.response import res
+from app.utils.pagination import paginate_query
 from app.models.vendor import Vendor, VendorProject
 from app.models.item import Item
 from app.models.asset import *
@@ -227,7 +228,7 @@ def get_all_vendors(ledger_type=None):
         q = q.filter(Vendor.is_debtor == True)
     elif ledger_type == "creditor":
         q = q.filter(Vendor.is_debtor.isnot(True))
-    vendors = q.order_by(Vendor.id.desc()).all()
+    vendors = paginate_query(q.order_by(Vendor.id.desc()))[0]
 
     data = [
         {
@@ -1390,7 +1391,7 @@ def create_asset(data):
 
 
 def get_all_assets():
-    assets = Asset.query.order_by(Asset.id.desc()).all()
+    assets = paginate_query(Asset.query.order_by(Asset.id.desc()))[0]
 
     data = []
 
@@ -2023,7 +2024,7 @@ def get_all_bank_cash(type_filter=None, project_id=None):
         q = q.join(BankCashProject, BankCashProject.bank_cash_id == BankCash.id)\
              .filter(BankCashProject.project_id == project_id)
 
-    records = q.order_by(BankCash.id.desc()).all()
+    records = paginate_query(q.order_by(BankCash.id.desc()))[0]
 
     data = [{
         "id": r.id,

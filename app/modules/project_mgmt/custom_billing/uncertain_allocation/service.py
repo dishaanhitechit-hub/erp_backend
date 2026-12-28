@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy import func
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid_lib
@@ -833,7 +834,7 @@ def get_ua_list(data):
         if data.get("search"):
             query = query.filter(UncertainAllocationMaster.ua_no.ilike(f"%{data.get('search')}%"))
 
-        rows = query.order_by(UncertainAllocationMaster.id.desc()).all()
+        rows = paginate_query(query.order_by(UncertainAllocationMaster.id.desc()))[0]
 
         result = [
             {

@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.gang_tracker import GangMember, GangFollowupLog, trade_case, trade_key, canonical_trade, known_trades, linked_status, comm_status
 
@@ -31,7 +32,7 @@ def list_members(params):
     if skill:
         q = q.filter(db.func.lower(GangMember.skill) == skill.lower())
 
-    members = q.order_by(GangMember.name).all()
+    members = paginate_query(q.order_by(GangMember.name))[0]
     talks = _open_talks_by_member()
     from .gang_service import mobilization_by_member
     mob = mobilization_by_member()

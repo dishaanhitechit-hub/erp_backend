@@ -4,6 +4,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import get_page_params, paginate_query
 from datetime import datetime, date
 from decimal import Decimal
 import uuid as _uuid
@@ -345,7 +346,7 @@ def get_petty_cash_docket_voucher_list(data):
         if data.get("toDate"):
             conds.append(V.voucher_date <= data["toDate"])
 
-        rows = (
+        rows = paginate_query(
             db.session.query(
                 V.id, V.voucher_no, V.voucher_date, V.expenses_by, V.mode_of_payment,
                 V.bank_cash_id, V.payment_ref_id, V.total_amount, V.workflow_status,
@@ -357,8 +358,8 @@ def get_petty_cash_docket_voucher_list(data):
             .outerjoin(User, User.id == V.created_by)
             .filter(*conds)
             .order_by(V.id.desc())
-            .all()
-        )
+        )[0]
+        on_page = [D.voucher_id.in_([r.id for r in rows])] if get_page_params() else []
 
         # CC heads per docket, in line order, without repeats, with the amount
         # spent on each head (lines of the same head are added up)
@@ -366,7 +367,7 @@ def get_petty_cash_docket_voucher_list(data):
         for vid, cc, cc_code, amt in (
             db.session.query(D.voucher_id, D.cc_name, D.cc_code, D.amount)
             .join(V, V.id == D.voucher_id)
-            .filter(*conds, D.cc_name.isnot(None), D.cc_name != "")
+            .filter(*conds, *on_page, D.cc_name.isnot(None), D.cc_name != "")
             .order_by(D.voucher_id, D.sl_no)
         ):
             head = cc_names.setdefault(vid, {}).setdefault(cc, {"ccCode": cc_code, "ccName": cc, "amount": 0.0})

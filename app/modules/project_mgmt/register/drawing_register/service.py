@@ -1,6 +1,7 @@
 from app.utils.date_utils import created_ts
 from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from datetime import datetime
 
 from app.models.drawingRegister import DrawingRegister
@@ -159,7 +160,7 @@ def get_drawing_register_list(data):
                 DrawingRegister.drawing_title.ilike(f"%{data.get('search')}%")
             )
 
-        rows = query.order_by(DrawingRegister.id.desc()).all()
+        rows = paginate_query(query.order_by(DrawingRegister.id.desc()))[0]
 
         result = []
         for row in rows:

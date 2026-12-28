@@ -3,6 +3,7 @@ from datetime import datetime, date
 
 from flask import g
 from app.extensions import db
+from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.manpower import ManpowerWorker
 from app.models.vendor import Vendor
@@ -208,7 +209,7 @@ def create_manpower(request):
 
 def get_all_manpower():
     workers = (
-        ManpowerWorker.query
+        paginate_query(ManpowerWorker.query
         .join(Vendor, Vendor.id == ManpowerWorker.vendor_id, isouter=True)
         .options(joinedload(ManpowerWorker.vendor))
         .filter(
@@ -217,8 +218,7 @@ def get_all_manpower():
                 Vendor.is_debtor.isnot(True),
             )
         )
-        .order_by(ManpowerWorker.id.desc())
-        .all()
+        .order_by(ManpowerWorker.id.desc()))[0]
     )
     read_audit_users(workers)
     return res("Manpower workers fetched", [_serialize(w) for w in workers], 200)
