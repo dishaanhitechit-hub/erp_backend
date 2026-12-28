@@ -1153,10 +1153,13 @@ def update_dc_transit_status(dc_id, new_status, user_id):
         dc.updated_at = datetime.utcnow()
 
         create_history(
+            project_code=_dc_project_code(dc),
             module_code=MODULE_CODE,
             record_id=dc.id,
-            action=f"Transit Status: {new_status}",
-            done_by=user_id,
+            level_no=None,
+            action="TRANSIT_STATUS",
+            action_by=user_id,
+            comments=new_status.replace("_", " "),
         )
         db.session.commit()
         return res(
@@ -1200,10 +1203,12 @@ def upload_dc_pod(dc_id, pod_file, user_id):
         dc.updated_at = datetime.utcnow()
 
         create_history(
+            project_code=_dc_project_code(dc),
             module_code=MODULE_CODE,
             record_id=dc.id,
-            action="POD Uploaded",
-            done_by=user_id,
+            level_no=None,
+            action="POD_UPLOADED",
+            action_by=user_id,
         )
         db.session.commit()
         return res("POD uploaded", {"podFile": pod_url, "podStatus": "Uploaded"}, 200)
@@ -1223,10 +1228,12 @@ def verify_dc_pod(dc_id, user_id):
         dc.updated_by = user_id
         dc.updated_at = datetime.utcnow()
         create_history(
+            project_code=_dc_project_code(dc),
             module_code=MODULE_CODE,
             record_id=dc.id,
-            action="POD Verified",
-            done_by=user_id,
+            level_no=None,
+            action="POD_VERIFIED",
+            action_by=user_id,
         )
         db.session.commit()
         return res("POD verified", {"podStatus": "Verified"}, 200)

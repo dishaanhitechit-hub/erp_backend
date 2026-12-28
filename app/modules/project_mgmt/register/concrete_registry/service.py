@@ -627,7 +627,7 @@ def get_registry_history(registry_id):
             })
 
         steps = get_approval_steps(
-            registry.project_code,
+            registry.projectcode,
             "concrete_register",
             registry,
             rows
@@ -652,7 +652,7 @@ def get_registry_my_approval_status(registry_id, user_id):
         registry = ConcreteRegistry.query.get(registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
-        data = get_my_approval_status(registry.project_code, "concrete_register", registry, user_id)
+        data = get_my_approval_status(registry.projectcode, "concrete_register", registry, user_id)
         return res("Approval status", data, 200)
     except ValueError as e:
         db.session.rollback()

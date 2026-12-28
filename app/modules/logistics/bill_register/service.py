@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid
 import json
+import logging
 
 from app.models.logisticsBill import LogisticsBill, LogisticsBillChallan
 from app.models.dcMaster import DcMaster
@@ -16,15 +17,49 @@ from app.modules.work_flow import (
     is_current_approver,
     get_first_approver,
     get_next_approver,
+    get_gap_level,
     create_history,
-    get_history,
-    get_approval_steps,
+    get_history_view,
     get_my_approval_status,
 )
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 
-MODULE_CODE = "logistics_bill"
+# the page's code: Settings saves the creators and approvers under it
+MODULE_CODE = "logistics_bill_register"
+
+log = logging.getLogger(__name__)
+
+
+def _name_of(user_id):
+    user = User.query.get(user_id) if user_id else None
+    return user.username if user else str(user_id)
+
+
+def _log_step(lb, action, user_id, comments=None, level=None):
+    create_history(
+        project_code=lb.project_code,
+        module_code=MODULE_CODE,
+        record_id=lb.id,
+        level_no=level,
+        action=action,
+        action_by=user_id,
+        comments=comments,
+    )
+
+
+def _state(lb):
+    """The new status, so the page shows it at once."""
+    return {"workflowStatus": lb.workflow_status, "currentLevel": lb.current_level}
+
+
+def _notify(event, lb, **details):
+    """WhatsApp message about a step that is already saved: if it fails, the step stands."""
+    try:
+        event(module_code="logistics_bill", doc_no=lb.lb_no, uuid=lb.lb_uuid,
+              project_code=lb.project_code, record_id=lb.id, **details)
+    except Exception:
+        log.exception("WhatsApp message for logistics bill %s failed", lb.id)
 
 
 def _fmt_date(d):
@@ -576,10 +611,12 @@ def submit_lb(lb_id, submitted_by):
             lb.current_level = first.level_no
             lb.locked = True
 
-        create_history(module_code=MODULE_CODE, record_id=lb.id, action="Submitted", done_by=submitted_by)
+        _log_step(lb, "SUBMIT", submitted_by, level=lb.current_level)
         db.session.commit()
-        wa.on_submit(lb.id, MODULE_CODE)
-        return res("Logistics Bill submitted", {}, 200)
+        if first:
+            _notify(wa.on_submit, lb, submitter_name=_name_of(submitted_by),
+                    approver_user=first.user, current_level=first.level_no)
+        return res("Logistics Bill submitted", _state(lb), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -597,15 +634,20 @@ def approve_lb(lb_id, approved_by, comments=None):
         if not is_current_approver(lb.project_code, MODULE_CODE, lb.current_level, approved_by):
             return res("You are not the current approver", [], 403)
 
-        next_approver = get_next_approver(lb.project_code, MODULE_CODE, lb.current_level)
-        create_history(module_code=MODULE_CODE, record_id=lb.id, action="Approved",
-                       done_by=approved_by, comments=comments, level=lb.current_level)
+        gap = get_gap_level(lb.project_code, MODULE_CODE, lb.current_level)
+        if gap:
+            return res(f"L{gap} is not assigned. Please assign it before approving.", [], 400)
+
+        level = lb.current_level
+        next_approver = get_next_approver(lb.project_code, MODULE_CODE, level)
+        _log_step(lb, "APPROVE" if next_approver else "FINAL_APPROVE", approved_by, comments, level)
 
         if next_approver:
             lb.current_level = next_approver.level_no
             lb.workflow_status = f"Pending_L{next_approver.level_no}"
             db.session.commit()
-            wa.on_approve(lb.id, MODULE_CODE)
+            _notify(wa.on_approve, lb, approver_name=_name_of(approved_by), prev_level=level,
+                    next_approver_user=next_approver.user, next_level=next_approver.level_no)
         else:
             lb.workflow_status = "Approved"
             lb.approved_by = approved_by
@@ -619,9 +661,9 @@ def approve_lb(lb_id, approved_by, comments=None):
                 lb.voucher_id = -lb.id  # negative marker: "posted, journal TBD"
 
             db.session.commit()
-            wa.on_final_approve(lb.id, MODULE_CODE)
+            _notify(wa.on_final_approve, lb, approver_name=_name_of(approved_by), creator_user=lb.creator)
 
-        return res("Logistics Bill approved", {}, 200)
+        return res("Logistics Bill approved", _state(lb), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -636,19 +678,22 @@ def reback_lb(lb_id, reback_by, comments=None):
         if not (lb.workflow_status or "").startswith("Pending"):
             return res("Only Pending bills can be sent for correction", [], 400)
 
+        if not (comments or "").strip():
+            return res("Comments required", [], 400)
+
         if not is_current_approver(lb.project_code, MODULE_CODE, lb.current_level, reback_by):
             return res("You are not the current approver", [], 403)
 
+        level = lb.current_level
         lb.workflow_status = "Correction"
         lb.current_level = 0
         lb.locked = False
         lb.correction_sent_at = datetime.utcnow()
 
-        create_history(module_code=MODULE_CODE, record_id=lb.id, action="Reback",
-                       done_by=reback_by, comments=comments)
+        _log_step(lb, "REBACK", reback_by, comments, level)
         db.session.commit()
-        wa.on_reback(lb.id, MODULE_CODE)
-        return res("Logistics Bill sent for correction", {}, 200)
+        _notify(wa.on_reback, lb, approver_name=_name_of(reback_by), creator_user=lb.creator, comments=comments)
+        return res("Logistics Bill sent for correction", _state(lb), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -663,6 +708,9 @@ def reject_lb(lb_id, rejected_by, comments=None):
         if not (lb.workflow_status or "").startswith("Pending"):
             return res("Only Pending bills can be rejected", [], 400)
 
+        if not (comments or "").strip():
+            return res("Comments required", [], 400)
+
         if not is_current_approver(lb.project_code, MODULE_CODE, lb.current_level, rejected_by):
             return res("You are not the current approver", [], 403)
 
@@ -671,11 +719,10 @@ def reject_lb(lb_id, rejected_by, comments=None):
         lb.rejected_at = datetime.utcnow()
         lb.locked = False
 
-        create_history(module_code=MODULE_CODE, record_id=lb.id, action="Rejected",
-                       done_by=rejected_by, comments=comments)
+        _log_step(lb, "REJECT", rejected_by, comments, lb.current_level)
         db.session.commit()
-        wa.on_reject(lb.id, MODULE_CODE)
-        return res("Logistics Bill rejected", {}, 200)
+        _notify(wa.on_reject, lb, approver_name=_name_of(rejected_by), creator_user=lb.creator, comments=comments)
+        return res("Logistics Bill rejected", _state(lb), 200)
 
     except Exception as e:
         db.session.rollback()
@@ -688,9 +735,7 @@ def get_lb_history(lb_id):
         if not lb:
             return res("Logistics Bill not found", [], 404)
 
-        history = get_history(MODULE_CODE, lb_id)
-        steps = get_approval_steps(lb.project_code, MODULE_CODE)
-        return res("History fetched", {"history": history, "steps": steps}, 200)
+        return res("History fetched", get_history_view(lb.project_code, MODULE_CODE, lb), 200)
 
     except Exception as e:
         return res(str(e), [], 500)
