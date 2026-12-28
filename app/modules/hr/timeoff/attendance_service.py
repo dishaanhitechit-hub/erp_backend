@@ -11,8 +11,11 @@ from app.models.employee import Employee
 from app.models.hr_time import (
     DAY_STATUSES, HrAttendance, HrAttendanceSite, HrLeaveLedger, HrLeaveRequest, HrLeaveType, HrSiteMember,
 )
+from app.models.project import Project
+from app.models.project_role import ProjectUserRole
 from app.models.user import User
 from app.response import res
+from app.utils.background import run_in_background
 
 from . import device_service as dev
 from . import geo
@@ -45,12 +48,41 @@ def _month(args):
         return date(t.year, t.month, 1), date(t.year, t.month, calendar.monthrange(t.year, t.month)[1])
 
 
+def _active_sites():
+    return (HrAttendanceSite.query.filter(HrAttendanceSite.is_active.is_(True), HrAttendanceSite.deleted_at.is_(None))
+            .order_by(HrAttendanceSite.name).all())
+
+
 def sites_for(emp):
-    mapped = [m.site_id for m in HrSiteMember.query.filter_by(employee_id=emp.id).all()] if emp else []
-    q = HrAttendanceSite.query.filter_by(is_active=True)
-    if mapped:
-        q = q.filter(HrAttendanceSite.id.in_(mapped))
-    return q.order_by(HrAttendanceSite.name).all()
+    """The sites this employee must mark at: those of their login's projects, those HR gave to them,
+    and the common ones. Empty when they have no project site and none from HR: they may then mark
+    from anywhere, and a place outside every site is left for HR to settle."""
+    if not emp:
+        return []
+    user = user_of_employee(emp)
+    projects = {p for (p,) in db.session.query(ProjectUserRole.project_id).filter_by(user_id=user.id)} if user else set()
+    given = {m.site_id for m in HrSiteMember.query.filter_by(employee_id=emp.id).all()}
+    sites = _active_sites()
+    own = {x.id for x in sites if x.id in given or (x.project_id and x.project_id in projects)}
+    return [x for x in sites if x.id in own or not x.project_id] if own else []
+
+
+def _open_warnings():
+    return HrAttendance.query.filter_by(site_warning="Open").count()
+
+
+def _settle(a, reason):
+    """Close the warning. A reason given earlier for the same day (check-in, then check-out) is kept."""
+    a.site_warning_reason = f"{a.site_warning_reason}; {reason}" if a.site_warning_reason else reason
+    a.site_warning, a.site_warning_by, a.site_warning_at = "Settled", uid(), datetime.now()
+
+
+def _save_place(att_id, column, lat, lng):
+    """In the background: the address of a point outside every site."""
+    name = geo.address_of(lat, lng)
+    if name:
+        HrAttendance.query.filter_by(id=att_id).update({column: name})
+        db.session.commit()
 
 
 def _hours(a):
@@ -139,7 +171,11 @@ def my_attendance(args):
     today = date.today()
     s = get_settings()
     out = {"employee": emp_brief(me), "month": start.strftime("%Y-%m"), "can_manage": is_hr(PAGE),
-           "can_view_all": _can_view_all(), "settings": s["attendance"], "today": str(today), "server_time": datetime.now().isoformat()}
+           "can_view_all": _can_view_all(),
+           # always true now; app 1.2.0 and older says "ask HR for a site" without it
+           "settings": {**s["attendance"], "allow_outside_if_no_site": True}, "today": str(today), "server_time": datetime.now().isoformat()}
+    if out["can_view_all"]:
+        out["open_warnings"] = _open_warnings()
     if not me:
         return res("ok", out)
     rows = {a.att_date: a for a in HrAttendance.query.filter(
@@ -197,17 +233,21 @@ def mark(data):
             db.session.commit()              # keeps a phone freed from somebody who left
             return refused
 
-    sites = sites_for(me)
+    own = sites_for(me)
     site, dist = None, None
-    if sites:
-        ranked = sorted(((distance_m(lat, lng, float(x.latitude), float(x.longitude)), x) for x in sites), key=lambda p: p[0])
+    # how far outside the boundary each site is, so a big site is not beaten by a nearer small one
+    ranked = sorted(((distance_m(lat, lng, float(x.latitude), float(x.longitude)), x) for x in own or _active_sites()),
+                    key=lambda p: (max(p[0] - p[1].radius_m, 0), p[0]))
+    if ranked:
         dist, site = ranked[0]
         slack = min(acc, 50)                     # forgive a little GPS error, never more than 50 m
-        if dist - slack > site.radius_m:
+        if dist - slack > site.radius_m and not own:
+            site, dist = None, None              # no site of their own: accepted, HR settles it
+        elif dist - slack > site.radius_m:
             return res(f"You are {dist:,} m from {site.name}. Attendance can be marked within {site.radius_m:,} m "
                        f"of the site.", {"distance_m": dist, "site": site.name, "radius_m": site.radius_m}, 400)
-    elif not s["attendance"].get("allow_outside_if_no_site"):
-        return res("No attendance site is set up for you. Ask HR to add your site on Attendance › Sites.", [], 400)
+    outside = site is None
+    note = ". This place is not one of our sites, so HR will check it. Your attendance is counted." if outside else ""
 
     now = datetime.now()
     today = now.date()
@@ -224,13 +264,17 @@ def mark(data):
         a.check_in_at, a.check_in_lat, a.check_in_lng, a.check_in_accuracy = now, lat, lng, acc
         a.check_in_site_id, a.check_in_distance_m = (site.id if site else None), dist
         a.check_in_selfie = selfie
+        if outside:
+            a.site_warning = "Open"
         refused = _commit(phone, now, selfie)
         if refused:
             return refused
+        if outside:
+            run_in_background(_save_place, a.id, "check_in_place", lat, lng)
         msg = f"Checked in at {now:%I:%M %p}" + (f" — {site.name}" if site else "")
         if a.day_type != "Working":
             msg += f". Today is a {'weekly off' if a.day_type == 'Sunday' else 'holiday'}: check out when you finish to claim comp-off."
-        return res(msg, a.to_dict())
+        return res(msg.rstrip(".") + note if note else msg, a.to_dict())
 
     if not a or not a.check_in_at:
         return res("Check in first", [], 400)
@@ -242,10 +286,14 @@ def mark(data):
     a.check_out_at, a.check_out_lat, a.check_out_lng, a.check_out_accuracy = now, lat, lng, acc
     a.check_out_site_id, a.check_out_distance_m = (site.id if site else None), dist
     a.check_out_selfie = selfie
+    if outside:
+        a.site_warning = "Open"                  # also when the check-in was settled: this is another place
     credit = _apply_hours(a, s)
     refused = _commit(phone, now, selfie)
     if refused:
         return refused
+    if outside:
+        run_in_background(_save_place, a.id, "check_out_place", lat, lng)
     msg = f"Checked out at {now:%I:%M %p} — {float(a.work_hours or 0):g} hours"
     if credit:
         if a.comp_off_status == "Pending":
@@ -253,7 +301,7 @@ def mark(data):
             msg += f". Comp-off of {credit:g} day(s) sent for approval."
         else:
             msg += f". {credit:g} day(s) added to your leave."
-    return res(msg, a.to_dict())
+    return res(msg.rstrip(".") + note if note else msg, a.to_dict())
 
 
 def _commit(phone, now, selfie):
@@ -328,6 +376,7 @@ def register(args):
                                 "out": a.check_out_at.strftime("%H:%M") if a and a.check_out_at else None,
                                 "hours": float(a.work_hours) if a and a.work_hours is not None else None,
                                 "src": a.source if a else None, "remarks": a.remarks if a else None,
+                                "warning": a.site_warning if a else None,
                                 "in_selfie": a.check_in_selfie if a else None,
                                 "out_selfie": a.check_out_selfie if a else None}
         rows.append({**emp_brief(e), "cells": cells, "totals": tot})
@@ -391,6 +440,8 @@ def save_record(data):
     a.day_type = day_type(d, s)
     a.status, a.check_in_at, a.check_out_at = status, cin, cout
     a.source, a.remarks, a.edited_by = "HR", remarks, uid()
+    if a.site_warning == "Open" and not _is_me(emp):
+        _settle(a, remarks)                      # HR looked at the day and wrote why
     db.session.flush()
     credit = _apply_hours(a, s) if status in ("Present", "Half Day") else None
     db.session.commit()
@@ -399,10 +450,47 @@ def save_record(data):
     return res("Attendance saved" + (f" — comp-off {credit:g} day(s) {a.comp_off_status.lower()}" if credit else ""), a.to_dict())
 
 
+# ─── marked outside every site ───────────────────────────────────
+
+def _is_me(emp):
+    me = employee_of_user(uid())
+    return bool(me and emp and me.id == emp.id)
+
+
+def warnings(args):
+    if not _can_view_all():
+        return _deny()
+    status = args.get("status") if args.get("status") in ("Open", "Settled") else "Open"
+    rows = (HrAttendance.query.filter_by(site_warning=status)
+            .order_by(HrAttendance.att_date.desc(), HrAttendance.id.desc()).limit(500).all())
+    return res("ok", {"rows": [a.to_dict() for a in rows], "open": _open_warnings(), "can_manage": is_hr(PAGE)})
+
+
+def settle_warning(att_id, data):
+    if not is_hr(PAGE):
+        return _deny()
+    a = HrAttendance.query.filter_by(id=att_id).with_for_update().first()
+    if not a or not a.site_warning:
+        return res("Warning not found", [], 404)
+    if a.site_warning != "Open":
+        return res("This warning is already settled", [], 409)
+    if _is_me(a.employee):
+        return res("You cannot settle your own warning. Another HR person must do it.", [], 403)
+    reason = (data.get("reason") or "").strip()
+    if not reason:
+        return res("Write the reason", [], 400)
+    _settle(a, reason[:500])
+    db.session.commit()
+    return res("Warning settled", a.to_dict())
+
+
 # ─── comp-off ────────────────────────────────────────────────────
 
 def _can_decide_comp_off(a):
     return is_hr(PAGE) or perm(PAGE, "APPROVER") or uid() in _approvers_for(a.employee, get_settings())
+
+
+_PRIVATE = [f"check_{w}_{k}" for w in ("in", "out") for k in ("selfie", "place", "lat", "lng", "accuracy")]
 
 
 def comp_offs(args):
@@ -410,8 +498,12 @@ def comp_offs(args):
     q = HrAttendance.query.filter(HrAttendance.comp_off_status.isnot(None))
     if status != "All":
         q = q.filter(HrAttendance.comp_off_status == status)
-    rows = [a for a in q.order_by(HrAttendance.att_date.desc()).limit(500).all() if _can_decide_comp_off(a)]
-    return res("ok", [a.to_dict() for a in rows])
+    rows = [a.to_dict() for a in q.order_by(HrAttendance.att_date.desc()).limit(500).all() if _can_decide_comp_off(a)]
+    if not _can_view_all():                      # a manager decides on the hours; photos and places are for HR
+        for r in rows:
+            for k in _PRIVATE:
+                r.pop(k, None)
+    return res("ok", rows)
 
 
 def decide_comp_off(att_id, data):
@@ -458,7 +550,8 @@ def decide_comp_off(att_id, data):
 
 def list_sites():
     counts = dict(db.session.query(HrSiteMember.site_id, db.func.count(HrSiteMember.id)).group_by(HrSiteMember.site_id).all())
-    rows = HrAttendanceSite.query.order_by(HrAttendanceSite.is_active.desc(), HrAttendanceSite.name).all()
+    rows = (HrAttendanceSite.query.filter(HrAttendanceSite.deleted_at.is_(None))
+            .order_by(HrAttendanceSite.is_active.desc(), HrAttendanceSite.name).all())
     return res("ok", [x.to_dict(members=counts.get(x.id, 0)) for x in rows])
 
 
@@ -491,8 +584,16 @@ def save_site(data, site_id=None):
     if radius < 20 or radius > 5000:
         return res("Boundary radius must be between 20 m and 5,000 m", [], 400)
     x = HrAttendanceSite.query.get(site_id) if site_id else HrAttendanceSite(created_by=uid())
-    if site_id and not x:
+    if site_id and (not x or x.deleted_at):
         return res("Site not found", [], 404)
+    if "project_id" in data:                     # not sent by app 1.2.0 and older: keep it
+        try:
+            project_id = int(data["project_id"]) if data["project_id"] else None
+        except (TypeError, ValueError):
+            project_id = 0
+        if project_id is not None and not db.session.get(Project, project_id):
+            return res("Project not found", [], 400)
+        x.project_id = project_id
     x.name, x.latitude, x.longitude, x.radius_m = name, lat, lng, radius
     x.address = (data.get("address") or "").strip() or None
     if "is_active" in data:
@@ -500,6 +601,37 @@ def save_site(data, site_id=None):
     db.session.add(x)
     db.session.commit()
     return res("Site saved", x.to_dict())
+
+
+def delete_site(site_id):
+    """Remove a site. One that attendance was marked at is hidden, so old days keep its name."""
+    if not is_hr(PAGE):
+        return _deny()
+    x = db.session.get(HrAttendanceSite, site_id)
+    if not x or x.deleted_at:
+        return res("Site not found", [], 404)
+    used = db.session.query(HrAttendance.id).filter(
+        db.or_(HrAttendance.check_in_site_id == x.id, HrAttendance.check_out_site_id == x.id)).first()
+    HrSiteMember.query.filter_by(site_id=x.id).delete(synchronize_session=False)
+    if used:
+        x.is_active, x.deleted_at = False, datetime.now()
+    else:
+        db.session.delete(x)
+    try:
+        db.session.commit()
+    except IntegrityError:                       # somebody checked in there just now
+        db.session.rollback()
+        return res("The site was used just now. Press Delete again.", [], 409)
+    return res("Site deleted" + (". Old attendance keeps its name." if used else ""), {"id": site_id})
+
+
+def site_projects():
+    """Projects a site can belong to, with the location saved on the project."""
+    if not is_hr(PAGE):
+        return _deny()
+    return res("ok", [{"id": p.id, "code": p.project_code, "name": p.project_name, "latitude": p.site_latitude,
+                       "longitude": p.site_longitude, "radius_m": p.site_radius_m}
+                      for p in Project.query.order_by(Project.project_code).all()])
 
 
 # ─── employee setup: login link + sites ──────────────────────────
@@ -512,16 +644,25 @@ def setup(args):
     for m in HrSiteMember.query.all():
         members.setdefault(m.employee_id, []).append(m.site_id)
     users = {u.id: u for u in User.query.all()}
+    sites = _active_sites()
+    active = {x.id for x in sites}
+    codes = {}
+    for user_id, pid, code in (db.session.query(ProjectUserRole.user_id, Project.id, Project.project_code)
+                               .join(Project, Project.id == ProjectUserRole.project_id).distinct()):
+        codes.setdefault(user_id, {})[pid] = code
     rows = []
     for e in emps:
         linked = user_of_employee(e)
         mgr = users.get(e.reporting_manager_id)
-        rows.append({**emp_brief(e), "site_ids": members.get(e.id, []),
+        mine = codes.get(linked.id, {}) if linked else {}
+        by_project = [x.id for x in sites if x.project_id in mine]
+        given = [i for i in members.get(e.id, []) if i in active]
+        rows.append({**emp_brief(e), "site_ids": given, "project_site_ids": by_project,
+                     "projects": sorted(c or "" for c in mine.values()), "no_site": not (by_project or given),
                      "login": {"id": linked.id, "username": linked.username} if linked else None,
                      "login_by": "link" if e.user_id else ("code" if linked else None),
                      "manager": mgr.username if mgr else None})
-    return res("ok", {"rows": rows, "sites": [x.to_dict() for x in HrAttendanceSite.query.filter_by(is_active=True)
-                                              .order_by(HrAttendanceSite.name).all()]})
+    return res("ok", {"rows": rows, "sites": [x.to_dict() for x in sites]})
 
 
 def save_setup(emp_id, data):

@@ -204,6 +204,30 @@ def att_site_edit(sid):
     return att.save_site(_body(), sid)
 
 
+@attendance_bp.route("/sites/<int:sid>", methods=["DELETE"])
+@jwt_required()
+def att_site_delete(sid):
+    return att.delete_site(sid)
+
+
+@attendance_bp.route("/sites/projects", methods=["GET"])
+@jwt_required()
+def att_site_projects():
+    return att.site_projects()
+
+
+@attendance_bp.route("/warnings", methods=["GET"])
+@jwt_required()
+def att_warnings():
+    return att.warnings(request.args)
+
+
+@attendance_bp.route("/warnings/<int:aid>/decide", methods=["POST"])
+@jwt_required()
+def att_warning_settle(aid):
+    return att.settle_warning(aid, _body())
+
+
 @attendance_bp.route("/setup", methods=["GET"])
 @jwt_required()
 def att_setup():

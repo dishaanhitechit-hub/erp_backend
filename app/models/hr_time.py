@@ -33,7 +33,7 @@ DEFAULT_SETTINGS = {
     "attendance": {
         "full_day_hours": 8,
         "half_day_hours": 4,
-        "allow_outside_if_no_site": False,   # employee with no site mapped and no site at all
+        "allow_outside_if_no_site": False,   # no longer used: people without a site may always check in, with a warning
         "tracking_from": None,               # absences count from this date (default: first attendance marked)
         "device_lock": True,                 # only from the Edox Flow app, one phone per employee (HR approves a change)
         "selfie": "optional",                # off / optional / required at check-in and check-out
@@ -217,7 +217,11 @@ class HrAttendanceSite(db.Model):
     latitude = db.Column(db.Numeric(10, 7), nullable=False)
     longitude = db.Column(db.Numeric(10, 7), nullable=False)
     radius_m = db.Column(db.Integer, nullable=False, default=200)
+    # people of this project mark here. None = a common site, open to everybody (for example Head Office)
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), index=True)
     is_active = db.Column(db.Boolean, default=True)
+    deleted_at = db.Column(db.DateTime)      # deleted after it was used: kept only for the name on old attendance
+    project = db.relationship("Project")
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"))
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
@@ -229,6 +233,9 @@ class HrAttendanceSite(db.Model):
             "latitude": _f(self.latitude),
             "longitude": _f(self.longitude),
             "radius_m": self.radius_m,
+            "project_id": self.project_id,
+            "project_code": self.project.project_code if self.project else None,
+            "project_name": self.project.project_name if self.project else None,
             "is_active": bool(self.is_active),
             "createdTs": created_ts_db(self.created_at),
         }
@@ -238,7 +245,7 @@ class HrAttendanceSite(db.Model):
 
 
 class HrSiteMember(db.Model):
-    """Which sites an employee may mark attendance at. No rows = any active site."""
+    """Extra sites HR gave one employee, besides the sites of their projects."""
     __tablename__ = "hr_attendance_site_members"
 
     id = db.Column(db.Integer, primary_key=True)
@@ -274,6 +281,15 @@ class HrAttendance(db.Model):
     check_out_distance_m = db.Column(db.Integer)
     check_out_selfie = db.Column(db.Text)
 
+    # Marked outside every site by somebody who has no site of their own: the day counts,
+    # and the warning stays Open until HR settles it with a reason.
+    check_in_place = db.Column(db.Text)                          # address of the point
+    check_out_place = db.Column(db.Text)
+    site_warning = db.Column(db.String(10), index=True)          # None / Open / Settled
+    site_warning_reason = db.Column(db.Text)
+    site_warning_by = db.Column(db.Integer, db.ForeignKey("users.id"))
+    site_warning_at = db.Column(db.DateTime)
+
     work_hours = db.Column(db.Numeric(5, 2))
     source = db.Column(db.String(10), default="GPS")           # GPS / HR
     remarks = db.Column(db.Text)
@@ -294,6 +310,7 @@ class HrAttendance(db.Model):
     check_in_site = db.relationship("HrAttendanceSite", foreign_keys=[check_in_site_id])
     check_out_site = db.relationship("HrAttendanceSite", foreign_keys=[check_out_site_id])
     comp_off_leave_type = db.relationship("HrLeaveType")
+    settled_by = db.relationship("User", foreign_keys=[site_warning_by])
 
     __table_args__ = (db.UniqueConstraint("employee_id", "att_date", name="uq_hr_attendance_day"),)
 
@@ -320,6 +337,14 @@ class HrAttendance(db.Model):
             "check_out_lat": _f(self.check_out_lat),
             "check_out_lng": _f(self.check_out_lng),
             "check_out_selfie": self.check_out_selfie,
+            "check_in_accuracy": self.check_in_accuracy,
+            "check_out_accuracy": self.check_out_accuracy,
+            "check_in_place": self.check_in_place,
+            "check_out_place": self.check_out_place,
+            "site_warning": self.site_warning,
+            "site_warning_reason": self.site_warning_reason,
+            "site_warning_by": self.settled_by.username if self.settled_by else None,
+            "site_warning_at": self.site_warning_at.isoformat() if self.site_warning_at else None,
             "work_hours": _f(self.work_hours),
             "source": self.source,
             "remarks": self.remarks,

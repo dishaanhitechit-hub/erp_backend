@@ -15,6 +15,7 @@ from app.utils.runtime_store import hit_rate
 log = logging.getLogger(__name__)
 
 SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+ADDRESS_URL = "https://nominatim.openstreetmap.org/reverse"
 HEADERS = {"User-Agent": "erp-attendance-sites/1.0", "Accept-Language": "en"}
 TIMEOUT = 8
 
@@ -145,6 +146,21 @@ def _search(text):
     r.raise_for_status()
     return [{"name": p.get("display_name") or text, "latitude": round(float(p["lat"]), 7),
              "longitude": round(float(p["lon"]), 7)} for p in r.json()]
+
+
+def address_of(lat, lng):
+    """The address of a point, or None. Sends only the point, rounded to about 10 m: never who it is."""
+    allowed, _ = hit_rate("rl:site-search", 40, 60)
+    if not allowed:
+        return None
+    try:
+        r = requests.get(ADDRESS_URL, headers=HEADERS, timeout=TIMEOUT,
+                         params={"format": "jsonv2", "zoom": 18, "lat": round(lat, 4), "lon": round(lng, 4)})
+        r.raise_for_status()
+        return (r.json().get("display_name") or "")[:500] or None
+    except (requests.RequestException, ValueError, AttributeError) as e:
+        log.warning("address lookup failed: %s", type(e).__name__)
+        return None
 
 
 def find_places(text):
