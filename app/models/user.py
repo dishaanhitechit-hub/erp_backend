@@ -41,6 +41,10 @@ class User(db.Model):
     # The user ↔ employee sync then never links or creates one for it.
     employee_opt_out = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
+    # May log in as HR (app/modules/hr/access.py). Set only by the super admin.
+    hr_access = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    hr_payroll = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())   # + salary pages
+
     global_role_id = db.Column(db.Integer, db.ForeignKey("roles.id"))
 
     created_at = db.Column(db.DateTime, server_default=db.func.now())

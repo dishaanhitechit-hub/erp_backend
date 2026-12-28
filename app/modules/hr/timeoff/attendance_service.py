@@ -14,6 +14,7 @@ from app.models.hr_time import (
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
 from app.models.user import User
+from app.modules.hr.access import OWN, is_own
 from app.response import res
 from app.utils.background import run_in_background
 
@@ -418,6 +419,8 @@ def save_record(data):
     remarks = (data.get("remarks") or "").strip()
     if not emp or not d:
         return res("Employee and date are required", [], 400)
+    if _is_me(emp):
+        return res(OWN, [], 403)
     if d > date.today():
         return res("Cannot mark attendance for a future date", [], 400)
     if status not in DAY_STATUSES:
@@ -440,7 +443,7 @@ def save_record(data):
     a.day_type = day_type(d, s)
     a.status, a.check_in_at, a.check_out_at = status, cin, cout
     a.source, a.remarks, a.edited_by = "HR", remarks, uid()
-    if a.site_warning == "Open" and not _is_me(emp):
+    if a.site_warning == "Open":
         _settle(a, remarks)                      # HR looked at the day and wrote why
     db.session.flush()
     credit = _apply_hours(a, s) if status in ("Present", "Half Day") else None
@@ -453,8 +456,7 @@ def save_record(data):
 # ─── marked outside every site ───────────────────────────────────
 
 def _is_me(emp):
-    me = employee_of_user(uid())
-    return bool(me and emp and me.id == emp.id)
+    return bool(emp) and is_own(emp.id)
 
 
 def warnings(args):
@@ -512,6 +514,8 @@ def decide_comp_off(att_id, data):
         return res("Comp-off claim not found", [], 404)
     if not _can_decide_comp_off(a):
         return res("You cannot decide this comp-off", [], 403)
+    if _is_me(a.employee):
+        return res(OWN, [], 403)
     if a.comp_off_status != "Pending":
         return res(f"Already {a.comp_off_status}", [], 409)
     action = data.get("action")
@@ -671,6 +675,8 @@ def save_setup(emp_id, data):
     e = Employee.query.get(emp_id)
     if not e:
         return res("Employee not found", [], 404)
+    if _is_me(e):
+        return res(OWN, [], 403)
     if "user_id" in data:
         from app.modules.hr.employee import user_link
         u_id = int(data["user_id"]) if data.get("user_id") else None

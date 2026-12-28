@@ -12,6 +12,7 @@ Who may do what
         because the chart is the same for all of them.
     Never departments, posts or the MD / CEO.
   * org_structure.VIEW (or EDIT outside HR): sees the chart with the people of those projects.
+  * An HR login (app/modules/hr/access.py) sees the whole chart; its editing rights are the ones above.
   * Super admin only sets page rights, in Settings, and has no access here.
 
 Rights are read from the database, not from the token of whichever project is open.
@@ -32,6 +33,7 @@ from app.models.project_role import ProjectUserRole
 from app.models.role import Role
 from app.models.team import ProjectTeam, designation_key
 from app.models.user import User
+from app.modules.hr.access import in_hr
 from app.modules.hr.org import positions as chart
 from app.modules.mis.common import MisError, api, parse_int, uid
 from app.response import res
@@ -60,6 +62,8 @@ class Access:
         self.view, self.ranks, self.all_rank = set(), {}, None
         if not self.manage:
             self._read_rights()
+            if in_hr():                                              # an HR login looks at the whole company
+                self.view |= {i for (i,) in db.session.query(Project.id)}
 
     def _read_rights(self):
         entry_of = {e.p.slot: e for e in self.entries if not e.p.is_department}

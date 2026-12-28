@@ -11,7 +11,7 @@ Every letter gets a reference number on save (OL/2026-27/0001) and a print page 
 import json
 from datetime import date
 
-from flask_jwt_extended import get_jwt, get_jwt_identity
+from flask_jwt_extended import get_jwt_identity
 from sqlalchemy import func
 
 from app.extensions import db
@@ -20,6 +20,7 @@ from app.response import res
 from app.models.hr_letter import HrLetter, LETTER_TYPES
 from app.models.recruitment import Candidate, REASONS
 from app.models.employee import Employee
+from app.modules.hr.access import holds, own_refused
 
 PAGE_CODE = {"offer": "offer_letter", "appointment": "appointment_letter",
              "relieving": "employee_fnf", "experience": "employee_fnf"}
@@ -58,8 +59,7 @@ def _user_name():
 
 
 def can(letter_type, action):
-    perms = (get_jwt() or {}).get("permissions", {})
-    return bool(perms.get(f"{PAGE_CODE.get(letter_type, 'offer_letter')}.{action}"))
+    return holds(PAGE_CODE.get(letter_type, "offer_letter"), action)
 
 
 def _deny(letter_type, action):
@@ -284,6 +284,8 @@ def create_letter(data):
     emp = Employee.query.get(data["employee_id"]) if data.get("employee_id") else None
     if not cand and not emp:
         return res("Select the candidate or employee", {}, 400)
+    if emp and own_refused(emp.id):
+        return own_refused(emp.id)
 
     if letter_type == "offer":
         if not cand:
@@ -326,6 +328,8 @@ def update_letter(letter_id, data):
     denied = _deny(letter.letter_type, "EDIT")
     if denied:
         return denied
+    if own_refused(letter.employee_id):
+        return own_refused(letter.employee_id)
     if letter.status != "Draft":
         return res(f"{letter.ref_no} is {letter.status.lower()} — only a draft can be edited. Cancel it and make a new one.", {}, 400)
     try:
@@ -348,6 +352,8 @@ def issue_letter(letter_id):
     denied = _deny(letter.letter_type, "EDIT")
     if denied:
         return denied
+    if own_refused(letter.employee_id):
+        return own_refused(letter.employee_id)
     if letter.status != "Draft":
         return res(f"{letter.ref_no} is already {letter.status.lower()}", {}, 400)
     err = _validate_for_issue(letter)

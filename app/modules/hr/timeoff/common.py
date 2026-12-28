@@ -7,13 +7,14 @@ import math
 import os
 from datetime import date, datetime, timedelta
 
-from flask_jwt_extended import get_jwt, get_jwt_identity
+from flask_jwt_extended import get_jwt_identity
 from sqlalchemy import func
 
 from app.extensions import db
 from app.models.employee import Employee
 from app.models.hr_time import DEFAULT_SETTINGS, HrHoliday, HrSetting
 from app.models.user import User
+from app.modules.hr import access
 
 log = logging.getLogger(__name__)
 
@@ -28,14 +29,12 @@ def uid():
         return None
 
 
-def perm(page, action):
-    perms = (get_jwt() or {}).get("permissions", {})
-    return bool(perms.get(f"{page}.{action}"))
+perm = access.holds
 
 
 def is_hr(page):
-    """HR = can edit the page. Sees and changes everybody's records."""
-    return perm(page, "EDIT")
+    """An HR login that can edit the page: sees and changes everybody's records."""
+    return access.in_hr() and perm(page, "EDIT")
 
 
 def employee_of_user(user_id):
@@ -80,6 +79,12 @@ def emp_brief(e):
 
 
 def page_editors(page):
+    """The HR people to tell about something on this page. Until the super admin has marked
+    anybody as HR: those who hold EDIT on it."""
+    return access.hr_users(payroll=page in access.PAY) or edit_holders(page)
+
+
+def edit_holders(page):
     """Active users holding <page>.EDIT in any project: through their designation or
     given to them alone (the same two sources as get_user_permissions)."""
     from app.models.feature_page import FeaturePage

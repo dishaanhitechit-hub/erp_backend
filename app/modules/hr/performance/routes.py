@@ -4,7 +4,7 @@ from app.middleware.permission_middleware import page_permission
 from .service import (
     get_reviews, get_review, create_review, update_review, get_review_stats,
     get_discipline_cases, create_discipline_case, update_discipline_case,
-    get_discipline_stats,
+    get_discipline_stats, people,
 )
 
 performance_bp = Blueprint("performance", __name__)
@@ -12,6 +12,13 @@ performance_bp = Blueprint("performance", __name__)
 # performance_appraisal = the page's key on Roles & User Assignment (HR → Performance
 # Appraisal). employee_master = an older key no screen grants; kept so nobody who has it loses access.
 PAGES = ("performance_appraisal", "employee_master")
+
+
+@performance_bp.route("/people", methods=["GET"])
+@jwt_required()
+@page_permission(PAGES, "EDIT")
+def api_people():
+    return people()
 
 
 @performance_bp.route("/reviews", methods=["GET"])
@@ -77,7 +84,7 @@ def api_create_discipline():
 
 @performance_bp.route("/discipline/<int:case_id>", methods=["PUT"])
 @jwt_required()
-@page_permission(PAGES, "EDIT")
+@page_permission(PAGES, "EDIT", hr=True)
 def api_update_discipline(case_id):
     return update_discipline_case(case_id, request.get_json() or {})
 

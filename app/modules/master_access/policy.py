@@ -29,6 +29,7 @@ _BLOCKED = [(re.compile(rx), why) for rx, why in (
     (r"^/auth(?!/consent)(/|$)", LOGIN),
     (r"^/setting/(create-user|user|user-employee-sync)(/|$)", LOGIN),
     (r"^/hr/employee/\d+/login$", LOGIN),
+    (r"^/setting/hr-access(/|$)", LOGIN),
     (r"^/drive-bridge/connect(/|$)", LOGIN),
     (r"^/auth/consent(/|$)", PERSONAL),
     (r"^/hr/letters/\d+/respond$", PERSONAL),

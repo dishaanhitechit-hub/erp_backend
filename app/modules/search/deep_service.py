@@ -29,7 +29,6 @@ Everything here is read-only.
 
 from datetime import datetime
 
-from flask_jwt_extended import get_jwt
 from sqlalchemy import Numeric, cast, func, null, or_, select
 
 from app.extensions import db
@@ -271,7 +270,8 @@ def _limit(raw, default, maximum):
 
 def _has_claim(page):
     """Page permission from the login token — the same check the HR endpoints make."""
-    return bool((get_jwt().get("permissions") or {}).get(f"{page}.VIEW"))
+    from app.modules.hr.access import holds, in_hr
+    return in_hr() and holds(page, "VIEW")
 
 
 def _subject_denied(kind):

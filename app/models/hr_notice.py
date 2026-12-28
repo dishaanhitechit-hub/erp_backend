@@ -20,6 +20,7 @@ class HrNotice(db.Model):
     on_website = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     send_whatsapp = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_by = db.Column(db.String(100))
+    raised_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"))
     created_at = db.Column(db.DateTime, server_default=db.func.now())
     published_by = db.Column(db.String(100))
     published_at = db.Column(db.DateTime)

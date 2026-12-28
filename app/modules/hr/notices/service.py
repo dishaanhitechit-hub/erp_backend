@@ -19,6 +19,7 @@ from app.models.recruitment import today_ist, website_base_url
 from app.models.user import User
 from app.models.whatsapp_log import WhatsappLog
 from app.modules.communication.whatsapp_service import _do_send, normalize_phone
+from app.modules.hr.access import in_hr
 from app.modules.hr.recruitment.rich_text import MAX_HTML, save_picture, to_html, to_text
 from app.modules.hr.timeoff.common import employee_of_user, next_no, perm, uid
 from app.response import res
@@ -49,6 +50,8 @@ def _load(notice_id, action, lock=False):
     if not n:
         return None, res("Not found", {}, 404)
     if not _can(n.kind, action):
+        return None, res("Access denied", {}, 403)
+    if not in_hr() and n.raised_by != uid():     # outside an HR login: the drafts they wrote themselves
         return None, res("Access denied", {}, 403)
     return n, None
 
@@ -130,7 +133,10 @@ def list_notices(kind):
         return res("Choose circular or notice", {}, 400)
     if not _can(kind, "VIEW"):
         return res("Access denied", [], 403)
-    rows = HrNotice.query.filter_by(kind=kind).order_by(HrNotice.id.desc()).all()
+    q = HrNotice.query.filter_by(kind=kind)
+    if not in_hr():
+        q = q.filter(HrNotice.raised_by == uid())
+    rows = q.order_by(HrNotice.id.desc()).all()
     counts = _read_counts([n.id for n in rows])
     return res("ok", [_full(n, counts) for n in rows])
 
@@ -247,7 +253,7 @@ def create(data):
         return res("Choose circular or notice", {}, 400)
     if not _can(kind, "EDIT"):
         return res("Access denied", {}, 403)
-    n = HrNotice(kind=kind, status="Draft", created_by=_user_name())
+    n = HrNotice(kind=kind, status="Draft", created_by=_user_name(), raised_by=uid())
     problem = _apply(n, data)
     if problem:
         db.session.rollback()

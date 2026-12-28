@@ -49,6 +49,22 @@ def user_employee_sync_route():
     return user_employee_sync(apply=request.method == "POST")
 
 
+@setting_bp.route("/hr-access", methods=["GET"])
+@login_required
+@require_super_admin
+def hr_access_route():
+    from app.modules.hr import access
+    return access.list_access()
+
+
+@setting_bp.route("/hr-access/<int:userId>", methods=["PUT"])
+@login_required
+@require_super_admin
+def hr_access_save_route(userId):
+    from app.modules.hr import access
+    return access.save_access(userId, request.get_json(silent=True) or {}, by=g.current_user["id"])
+
+
 @setting_bp.route("/create-project", methods=["POST"])
 @login_required
 @require_super_admin

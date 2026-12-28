@@ -80,27 +80,27 @@ def api_delete(notice_id):
 
 @notices_bp.route("/<int:notice_id>/publish", methods=["POST"])
 @jwt_required()
-@page_permission(PAGES, "EDIT")
+@page_permission(PAGES, "EDIT", hr=True)
 def api_publish(notice_id):
     return service.publish(notice_id)
 
 
 @notices_bp.route("/<int:notice_id>/withdraw", methods=["POST"])
 @jwt_required()
-@page_permission(PAGES, "EDIT")
+@page_permission(PAGES, "EDIT", hr=True)
 def api_withdraw(notice_id):
     return service.withdraw(notice_id)
 
 
 @notices_bp.route("/<int:notice_id>/website", methods=["POST"])
 @jwt_required()
-@page_permission(PAGES, "EDIT")
+@page_permission(PAGES, "EDIT", hr=True)
 def api_website(notice_id):
     return service.set_website(notice_id, _body().get("on_website") is True)
 
 
 @notices_bp.route("/<int:notice_id>/whatsapp", methods=["POST"])
 @jwt_required()
-@page_permission(PAGES, "EDIT")
+@page_permission(PAGES, "EDIT", hr=True)
 def api_whatsapp(notice_id):
     return service.send_whatsapp_again(notice_id)

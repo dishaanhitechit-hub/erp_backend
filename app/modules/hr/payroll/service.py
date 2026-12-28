@@ -2,6 +2,7 @@ from app.extensions import db
 from app.response import res
 from app.models.payrollModel import PayrollRun, PayrollEntry
 from app.models.employee import Employee
+from app.modules.hr.access import own_refused
 from datetime import date
 
 
@@ -180,6 +181,9 @@ def update_payroll_status(entry_id, data):
     entry = PayrollEntry.query.get(entry_id)
     if not entry:
         return res("Payroll entry not found", {}, 404)
+    refused = own_refused(entry.employee_id)
+    if refused:
+        return refused
     if "status" in data:
         entry.status = data["status"]
     db.session.commit()

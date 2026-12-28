@@ -100,7 +100,7 @@ def _check_login(identifier, password):
     return None, min(waits)   # 0 when at least one of them could still be tried
 
 
-def login_user(loginUserName, password):
+def login_user(loginUserName, password, as_hr=False):
     user, wait = _check_login(loginUserName, password)
 
     if wait:
@@ -110,11 +110,17 @@ def login_user(loginUserName, password):
     if user.is_active is False:
         return res("This login is deactivated. Please contact your admin.", code=401)
 
+    from app.modules.hr import access
+    if as_hr and (not user.hr_access or is_master_user(user)):
+        return res(access.NOT_HR, code=401)
+    hr = access.login_claims(user) if as_hr else {}
+
     #  info in token
 
     token = issue(user, {
         "username": user.login_username,
         "role": user.global_role.name if user.global_role else None,
+        **hr,
     }, lasts=timedelta(hours=LOGIN_HOURS) if is_master_user(user) else None)
 
     from app.modules.consent.service import consent_status_for_login
@@ -129,6 +135,7 @@ def login_user(loginUserName, password):
         "username": user.username,
         "role": user.global_role.name if user.global_role else None,
         "consent_required": consent_required,
+        "hrLogin": {"payroll": hr["hrp"], "permissions": hr["permissions"]} if hr else None,
     }]
 
     return res("Succesfully Loggin", data)

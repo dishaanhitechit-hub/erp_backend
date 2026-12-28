@@ -107,6 +107,7 @@ class JobOpening(db.Model):
     # website careers page (app/modules/hr/careers)
     show_on_website = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     show_salary = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    raised_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"))
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
     candidates = db.relationship("Candidate", backref="job_opening", lazy=True)

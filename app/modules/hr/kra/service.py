@@ -42,7 +42,7 @@ class Who:
         self.uid = uid()
         self.emp = employee_of_user(self.uid)
         self.edit = perm(PAGE, "EDIT")
-        self.view = self.edit or perm(PAGE, "VIEW")
+        self.view = self.edit or perm(PAGE, "VIEW")   # both only from an HR login
 
     def owns(self, s):
         return bool(self.emp and self.emp.id == s.employee_id)

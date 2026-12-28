@@ -13,13 +13,14 @@ import calendar
 import json
 from datetime import date, timedelta
 
-from flask_jwt_extended import get_jwt, get_jwt_identity
+from flask_jwt_extended import get_jwt_identity
 from sqlalchemy import func
 
 from app.extensions import db
 from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.employee import Employee
+from app.modules.hr.access import holds, own_refused
 from app.models.employee_exit import EmployeeExit, EXIT_TYPES, DEFAULT_CLEARANCE
 
 OPEN = ("Draft", "Submitted", "Approved")
@@ -37,8 +38,7 @@ def _user_name():
 
 
 def _is_approver():
-    perms = (get_jwt() or {}).get("permissions", {})
-    return bool(perms.get("employee_fnf.APPROVER"))
+    return holds("employee_fnf", "APPROVER")
 
 
 def _d(v):
@@ -245,6 +245,8 @@ def create_exit(data):
     emp = Employee.query.get(data.get("employee_id")) if data.get("employee_id") else None
     if not emp:
         return res("Select the employee", {}, 400)
+    if own_refused(emp.id):
+        return own_refused(emp.id)
     open_ = EmployeeExit.query.filter(EmployeeExit.employee_id == emp.id, EmployeeExit.status.in_(OPEN)).first()
     if open_:
         return res(f"{emp.full_name} already has exit {open_.exit_no} ({open_.status.lower()})", {"id": open_.id}, 409)
@@ -278,6 +280,8 @@ def update_exit(exit_id, data):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status not in ("Draft", "Submitted"):
         return res(f"{x.exit_no} is {x.status.lower()} — it can't be edited. Ask the approver to send it back.", {}, 400)
     if x.status == "Submitted":
@@ -295,6 +299,8 @@ def submit_exit(exit_id):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status != "Draft":
         return res(f"{x.exit_no} is already {x.status.lower()}", {}, 400)
     if not x.last_working_day:
@@ -317,6 +323,8 @@ def approve_exit(exit_id):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status != "Submitted":
         return res(f"{x.exit_no} is {x.status.lower()} — only a submitted settlement can be approved", {}, 400)
     x.status = "Approved"
@@ -334,6 +342,8 @@ def send_back_exit(exit_id, data):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status not in ("Submitted", "Approved"):
         return res(f"{x.exit_no} is {x.status.lower()}", {}, 400)
     remarks = (data.get("remarks") or "").strip()
@@ -355,6 +365,8 @@ def mark_paid(exit_id, data):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status != "Approved":
         return res(f"{x.exit_no} is {x.status.lower()} — approve it before marking paid", {}, 400)
     ref = (data.get("payment_ref") or "").strip()
@@ -371,6 +383,8 @@ def cancel_exit(exit_id, data):
     x = EmployeeExit.query.get(exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
+    if own_refused(x.employee_id):
+        return own_refused(x.employee_id)
     if x.status not in ("Draft", "Submitted"):
         return res(f"{x.exit_no} is {x.status.lower()} — it can't be cancelled", {}, 400)
     remarks = (data.get("remarks") or "").strip()

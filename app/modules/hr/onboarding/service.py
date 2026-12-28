@@ -8,6 +8,7 @@ from app.extensions import db
 from app.response import res
 from app.models.onboarding import OnboardingTask, DEFAULT_TASKS, CATEGORY_PLAN
 from app.models.employee import Employee
+from app.modules.hr.access import in_hr
 
 TASK_STATUSES = ("Pending", "Done", "NA")
 
@@ -154,6 +155,17 @@ def join_candidate(candidate_id, data):
     return res(f"{c.name} joined as {emp.emp_code}, onboarding started", {"employee_id": emp.id}, 201)
 
 
+def _may_do(task):
+    """HR does every task. Others only those that are not HR's and not named to somebody else."""
+    if in_hr():
+        return True
+    owner = (task.owner or "").strip()
+    if not owner or owner.upper() == "HR":
+        return False
+    from app.models.user import User
+    return owner == _user_name() or not User.query.filter(func.lower(User.username) == owner.lower()).first()
+
+
 def get_employee_tasks(emp_id):
     emp = Employee.query.get(emp_id)
     if not emp:
@@ -167,6 +179,7 @@ def get_employee_tasks(emp_id):
     rows = []
     for t in tasks:
         d = t.to_dict()
+        d["can_do"] = _may_do(t)
         d["overdue"] = bool(t.status == "Pending" and t.due_date and t.due_date < today)
         rows.append(d)
 
@@ -203,6 +216,10 @@ def update_task(task_id, data):
     task = OnboardingTask.query.get(task_id)
     if not task:
         return res("Task not found", {}, 404)
+    if not _may_do(task):
+        return res("This task belongs to HR or to somebody else", {}, 403)
+    if not in_hr():
+        data = {k: v for k, v in data.items() if k in ("status", "notes")}
 
     if "status" in data:
         if data["status"] not in TASK_STATUSES:

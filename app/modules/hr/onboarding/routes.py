@@ -20,14 +20,14 @@ def api_onboarding_list():
 
 @onboarding_bp.route("/ready-to-join", methods=["GET"])
 @jwt_required()
-@page_permission("onboarding", "VIEW")
+@page_permission("onboarding", "VIEW", hr=True)
 def api_ready_to_join():
     return get_ready_to_join()
 
 
 @onboarding_bp.route("/join/<int:candidate_id>", methods=["POST"])
 @jwt_required()
-@page_permission("onboarding", "EDIT")
+@page_permission("onboarding", "EDIT", hr=True)
 def api_join_candidate(candidate_id):
     return join_candidate(candidate_id, request.get_json(silent=True) or {})
 
@@ -48,14 +48,14 @@ def api_employee_tasks(emp_id):
 
 @onboarding_bp.route("/<int:emp_id>/init", methods=["POST"])
 @jwt_required()
-@page_permission("onboarding", "EDIT")
+@page_permission("onboarding", "EDIT", hr=True)
 def api_init_onboarding(emp_id):
     return init_onboarding(emp_id, request.get_json() or {})
 
 
 @onboarding_bp.route("/<int:emp_id>/tasks", methods=["POST"])
 @jwt_required()
-@page_permission("onboarding", "EDIT")
+@page_permission("onboarding", "EDIT", hr=True)
 def api_add_task(emp_id):
     return add_task(emp_id, request.get_json() or {})
 
@@ -69,13 +69,13 @@ def api_update_task(task_id):
 
 @onboarding_bp.route("/pending-start", methods=["GET"])
 @jwt_required()
-@page_permission("onboarding", "VIEW")
+@page_permission("onboarding", "VIEW", hr=True)
 def api_pending_start():
     return get_pending_start()
 
 
 @onboarding_bp.route("/task/<int:task_id>", methods=["DELETE"])
 @jwt_required()
-@page_permission("onboarding", "EDIT")
+@page_permission("onboarding", "EDIT", hr=True)
 def api_delete_task(task_id):
     return delete_task(task_id)

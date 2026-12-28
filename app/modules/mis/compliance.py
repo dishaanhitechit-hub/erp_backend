@@ -27,11 +27,12 @@ from app.modules.hr.performance.score_service import (
 
 mis_compliance_bp = Blueprint("mis_compliance", __name__)
 
-_KEYS = ("schedule_compliance", "performance_appraisal", "employee_management", "employee_master")
+_KEYS = ("schedule_compliance",)
 
 
 def _allowed(user_id):
-    if _is_super(user_id):
+    from app.modules.hr.access import in_hr
+    if _is_super(user_id) or in_hr():
         return True
     perms = (get_jwt() or {}).get("permissions") or {}
     return any(perms.get(f"{k}.VIEW") or perms.get(f"{k}.EDIT") for k in _KEYS)

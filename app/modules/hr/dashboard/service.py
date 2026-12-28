@@ -1,7 +1,7 @@
 """
 HR dashboard: one page, two views.
 
-  HR view   (View / Edit on Employee Master, or Edit on Attendance / Leave)
+  HR view   (an HR login, app/modules/hr/access.py)
             every employee, filtered by project (from the linked login's project roles) and department
   My view   everyone else, and HR on "My HR": only the logged-in user's own employee record
 
@@ -16,6 +16,7 @@ from app.models.payrollModel import PayrollEntry, PayrollRun
 from app.models.project import Project
 from app.models.project_role import ProjectUserRole
 from app.models.user import User
+from app.modules.hr.access import in_hr
 from app.modules.hr.timeoff.common import (day_type, emp_brief, employee_of_user, get_settings, holidays_between,
                                            is_hr, perm, uid)
 from app.response import res
@@ -25,9 +26,7 @@ NO_PROJECT = "none"
 
 def hr_access():
     """(can see the HR view, can edit HR records)"""
-    edit = is_hr("employee_management")
-    view = edit or perm("employee_management", "VIEW") or is_hr("hr_attendance") or is_hr("leave")
-    return view, edit
+    return in_hr(), is_hr("employee_management")
 
 
 def dashboard(args):
@@ -177,7 +176,7 @@ def _hr_view(args):
     run = (PayrollRun.query.filter_by(year=today.year, month=today.month).first()
            or PayrollRun.query.order_by(PayrollRun.year.desc(), PayrollRun.month.desc()).first())
     payroll = None
-    if run:
+    if run and perm("payroll", "VIEW"):
         ents = PayrollEntry.query.filter(PayrollEntry.payroll_run_id == run.id,
                                          PayrollEntry.employee_id.in_(ids or [0])).all()
         payroll = {"month": run.month, "year": run.year, "run_status": run.status, "employees": len(ents),

@@ -416,13 +416,7 @@ def nightly_refresh():
 
 # ─────────────────────────────── API layer ─────────────────────────────
 
-from flask_jwt_extended import get_jwt                      # noqa: E402
 from app.response import res                                # noqa: E402
-
-# performance_appraisal = HR → Performance Appraisal menu; employee_management = Employee Master menu;
-# employee_master = key the older review/discipline endpoints check
-_HR_KEYS = ("performance_appraisal", "employee_management", "employee_master")
-
 
 def _is_super(user_id):
     u = User.query.get(user_id)
@@ -430,11 +424,9 @@ def _is_super(user_id):
 
 
 def can_view_all(user_id, action="VIEW"):
-    """HR: super admin, or performance_appraisal / employee_master permission in the current project token."""
-    if _is_super(user_id):
-        return True
-    perms = (get_jwt() or {}).get("permissions") or {}
-    return any(perms.get(f"{k}.EDIT") or (action == "VIEW" and perms.get(f"{k}.VIEW")) for k in _HR_KEYS)
+    """Super admin, or an HR login."""
+    from app.modules.hr.access import in_hr
+    return _is_super(user_id) or in_hr()
 
 
 def _args(args):

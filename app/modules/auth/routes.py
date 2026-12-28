@@ -13,7 +13,7 @@ def login():
     loginUserName = data.get("loginUserName")
     password = data.get("password")
 
-    return login_user(loginUserName, password)
+    return login_user(loginUserName, password, as_hr=data.get("loginAs") == "hr")
 
 
 @auth_bp.route("/logout", methods=["POST"])

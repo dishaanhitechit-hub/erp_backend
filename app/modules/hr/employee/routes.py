@@ -28,21 +28,21 @@ def api_list_employees():
 
 @employee_bp.route("/<int:emp_id>", methods=["GET"])
 @jwt_required()
-@page_permission("employee_management", "VIEW")
+@page_permission("employee_management", "VIEW", hr=True)
 def api_get_employee(emp_id):
     return get_employee(emp_id)
 
 
 @employee_bp.route("", methods=["POST"])
 @jwt_required()
-@page_permission("employee_management", "EDIT")
+@page_permission("employee_management", "EDIT", hr=True)
 def api_create_employee():
     return create_employee(request.get_json() or {})
 
 
 @employee_bp.route("/<int:emp_id>", methods=["PUT"])
 @jwt_required()
-@page_permission("employee_management", "EDIT")
+@page_permission("employee_management", "EDIT", hr=True)
 def api_update_employee(emp_id):
     return update_employee(emp_id, request.get_json() or {})
 
@@ -56,7 +56,7 @@ def api_departments():
 
 @employee_bp.route("/<int:emp_id>/upload-doc", methods=["POST"])
 @jwt_required()
-@page_permission("employee_management", "EDIT")
+@page_permission("employee_management", "EDIT", hr=True)
 def api_upload_employee_doc(emp_id):
     return upload_employee_doc(emp_id, request.files.get("file"), request.form)
 
@@ -70,20 +70,20 @@ def api_summary():
 
 @employee_bp.route("/next-code", methods=["GET"])
 @jwt_required()
-@page_permission("employee_management", "VIEW")
+@page_permission("employee_management", "VIEW", hr=True)
 def api_next_code():
     return get_next_code()
 
 
 @employee_bp.route("/login-options", methods=["GET"])
 @jwt_required()
-@page_permission("employee_management", "EDIT")
+@page_permission("employee_management", "EDIT", hr=True)
 def api_login_options():
     return login_options()
 
 
 @employee_bp.route("/<int:emp_id>/login", methods=["PUT"])
 @jwt_required()
-@page_permission("employee_management", "EDIT")
+@page_permission("employee_management", "EDIT", hr=True)
 def api_set_employee_login(emp_id):
     return set_employee_login(emp_id, request.get_json() or {})

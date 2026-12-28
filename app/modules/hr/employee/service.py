@@ -5,7 +5,49 @@ from app.extensions import db
 from app.utils.pagination import paginate_query
 from app.response import res
 from app.models.employee import Employee
+from app.modules.hr.access import OWN, PAY_FIELDS, has_payroll, in_hr, is_own
 from app.cloudinary_uploader import upload_file_to_bunny
+
+
+DIRECTORY = ("id", "emp_code", "full_name", "designation", "department", "date_of_joining", "employment_type",
+             "employee_status", "work_location", "work_email", "reporting_manager", "reporting_manager_id")
+PAY_DOCS = ("bank_proof",)
+
+
+def _docs(raw):
+    try:
+        docs = json.loads(raw or "[]")
+        return docs if isinstance(docs, list) else []
+    except ValueError:
+        return []
+
+
+def _shown(d):
+    """What this person may see of an employee: HR with the Payroll tick everything, HR without it no
+    salary or bank details, everybody else the directory."""
+    if not in_hr():
+        return {k: d[k] for k in DIRECTORY if k in d}
+    if has_payroll():
+        return d
+    d = {k: v for k, v in d.items() if k not in PAY_FIELDS and k != "exit"}
+    if "letters" in d:                         # the print page of a letter shows the salary
+        d["letters"] = [{k: v for k, v in x.items() if k != "print_uuid"} for x in d["letters"]]
+    if "other_doc_urls" in d:
+        d["other_doc_urls"] = json.dumps([x for x in _docs(d["other_doc_urls"]) if x.get("doc_type") not in PAY_DOCS])
+    return d
+
+
+def _changes_own_terms(emp, data):
+    """HR may correct their own address, not their own salary, manager or status."""
+    def same(a, b):
+        if a in (None, "") or b in (None, ""):
+            return (a or None) == (b or None) or (not a and not b)
+        try:
+            return float(a) == float(b)
+        except (TypeError, ValueError):
+            return str(a) == str(b)
+    return any(f in data and not same(data[f], getattr(emp, f))
+               for f in PAY_FIELDS + ("reporting_manager_id", "employee_status", "date_of_joining"))
 
 
 def get_all_employees(data):
@@ -28,7 +70,7 @@ def get_all_employees(data):
         q = q.filter(Employee.employee_status == status)
 
     employees = paginate_query(q.order_by(Employee.full_name))[0]
-    return res("ok", [e.to_dict() for e in employees])
+    return res("ok", [_shown(e.to_dict()) for e in employees])
 
 
 def get_employee(emp_id):
@@ -53,7 +95,7 @@ def get_employee(emp_id):
     x = EmployeeExit.query.filter_by(employee_id=emp.id).filter(EmployeeExit.status != "Cancelled") \
         .order_by(EmployeeExit.id.desc()).first()
     d["exit"] = x.to_dict() if x else None
-    return res("ok", d)
+    return res("ok", _shown(d))
 
 
 def get_summary():
@@ -78,6 +120,8 @@ def get_next_code():
 
 def create_employee(data):
     data = {k: (None if isinstance(v, str) and not v.strip() else v) for k, v in data.items()}
+    if not has_payroll():
+        data = {k: v for k, v in data.items() if k not in PAY_FIELDS}
     if not data.get("full_name"):
         return res("Full name is required", {}, 400)
     if not data.get("emp_code"):
@@ -159,7 +203,7 @@ def create_employee(data):
             db.session.rollback()
             return res(str(err), {}, 409)
     db.session.commit()
-    return res("Employee created", emp.to_detail_dict(), 201)
+    return res("Employee created", _shown(emp.to_detail_dict()), 201)
 
 
 def login_options():
@@ -176,6 +220,8 @@ def set_employee_login(emp_id, data):
     emp = Employee.query.get(emp_id)
     if not emp:
         return res("Employee not found", {}, 404)
+    if is_own(emp.id):
+        return res(OWN, {}, 403)
     uid = data.get("user_id")
     try:
         if uid:
@@ -196,7 +242,7 @@ def set_employee_login(emp_id, data):
     db.session.commit()
     d = emp.to_detail_dict()
     d["login"] = user_link.user_brief(User.query.get(emp.user_id)) if emp.user_id else None
-    return res(msg, d)
+    return res(msg, _shown(d))
 
 
 def update_employee(emp_id, data):
@@ -208,6 +254,11 @@ def update_employee(emp_id, data):
     new_code = data.get("emp_code")
     if new_code is not None and str(new_code).strip() and str(new_code).strip() != (emp.emp_code or ""):
         return res("Employee code cannot be changed once saved", {}, 400)
+    if not has_payroll():                      # not shown to this person, so not saved from their form either
+        data = {k: v for k, v in data.items() if k not in PAY_FIELDS and k != "other_doc_urls"}
+    if is_own(emp.id) and _changes_own_terms(emp, data):
+        return res("You cannot change your own salary, manager, status or joining date. "
+                   "Another HR person must do it.", {}, 403)
 
     fields = [
         "full_name", "date_of_birth", "gender", "blood_group", "nationality",
@@ -233,7 +284,7 @@ def update_employee(emp_id, data):
         return res("Full name is required", {}, 400)
 
     db.session.commit()
-    return res("Employee updated", emp.to_detail_dict())
+    return res("Employee updated", _shown(emp.to_detail_dict()))
 
 
 def get_departments():
@@ -272,7 +323,7 @@ def upload_employee_doc(emp_id, file, data):
         emp.other_doc_urls = json.dumps(existing)
 
     db.session.commit()
-    return res("Uploaded", emp.to_detail_dict())
+    return res("Uploaded", _shown(emp.to_detail_dict()))
 
 
 def get_my_profile(user_id):

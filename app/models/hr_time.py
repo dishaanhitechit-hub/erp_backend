@@ -356,6 +356,18 @@ class HrAttendance(db.Model):
         }
 
 
+class HrAccessLog(db.Model):
+    """Who gave or took away HR access, and when."""
+    __tablename__ = "hr_access_log"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    hr_access = db.Column(db.Boolean, nullable=False)
+    hr_payroll = db.Column(db.Boolean, nullable=False)
+    changed_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"))
+    changed_at = db.Column(db.DateTime, server_default=db.func.now())
+
+
 class HrAttendanceDevice(db.Model):
     """The phone an employee marks attendance from, and their requests to change it.
 

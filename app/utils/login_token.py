@@ -5,6 +5,7 @@
   the user logs out. Logging out ends every token of that login, also those of other projects
   opened with it ("sid").
 * A Master ID login, and its visit into someone's account, is shorter (app/modules/master_access).
+* An HR login (app/modules/hr/access.py) also stops when the user's HR or Payroll tick changes.
 * Checking costs one database query per request, however often the request asks.
 """
 import hashlib
@@ -68,15 +69,16 @@ def _look_up(payload):
         return True, None
     ended = [x for x in (payload.get("jti"), payload.get("sid")) if x]
     row = (
-        db.session.query(User.is_active, User.password_hash, Role.name,
+        db.session.query(User.is_active, User.password_hash, Role.name, User.hr_access, User.hr_payroll,
                          db.session.query(TokenBlocklist.id).filter(TokenBlocklist.jti.in_(ended)).exists())
         .select_from(User).outerjoin(Role, User.global_role_id == Role.id)
         .filter(User.id == user_id).first()
     )
     if row is None:
         return True, None
-    active, password_hash, role, logged_out = row
-    if logged_out or active is False:
+    active, password_hash, role, hr_access, hr_payroll, logged_out = row
+    from app.modules.hr.access import over
+    if logged_out or active is False or over(payload, hr_access, hr_payroll):
         return True, None
     # logins made before this check existed carry no mark: they end with the change of the secret
     mark = payload.get("pwm")

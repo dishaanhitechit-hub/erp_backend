@@ -78,42 +78,42 @@ def api_candidate_detail(candidate_id):
 
 @recruitment_bp.route("/candidates/parse-cv", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_parse_cv():
     return parse_cv_upload(request.files.get("file"), request.form.get("job_opening_id") or None)
 
 
 @recruitment_bp.route("/candidates/<int:candidate_id>/cv", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_candidate_cv(candidate_id):
     return update_candidate_cv(candidate_id, request.files.get("file"))
 
 
 @recruitment_bp.route("/candidates/check-duplicates", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "VIEW")
+@page_permission("recruitment", "VIEW", hr=True)
 def api_check_duplicates():
     return check_duplicates(request.get_json() or {})
 
 
 @recruitment_bp.route("/candidates/<int:candidate_id>/move", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_move_candidate(candidate_id):
     return move_stage(candidate_id, request.get_json() or {})
 
 
 @recruitment_bp.route("/candidates", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_create_candidate():
     return create_candidate(request.get_json() or {})
 
 
 @recruitment_bp.route("/candidates/<int:candidate_id>", methods=["PUT"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_update_candidate(candidate_id):
     return update_candidate(candidate_id, request.get_json() or {})
 
@@ -145,13 +145,13 @@ def api_list_interviews():
 
 @recruitment_bp.route("/interviews", methods=["POST"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_create_interview():
     return create_interview(request.get_json() or {})
 
 
 @recruitment_bp.route("/interviews/<int:iv_id>", methods=["PUT"])
 @jwt_required()
-@page_permission("recruitment", "EDIT")
+@page_permission("recruitment", "EDIT", hr=True)
 def api_update_interview(iv_id):
     return update_interview(iv_id, request.get_json() or {})

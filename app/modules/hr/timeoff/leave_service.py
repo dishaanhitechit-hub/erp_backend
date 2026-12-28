@@ -11,6 +11,7 @@ from app.models.hr_time import (
     DEFAULT_LEAVE_TYPES, HOLIDAY_TYPES, HrAttendance, HrHoliday, HrLeaveLedger, HrLeaveRequest, HrLeaveType,
 )
 from app.models.user import User
+from app.modules.hr.access import OWN, is_own
 from app.response import res
 
 from .common import (
@@ -247,6 +248,8 @@ def adjust(data):
     remarks = (data.get("remarks") or "").strip()
     if not emp or not t:
         return res("Pick the employee and the leave type", [], 400)
+    if is_own(emp.id):
+        return res(OWN, [], 403)
     if not days:
         return res("Enter the days to add (or a minus figure to take away)", [], 400)
     if entry_type not in ("Opening", "Adjustment"):
@@ -397,6 +400,8 @@ def decide(req_id, data):
         return res("Leave request not found", [], 404)
     if not _can_decide(r):
         return res("You are not an approver of this request", [], 403)
+    if is_own(r.employee_id):
+        return res(OWN, [], 403)
     if r.status != "Pending":
         return res(f"This request is already {r.status}", [], 409)
     action = data.get("action")
@@ -436,6 +441,8 @@ def cancel(req_id, data):
     elif r.status == "Approved":
         if not hr:
             return res("Approved leave can be cancelled by HR only — ask HR", [], 403)
+        if own:
+            return res(OWN, [], 403)
         if not remarks:
             return res("Give a reason for cancelling approved leave", [], 400)
         db.session.add(HrLeaveLedger(employee_id=r.employee_id, leave_type_id=r.leave_type_id, year=r.from_date.year,

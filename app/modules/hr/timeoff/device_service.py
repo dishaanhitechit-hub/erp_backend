@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from app.extensions import db
 from app.models.employee import Employee
 from app.models.hr_time import SELFIE_RULES, HrAttendanceDevice
+from app.modules.hr.access import OWN, is_own
 from app.modules.project_mgmt.site_report import photos
 from app.response import res
 
@@ -177,6 +178,8 @@ def decide(row_id, data):
     row = HrAttendanceDevice.query.filter_by(id=row_id).with_for_update().first()
     if not row:
         return res("Request not found", [], 404)
+    if is_own(row.employee_id):
+        return res(OWN, [], 403)
     if row.status != "Pending":
         return res(f"Already {row.status.lower()}", [], 409)
     action, remarks = data.get("action"), (data.get("remarks") or "").strip() or None
@@ -214,6 +217,8 @@ def remove(row_id, data):
     row = HrAttendanceDevice.query.filter_by(id=row_id, status="Active").with_for_update().first()
     if not row:
         return res("Phone not found", [], 404)
+    if is_own(row.employee_id):
+        return res(OWN, [], 403)
     row.status, row.remarks = "Removed", (data.get("remarks") or "").strip() or None
     row.decided_by, row.decided_at = uid(), datetime.now()
     # a waiting request is not needed any more: the next check-in registers the phone

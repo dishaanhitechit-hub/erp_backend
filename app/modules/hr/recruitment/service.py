@@ -17,6 +17,7 @@ from app.models.recruitment import (
 )
 from .rich_text import MAX_HTML, save_picture, to_html
 from app.models.employee import Employee
+from app.modules.hr.access import hr_users, in_hr
 
 SOURCES = ["LinkedIn", "Naukri", "Indeed", "Referral", "Job Portal", "Walk-in", "Campus", "Consultant", "Company Website", "Other"]
 ROUNDS = ["Screening Call", "Technical R1", "Technical R2", "HR Round", "Panel Interview", "Final Round"]
@@ -75,8 +76,40 @@ def get_meta():
 
 # ─── Vacancies ───────────────────────────────────────────────────
 
+def _my_id():
+    try:
+        return int(get_jwt_identity())
+    except (TypeError, ValueError):
+        return None
+
+
+def _job_shown(j):
+    d = j.to_dict()
+    d["mine"] = bool(j.raised_by and j.raised_by == _my_id())
+    if not in_hr() and not j.show_salary:
+        d["salary_band"] = None
+    return d
+
+
+def _no_salary(d):
+    """Outside an HR login nobody sees what a candidate earns or asks."""
+    if not in_hr():
+        d["current_ctc"] = d["expected_ctc"] = None
+        d.pop("letters", None)
+        d.pop("employee_id", None)
+    return d
+
+
+def _raise_only(data):
+    """A vacancy written outside an HR login is a draft: HR decides on salary, website and posting."""
+    return {**{k: v for k, v in data.items() if k not in ("salary_band", "show_salary")},
+            "status": "Draft", "show_on_website": False}
+
+
 def get_job_openings(data):
     q = JobOpening.query
+    if not in_hr():                          # other people's drafts are not theirs to see
+        q = q.filter(db.or_(JobOpening.status != "Draft", JobOpening.raised_by == _my_id()))
     search = data.get("search", "").strip()
     status = data.get("status", "").strip()
     dept = data.get("department", "").strip()
@@ -94,7 +127,7 @@ def get_job_openings(data):
         q = q.filter(JobOpening.department == dept)
 
     jobs = q.order_by(JobOpening.created_at.desc()).all()
-    return res("ok", [j.to_dict() for j in jobs])
+    return res("ok", [_job_shown(j) for j in jobs])
 
 
 RICH_FIELDS = ("description", "requirements", "assessment")
@@ -114,6 +147,8 @@ def upload_job_picture(file):
 
 
 def create_job_opening(data):
+    if not in_hr():
+        data = _raise_only(data)
     if not data.get("title"):
         return res("title is required", {}, 400)
     problem = _job_problem(data)
@@ -137,15 +172,26 @@ def create_job_opening(data):
         show_on_website=data.get("show_on_website") is True,
         show_salary=data.get("show_salary") is True,
     )
+    job.raised_by = _my_id()
     db.session.add(job)
     db.session.commit()
-    return res("Job opening created", job.to_dict(), 201)
+    if not in_hr():
+        from app.modules.hr.timeoff.common import notify
+        notify(hr_users(), kind="hr_vacancy", title=f"Vacancy raised: {job.title}",
+               body=f"{_user_name() or 'Somebody'} asks for {job.openings_count or 1} person(s). Check the draft and post it.",
+               link_path="/hr-management/employee/recruitment")
+        return res("Vacancy sent to HR", _job_shown(job), 201)
+    return res("Job opening created", _job_shown(job), 201)
 
 
 def update_job_opening(job_id, data):
     job = JobOpening.query.get(job_id)
     if not job:
         return res("Job opening not found", {}, 404)
+    if not in_hr():
+        if job.status != "Draft" or job.raised_by != _my_id():
+            return res("Only HR can change this vacancy", {}, 403)
+        data = _raise_only(data)
     problem = _job_problem(data)
     if problem:
         return res(problem, {}, 400)
@@ -165,7 +211,7 @@ def update_job_opening(job_id, data):
             setattr(job, f, data[f] is True)
 
     db.session.commit()
-    return res("Job opening updated", job.to_dict())
+    return res("Job opening updated", _job_shown(job))
 
 
 # ─── Candidates ──────────────────────────────────────────────────
@@ -210,7 +256,7 @@ def get_candidates(data):
     for c in candidates:
         d = c.to_dict()
         d["last_note"] = notes.get(c.id)
-        out.append(d)
+        out.append(_no_salary(d))
     return res("ok", out)
 
 
@@ -257,7 +303,7 @@ def get_candidate_detail(candidate_id):
     ]
     emp_id = next((l.employee_id for l in c.letters if l.employee_id), None)
     d["employee_id"] = emp_id
-    return res("ok", d)
+    return res("ok", _no_salary(d))
 
 
 def find_duplicates(email=None, mobile=None, exclude_id=None):
