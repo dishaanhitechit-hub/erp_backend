@@ -2,7 +2,8 @@
 them to the supplier's workers, so the Bulk Entry popup can tick them.
 
 read_sheet_names(data, filename) -> {"names": [...], "text": str, "method": "ai" | "basic", "warning": str | None}
-match_names(names, workers, text) -> {"matched": [...], "unmatched": [...]}
+match_names(names, workers, text) -> {"matched": [...], "unmatched": [...], "unmatchedRows": [...]}
+    (all in the sheet's own row order; "serial" is the row number in the sheet)
 
 Claude reads the names when AI is set up (works for scanned sheets and photos
 too). Without AI, the PDF text is read line by line: whatever sits between the
@@ -151,38 +152,46 @@ def read_sheet_names(data: bytes, filename: str, designations=()) -> dict:
 # ─── Matching ────────────────────────────────────────────────────
 
 def match_names(names, workers, text: str = "") -> dict:
-    """workers: [{"manId", "fullName", ...}]. Each worker is matched at most once."""
+    """workers: [{"manId", "fullName", ...}]. Each worker is matched at most once.
+    Results follow the sheet's row order, numbered by "serial"."""
     pool = {w["manId"]: norm(w.get("fullName")) for w in workers}
     by_id = {w["manId"]: w for w in workers}
     used = set()
-    matched, unmatched, seen = [], [], set()
+    seen = set()
+    hits = {}  # sheet row -> matched worker
 
-    def take(man_id, sheet_name, exact):
+    def entry(man_id, sheet_name, exact):
         used.add(man_id)
-        w = by_id[man_id]
-        matched.append({"sheetName": sheet_name, "manId": man_id,
-                        "fullName": w.get("fullName"), "exact": exact})
+        return {"sheetName": sheet_name, "manId": man_id,
+                "fullName": by_id[man_id].get("fullName"), "exact": exact}
 
-    clean = []
-    for n in names:
-        key = norm(n)
-        if key and key not in seen:
-            seen.add(key)
-            clean.append((n.strip(), key))
+    # Every named row keeps its place, a repeated name too.
+    rows = [(n.strip(), norm(n)) for n in names if norm(n)]
+    clean, repeats = [], []
+    for i, (raw, key) in enumerate(rows):
+        (repeats if key in seen else clean).append((i, raw, key))
+        seen.add(key)
 
     # Exact matches first, so "SAFI SK" can't take "SAFIKUL SK"'s worker.
     rest = []
-    for raw, key in clean:
+    for i, raw, key in clean:
         hit = next((mid for mid, wn in pool.items() if mid not in used and wn == key), None)
         if hit is None and len(key.split()) >= 3:  # designation the reader didn't know
             short = key.rsplit(" ", 1)[0]
             hit = next((mid for mid, wn in pool.items() if mid not in used and wn == short), None)
         if hit is not None:
-            take(hit, raw, True)
+            hits[i] = entry(hit, raw, True)
         else:
-            rest.append((raw, key))
+            rest.append((i, raw, key))
 
-    for raw, key in rest:
+    # The same name twice: two different workers if the supplier has two.
+    for i, raw, key in repeats:
+        hit = next((mid for mid, wn in pool.items() if mid not in used and wn == key), None)
+        if hit is not None:
+            hits[i] = entry(hit, raw, True)
+
+    missing = {}  # sheet row -> name nobody matched
+    for i, raw, key in rest:
         best, score = None, 0.0
         for mid, wn in pool.items():
             if mid in used or not wn:
@@ -193,17 +202,47 @@ def match_names(names, workers, text: str = "") -> dict:
             if s > score:
                 best, score = mid, s
         if best is not None and score >= FUZZY_CUTOFF:
-            take(best, raw, False)
+            hits[i] = entry(best, raw, False)
         else:
-            unmatched.append(raw)
+            missing[i] = raw
 
     # PDF text fallback: a worker whose full name is written in the sheet
     # but whose row the reader missed (odd column order) still gets ticked.
+    # It goes right after the row written just above it in the text; a name found
+    # inside a row we already have (a namesake) shares that row's number.
+    extra = []  # (row above, position in text, is a row of its own, entry)
     if text:
-        rows = [ln for ln in text.splitlines() if TIME_RE.search(ln)]  # worker rows only, not the header
-        flat = f" {norm(' '.join(rows))} "
+        lines = [ln for ln in text.splitlines() if TIME_RE.search(ln)]  # worker rows only, not the header
+        flat = f" {norm(' '.join(lines))} "
+        spans, start = [], 0
+        for _, key in rows:
+            at = flat.find(f" {key} ", start)
+            if at < 0:
+                at = flat.find(f" {key} ")
+            spans.append((at, at + len(key)))
+            if at >= 0:
+                start = at + len(key)
         for mid, wn in pool.items():
-            if mid not in used and wn and f" {wn} " in flat:
-                take(mid, by_id[mid].get("fullName"), True)
+            at = flat.find(f" {wn} ") if mid not in used and wn else -1
+            if at < 0:
+                continue
+            above = max((i for i, (s, _) in enumerate(spans) if 0 <= s <= at), default=-1)
+            own_row = above < 0 or at >= spans[above][1]
+            extra.append((above, at, own_row, entry(mid, by_id[mid].get("fullName"), True)))
+        extra.sort(key=lambda e: e[:2])
 
-    return {"matched": matched, "unmatched": unmatched}
+    matched, unmatched_rows, serial = [], [], 0
+    for i in range(-1, len(rows)):
+        if i >= 0:
+            serial += 1
+            if i in hits:
+                matched.append({**hits[i], "serial": serial})
+            elif i in missing:
+                unmatched_rows.append({"serial": serial, "sheetName": missing[i]})
+        for above, _, own_row, found in extra:
+            if above == i:
+                serial += own_row
+                matched.append({**found, "serial": serial})
+
+    return {"matched": matched, "unmatched": [r["sheetName"] for r in unmatched_rows],
+            "unmatchedRows": unmatched_rows}

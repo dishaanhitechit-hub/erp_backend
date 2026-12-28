@@ -30,6 +30,10 @@ def create_app():
     from .utils.cache_invalidation import register_cache_invalidation
     register_cache_invalidation(app)
 
+    # GET requests: related records are fetched for all rows at once (app/utils/batch_reads.py)
+    from .utils.batch_reads import register_batch_reads
+    register_batch_reads(app)
+
     # auth models — must be imported so Alembic detects the table
     from .models import tokenBlocklist  # noqa — registers TokenBlocklist with Alembic
     from .models import employeeConsent  # noqa — registers EmployeeConsent with Alembic
