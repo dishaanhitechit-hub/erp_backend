@@ -15,6 +15,7 @@ from app.models.user import User
 from app.response import res
 
 from . import device_service as dev
+from . import geo
 from .common import (
     day_type, distance_m, emp_brief, employee_of_user, get_settings, holidays_between, is_hr, notify, perm,
     to_date, tracking_from, uid, user_of_employee,
@@ -461,16 +462,26 @@ def list_sites():
     return res("ok", [x.to_dict(members=counts.get(x.id, 0)) for x in rows])
 
 
+def find_site_places(data):
+    """Points for what HR typed: coordinates, a Google Maps link or an address."""
+    if not is_hr(PAGE):
+        return _deny()
+    try:
+        return res("ok", geo.find_places(data.get("text")))
+    except ValueError as e:
+        return res(str(e), [], 400)
+
+
 def save_site(data, site_id=None):
     if not is_hr(PAGE):
         return _deny()
     name = (data.get("name") or "").strip()
-    try:
-        lat, lng = float(data.get("latitude")), float(data.get("longitude"))
-    except (TypeError, ValueError):
-        return res("Latitude and longitude are required (use 'Use my location' at the site)", [], 400)
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
-        return res("Latitude / longitude out of range", [], 400)
+    lat, lng = geo.parse_coord(data.get("latitude"), "lat"), geo.parse_coord(data.get("longitude"), "lng")
+    if lat is None:                     # both numbers (or a map link) pasted into the first box
+        lat, lng = geo.parse_point(data.get("latitude")) or (None, lng)
+    if lat is None or lng is None:
+        return res("Latitude and longitude are not clear. Write them like 22.5726 and 88.3639, "
+                   "or choose the place on the map", [], 400)
     try:
         radius = int(float(data.get("radius_m") or 0))
     except (TypeError, ValueError):

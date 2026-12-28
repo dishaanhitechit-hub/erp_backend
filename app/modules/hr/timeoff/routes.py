@@ -192,6 +192,12 @@ def att_site_add():
     return att.save_site(_body())
 
 
+@attendance_bp.route("/sites/find", methods=["POST"])
+@jwt_required()
+def att_site_find():
+    return att.find_site_places(_body())
+
+
 @attendance_bp.route("/sites/<int:sid>", methods=["PUT"])
 @jwt_required()
 def att_site_edit(sid):
