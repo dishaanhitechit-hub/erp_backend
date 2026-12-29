@@ -1,11 +1,14 @@
 """
 MIS task clock — company working hours.
 
-One company schedule, set on the Task Dashboard by holders of `mis_task_dashboard.EDIT`
-(or super admin), stored in app_setting under KEY:
+One company schedule, stored in app_setting under KEY. The office timing is set by HR on
+Leave › Settings, because attendance follows it too (hr/timeoff/timing.py):
 
     start / end            office hours, local time ("09:30" / "18:30")
     breakStart / breakEnd  optional lunch break inside them (not counted)
+
+The rest is set on the Task Dashboard by holders of `mis_task_dashboard.EDIT` (or super admin):
+
     reminderMinutes        how long before `end` a running task asks "start overtime?"
     overtimeMaxHours       an overtime run stops by itself after this many after-hours hours
 
@@ -24,7 +27,8 @@ from app.extensions import db
 from app.models.misTask import APP_TZ
 
 KEY = "mis.work_hours"
-DASH_PERM = "mis_task_dashboard"     # VIEW = all-task dashboard, EDIT = also set working hours
+DASH_PERM = "mis_task_dashboard"     # VIEW = all-task dashboard, EDIT = also set the overtime rules
+OFFICE_KEYS = ("start", "end", "breakStart", "breakEnd")     # set by HR only
 
 DEFAULTS = {
     "start": "09:30", "end": "18:30",
@@ -95,15 +99,19 @@ def get_settings():
     return st
 
 
-def save_settings(data, user_id):
+def save_settings(data, user_id, commit=True):
+    """Change the given keys; the others stay as they are."""
     from app.models.issueTracker import AppSetting
-    st = _clean(data)
+    st = _clean({**get_settings(), **(data or {})})
     row = db.session.get(AppSetting, KEY)
     if row is None:
         row = AppSetting(key=KEY)
         db.session.add(row)
     row.value, row.updated_by = st, user_id
-    db.session.commit()
+    if commit:
+        db.session.commit()
+    else:
+        db.session.flush()
     if has_app_context():
         g.pop("_mis_work_hours", None)
         g.pop("_mis_work_cal", None)

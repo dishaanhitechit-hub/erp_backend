@@ -1494,9 +1494,12 @@ def get_work_hours(user_id):
 def save_work_hours(data, user_id):
     user_id = _uid(user_id)
     if not wh.can_manage(user_id):
-        raise _Err("Only Task Dashboard editors can set the working hours", 403)
-    st = wh.save_settings(data, user_id)
-    return res("Working hours saved", st)
+        raise _Err("Only Task Dashboard editors can set the overtime rules", 403)
+    now = wh.get_settings()
+    if any(k in data and (data[k] or None) != now[k] for k in wh.OFFICE_KEYS):
+        raise _Err("Office start, end and lunch are set by HR on Leave › Settings", 403)
+    st = wh.save_settings({k: v for k, v in data.items() if k not in wh.OFFICE_KEYS}, user_id)
+    return res("Overtime rules saved", st)
 
 
 def auto_tick(now=None):

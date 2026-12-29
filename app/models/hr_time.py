@@ -33,7 +33,9 @@ DEFAULT_SETTINGS = {
     },
     "attendance": {
         "full_day_hours": 8,
-        "half_day_hours": 4,
+        "half_day_hours": 4,                 # with timing_from set, a shorter day is Absent
+        "timing_from": None,                 # attendance follows the office timing from this date (timing.py); None = not yet
+        "grace_minutes": 15,                 # late / early only when it is more than this
         "allow_outside_if_no_site": False,   # no longer used: people without a site may always check in, with a warning
         "tracking_from": None,               # absences count from this date (default: first attendance marked)
         "device_lock": True,                 # only from the Edox Flow app, one phone per employee (HR approves a change)
@@ -291,7 +293,11 @@ class HrAttendance(db.Model):
     site_warning_by = db.Column(db.Integer, db.ForeignKey("users.id"))
     site_warning_at = db.Column(db.DateTime)
 
-    work_hours = db.Column(db.Numeric(5, 2))
+    work_hours = db.Column(db.Numeric(5, 2))                      # lunch taken off when the day follows the office timing
+    # set only for a day that follows the office timing (timing.py); 0 = on time
+    late_minutes = db.Column(db.Integer)
+    early_minutes = db.Column(db.Integer)
+    lunch_minutes = db.Column(db.Integer)
     source = db.Column(db.String(10), default="GPS")           # GPS / HR
     remarks = db.Column(db.Text)
     edited_by = db.Column(db.Integer, db.ForeignKey("users.id"))
@@ -347,6 +353,9 @@ class HrAttendance(db.Model):
             "site_warning_by": self.settled_by.username if self.settled_by else None,
             "site_warning_at": self.site_warning_at.isoformat() if self.site_warning_at else None,
             "work_hours": _f(self.work_hours),
+            "late_minutes": self.late_minutes,
+            "early_minutes": self.early_minutes,
+            "lunch_minutes": self.lunch_minutes,
             "source": self.source,
             "remarks": self.remarks,
             "comp_off_status": self.comp_off_status,

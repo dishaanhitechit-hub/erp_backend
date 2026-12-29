@@ -14,6 +14,7 @@ from app.models.user import User
 from app.modules.hr.access import OWN, is_own
 from app.response import res
 
+from . import timing
 from .common import (
     emp_brief, employee_of_user, get_settings, holidays_between, is_hr, leave_days, next_no, notify, perm,
     save_settings, to_date, uid, user_of_employee,
@@ -420,6 +421,7 @@ def decide(req_id, data):
         db.session.add(HrLeaveLedger(employee_id=r.employee_id, leave_type_id=r.leave_type_id, year=r.from_date.year,
                                      entry_type="Taken", days=-float(r.days), entry_date=r.from_date,
                                      ref_type="request", ref_id=r.id, remarks=r.request_no, created_by=uid()))
+        _recheck(r)
     db.session.commit()
     _tell_employee(r, f"Your leave {r.request_no} is {r.status.lower()}",
                    f"{r.leave_type.name}, {float(r.days):g} day(s) from {r.from_date:%d %b %Y}."
@@ -454,6 +456,8 @@ def cancel(req_id, data):
     was = r.status
     r.status, r.decided_by, r.decided_at = "Cancelled", uid(), datetime.now()
     r.decision_remarks = remarks or ("Withdrawn by employee" if own else "Cancelled by HR")
+    if was == "Approved":
+        _recheck(r)
     db.session.commit()
     if was == "Pending":
         notify(r.approvers(), title=f"Leave request {r.request_no} withdrawn",
@@ -461,6 +465,13 @@ def cancel(req_id, data):
     if not own:
         _tell_employee(r, f"Your leave {r.request_no} was cancelled", r.decision_remarks)
     return res("Leave cancelled", r.to_dict())
+
+
+def _recheck(r):
+    """Leave decided after the day was marked: late, early and Absent of those days are worked out again."""
+    from .attendance_service import recheck
+    db.session.flush()
+    recheck(r.employee_id, r.from_date, r.to_date)
 
 
 def _tell_employee(r, title, body):
@@ -511,6 +522,7 @@ def get_time_settings():
     s["approvers"] = [{"id": u.id, "username": u.username} for u in
                       User.query.filter(User.id.in_(s.get("approver_user_ids") or [0])).all()]
     s["can_manage"] = is_hr(PAGE)
+    s["office"] = timing.office()
     return res("ok", s)
 
 
@@ -548,16 +560,48 @@ def put_time_settings(data):
                           "half_day_hours": half_h, "half_day_credit": half_c}
         clean["comp_off"] = {"auto_approve": bool(co.get("auto_approve")), "rules": rules}
     if "attendance" in data:
-        a = data["attendance"] or {}
+        a = {**get_settings()["attendance"], **(data["attendance"] or {})}
         clean["attendance"] = {
+            "timing_from": str(to_date(a.get("timing_from"))) if to_date(a.get("timing_from")) else None,
+            "grace_minutes": int(_num(a.get("grace_minutes"), 15)),
             "full_day_hours": _num(a.get("full_day_hours"), 8),
             "half_day_hours": _num(a.get("half_day_hours"), 4),
             "allow_outside_if_no_site": bool(a.get("allow_outside_if_no_site")),
             "tracking_from": str(to_date(a.get("tracking_from"))) if to_date(a.get("tracking_from")) else None,
         }
+    problem = _save_office(data.get("office"), clean.get("attendance"))
+    if problem:
+        db.session.rollback()
+        return res(problem, [], 400)
     save_settings(clean)
     db.session.commit()
     return get_time_settings()
+
+
+def _save_office(office, new):
+    """Store the office timing (not committed) and check it against the attendance rules. Returns what is wrong."""
+    from app.modules.mis.task import workhours as wh
+    if office:
+        try:
+            wh.save_settings({k: office[k] for k in wh.OFFICE_KEYS if k in office}, uid(), commit=False)
+        except wh.HoursError as e:
+            return e.msg
+    old = get_settings()["attendance"]
+    att = {**old, **(new or {})}
+    if not att["timing_from"]:
+        return None
+    if att["timing_from"] != old["timing_from"] and to_date(att["timing_from"]) < date.today():
+        return "Attendance can follow the office timing from today or a later date. Days already marked are not changed."
+    if not 0 <= att["grace_minutes"] <= 120:
+        return "Allowed minutes must be 0 to 120"
+    full, half = float(att["full_day_hours"]), float(att["half_day_hours"])
+    if not 0 < half <= full:
+        return "Half day hours must be more than 0 and not more than full day hours"
+    most = timing.office_minutes()
+    if full * 60 > most:
+        return (f"Full day hours cannot be more than the office day: {timing.words(most)} without lunch. "
+                f"Otherwise everybody would get a half day.")
+    return None
 
 
 def user_options():

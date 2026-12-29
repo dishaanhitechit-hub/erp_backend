@@ -41,7 +41,7 @@ class _Days:
         A = HrAttendance
         self.att = {(r.employee_id, r.att_date): r for r in db.session.query(
             A.id, A.employee_id, A.att_date, A.status, A.check_in_at, A.check_out_at, A.work_hours, A.check_in_site_id,
-            A.check_in_place, A.check_in_selfie, A.site_warning, A.source, A.remarks)
+            A.check_in_place, A.check_in_selfie, A.late_minutes, A.early_minutes, A.site_warning, A.source, A.remarks)
             .filter(A.employee_id.in_(ids), A.att_date.between(start, end))}
         self.leave, self.pending = {}, {}
         for r in (HrLeaveRequest.query.filter(HrLeaveRequest.employee_id.in_(ids), HrLeaveRequest.status.in_(("Approved", "Pending")),
@@ -160,6 +160,7 @@ def _person(e, d, days, sites):
         "check_in": a.check_in_at.isoformat() if a and a.check_in_at else None,
         "check_out": a.check_out_at.isoformat() if a and a.check_out_at else None,
         "hours": float(a.work_hours) if a and a.work_hours is not None else None,
+        "late": a.late_minutes if a else None, "early": a.early_minutes if a else None,
         "place": (sites.get(a.check_in_site_id) or a.check_in_place or ("Entered by HR" if a.source == "HR" else None)) if a else None,
         "selfie": https_url(a.check_in_selfie) if a else None,
         "warning": bool(a and a.site_warning == "Open"), "remarks": a.remarks if a else None,

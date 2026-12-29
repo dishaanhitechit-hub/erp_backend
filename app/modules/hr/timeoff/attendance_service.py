@@ -19,7 +19,7 @@ from app.response import res
 from app.utils.background import run_in_background
 
 from . import device_service as dev
-from . import geo
+from . import geo, timing
 from .common import (
     day_type, distance_m, emp_brief, employee_of_user, get_settings, holidays_between, is_hr, notify, perm,
     to_date, tracking_from, uid, user_of_employee,
@@ -88,16 +88,22 @@ def _save_place(att_id, column, lat, lng):
 
 def _hours(a):
     if a.check_in_at and a.check_out_at and a.check_out_at > a.check_in_at:
-        return round((a.check_out_at - a.check_in_at).total_seconds() / 3600, 2)
+        return round((a.check_out_at - a.check_in_at).total_seconds() / 3600 - (a.lunch_minutes or 0) / 60, 2)
     return None
 
 
 def _apply_hours(a, settings):
     """Set work hours, status and (on an off day / holiday) the comp-off claim."""
+    on_time, leave = timing.mark(a, settings)
     a.work_hours = _hours(a)
     att = settings["attendance"]
     if a.work_hours is not None and a.status in (None, "Present", "Half Day"):
-        a.status = "Present" if a.work_hours >= float(att["full_day_hours"]) else "Half Day"
+        # in and out on time (within the allowed minutes) is a full day, even when it is a few minutes short
+        a.status = "Present" if on_time or a.work_hours >= float(att["full_day_hours"]) else "Half Day"
+        # too short for half a day; never over HR's own entry, and not when the rest of the day is on leave
+        if (a.lunch_minutes is not None and a.day_type == "Working" and a.source != "HR" and not leave
+                and a.work_hours < float(att["half_day_hours"])):
+            a.status = "Absent"
     if a.day_type == "Working" or a.work_hours is None or a.comp_off_status in ("Approved", "Rejected"):
         return None
     rule = settings["comp_off"]["rules"].get(RULE_KEY.get(a.day_type, ""), {})
@@ -117,6 +123,15 @@ def _apply_hours(a, settings):
     if settings["comp_off"].get("auto_approve"):
         _credit(a, "Auto approved")
     return credit
+
+
+def recheck(employee_id, start, end):
+    """Work out again the days that follow the office timing and were marked by the employee (not HR's entries)."""
+    s = get_settings()
+    for a in HrAttendance.query.filter(HrAttendance.employee_id == employee_id, HrAttendance.att_date.between(start, end),
+                                       HrAttendance.late_minutes.isnot(None), HrAttendance.source != "HR"):
+        a.status = "Present"
+        _apply_hours(a, s)
 
 
 def _credit(a, remarks):
@@ -174,7 +189,8 @@ def my_attendance(args):
     out = {"employee": emp_brief(me), "month": start.strftime("%Y-%m"), "can_manage": is_hr(PAGE),
            "can_view_all": _can_view_all(),
            # always true now; app 1.2.0 and older says "ask HR for a site" without it
-           "settings": {**s["attendance"], "allow_outside_if_no_site": True}, "today": str(today), "server_time": datetime.now().isoformat()}
+           "settings": {**s["attendance"], "allow_outside_if_no_site": True},
+           "office": timing.office() if timing.follows(s, today) else None, "today": str(today), "server_time": datetime.now().isoformat()}
     if out["can_view_all"]:
         out["open_warnings"] = _open_warnings()
     if not me:
@@ -184,7 +200,7 @@ def my_attendance(args):
     hol = holidays_between(start, end)
     leaves = _leave_map([me.id], start, end)
     track = tracking_from(s)
-    days, summary = [], {"P": 0, "HD": 0, "A": 0, "L": 0, "H": 0, "WO": 0}
+    days, summary = [], {"P": 0, "HD": 0, "A": 0, "L": 0, "H": 0, "WO": 0, "late": 0, "early": 0}
     d = start
     while d <= end:
         dt = day_type(d, s, hol)
@@ -197,6 +213,9 @@ def my_attendance(args):
             summary[code] += 1
         elif lv:
             summary["L"] += 1
+        if a:
+            summary["late"] += bool(a.late_minutes)
+            summary["early"] += bool(a.early_minutes)
         days.append({"date": str(d), "day_type": dt, "holiday": hol[d].name if d in hol else None,
                      "code": code, "leave": lv, "record": a.to_dict() if a else None})
         d += timedelta(days=1)
@@ -267,12 +286,15 @@ def mark(data):
         a.check_in_selfie = selfie
         if outside:
             a.site_warning = "Open"
+        timing.mark(a, s)
         refused = _commit(phone, now, selfie)
         if refused:
             return refused
         if outside:
             run_in_background(_save_place, a.id, "check_in_place", lat, lng)
         msg = f"Checked in at {now:%I:%M %p}" + (f" — {site.name}" if site else "")
+        if a.late_minutes:
+            msg += f". Late by {timing.words(a.late_minutes)}"
         if a.day_type != "Working":
             msg += f". Today is a {'weekly off' if a.day_type == 'Sunday' else 'holiday'}: check out when you finish to claim comp-off."
         return res(msg.rstrip(".") + note if note else msg, a.to_dict())
@@ -296,6 +318,13 @@ def mark(data):
     if outside:
         run_in_background(_save_place, a.id, "check_out_place", lat, lng)
     msg = f"Checked out at {now:%I:%M %p} — {float(a.work_hours or 0):g} hours"
+    if a.lunch_minutes:
+        msg += " without lunch"
+    if a.early_minutes:
+        msg += f". Left {timing.words(a.early_minutes)} early"
+    if a.status == "Absent":
+        msg += (f". Less than {float(s['attendance']['half_day_hours']):g} hours, so the day is marked Absent. "
+                f"Ask HR if this is not right.")
     if credit:
         if a.comp_off_status == "Pending":
             _ask_comp_off(a)
@@ -357,7 +386,7 @@ def register(args):
         d += timedelta(days=1)
     rows = []
     for e in emps:
-        cells, tot = {}, {"P": 0, "HD": 0, "A": 0, "L": 0, "OT": 0}
+        cells, tot = {}, {"P": 0, "HD": 0, "A": 0, "L": 0, "OT": 0, "late": 0, "early": 0}
         for x in dates:
             dd = to_date(x["date"])
             a = recs.get((e.id, dd))
@@ -372,17 +401,22 @@ def register(args):
                 tot[code] += 1
             elif lv:
                 tot["L"] += 1
+            if a:
+                tot["late"] += bool(a.late_minutes)
+                tot["early"] += bool(a.early_minutes)
             cells[x["date"]] = {"code": code, "id": a.id if a else None,
                                 "in": a.check_in_at.strftime("%H:%M") if a and a.check_in_at else None,
                                 "out": a.check_out_at.strftime("%H:%M") if a and a.check_out_at else None,
                                 "hours": float(a.work_hours) if a and a.work_hours is not None else None,
+                                "late": a.late_minutes if a else None, "early": a.early_minutes if a else None,
+                                "lunch": a.lunch_minutes if a else None,
                                 "src": a.source if a else None, "remarks": a.remarks if a else None,
                                 "warning": a.site_warning if a else None,
                                 "in_selfie": https_url(a.check_in_selfie) if a else None,
                                 "out_selfie": https_url(a.check_out_selfie) if a else None}
         rows.append({**emp_brief(e), "cells": cells, "totals": tot})
     return res("ok", {"month": start.strftime("%Y-%m"), "dates": dates, "rows": rows, "can_manage": is_hr(PAGE),
-                      "tracking_from": str(track)})
+                      "tracking_from": str(track), "timing": timing.follows(s, end)})
 
 
 def day_view(args):
@@ -446,6 +480,7 @@ def save_record(data):
     if a.site_warning == "Open":
         _settle(a, remarks)                      # HR looked at the day and wrote why
     db.session.flush()
+    timing.clear(a)
     credit = _apply_hours(a, s) if status in ("Present", "Half Day") else None
     db.session.commit()
     if credit and a.comp_off_status == "Pending":
