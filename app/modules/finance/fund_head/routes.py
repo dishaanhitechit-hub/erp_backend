@@ -23,6 +23,13 @@ def api_tree():
     return S.get_head_tree(request.args.to_dict())
 
 
+@fund_head_bp.route("/breakdown", methods=["GET"])
+@login_required
+def api_breakdown():
+    """?projectCode= (none = all projects) — head × account × project balances and open loans"""
+    return S.get_breakdown(request.args.to_dict())
+
+
 @fund_head_bp.route("/create", methods=["POST"])
 @login_required
 def api_create_head():

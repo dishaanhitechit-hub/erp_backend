@@ -25,7 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.utils.pagination import paginate_query
-from app.models.bankCash import BankCash
+from app.models.bankCash import BankCash, BankCashProject
 from app.models.fundHead import (
     FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadPercent, FundHeadShare, FundHeadTransfer,
 )
@@ -38,7 +38,7 @@ from app.response import res
 from app.utils.date_utils import created_ts
 
 from .ledger import (
-    FundHeadError, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, project_balances,
+    FundHeadError, account_balances, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, project_balances,
     split_payload,
 )
 from .loans import (
@@ -859,6 +859,80 @@ def get_loans(args):
                          "lent": _f(p["lent"]), "repaid": _f(p["repaid"]), "outstanding": _f(out)})
         rows.sort(key=lambda r: -r["outstanding"])
         return res("Loans between heads fetched", rows, 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+def get_breakdown(args):
+    """
+    Every head's money by account and by project, for the tables on the Fund Heads page.
+    ?projectCode (blank = all projects)
+
+      heads  tree order, depth for indenting; bankIds = accounts it can be used from (None = every one)
+      cells  own money of head × account × project. bankId None = put on a head that belongs to
+             no single account (shared with all): opening balances, loans, transfers
+      loans  still owed, with both sides; a loan sits on the account of its head, like its ledger entry
+    """
+    try:
+        project = (args.get("projectCode") or "").strip() or None
+        heads = {h.id: h for h in FundHead.query.all()}
+        cells = [{"headId": hid, "bankId": bid, "projectCode": proj, "balance": _f(b["posted"]),
+                  "reserved": _f(b["reserved"]), "available": _f(b["available"])}
+                 for (hid, bid, proj), b in account_balances(project).items() if b["posted"] or b["reserved"]]
+
+        loans = []
+        for (lender, borrower), p in _loan_pairs(project_code=project).items():
+            out = p["lent"] - p["repaid"]
+            if out == 0:
+                continue
+            side = lambda x: {"headId": x[0], "head": heads[x[0]].path(), "projectCode": x[1],
+                              "bankId": heads[x[0]].bank_cash_id, "bank": _bank_label(heads[x[0]].bank_cash)}
+            loans.append({"lender": side(lender), "borrower": side(borrower), "lent": _f(p["lent"]),
+                          "repaid": _f(p["repaid"]), "outstanding": _f(out)})
+        loans.sort(key=lambda r: -r["outstanding"])
+
+        # columns: accounts that hold money, plus (one project) every active account of that project
+        bank_ids = {c["bankId"] for c in cells if c["bankId"]} | {
+            r[s]["bankId"] for r in loans for s in ("lender", "borrower")
+            if r[s]["bankId"] and (not project or r[s]["projectCode"] == project)}
+        if project:
+            bank_ids |= {b for (b,) in db.session.query(BankCash.id).join(
+                BankCashProject, BankCashProject.bank_cash_id == BankCash.id).join(
+                Project, Project.id == BankCashProject.project_id).filter(
+                Project.project_code == project, BankCash.status == "Active")}
+        banks = BankCash.query.filter(BankCash.id.in_(bank_ids or {-1})).all()
+        banks.sort(key=lambda b: (b.type == "CASH", (_bank_label(b) or "").lower()))
+
+        # rows: active heads usable from those accounts, and any head with money or a loan, with their parents
+        used = {c["headId"] for c in cells} | {r[s]["headId"] for r in loans for s in ("lender", "borrower")
+                                               if not project or r[s]["projectCode"] == project}
+        usable = {h.id: h.bank_ids() for h in heads.values()}
+        keep = set()
+        for h in heads.values():
+            if h.id in used or (h.status == "Active" and (usable[h.id] is None or usable[h.id] & bank_ids)):
+                while h is not None and h.id not in keep:
+                    keep.add(h.id)
+                    h = heads.get(h.parent_id)
+        kids = {}
+        for hid in keep:
+            kids.setdefault(heads[hid].parent_id, []).append(heads[hid])
+        rows = []
+
+        def walk(parent_id, depth):
+            for h in sorted(kids.get(parent_id, []), key=_order_key):
+                rows.append({"id": h.id, "headName": h.head_name, "path": h.path(), "parentId": h.parent_id,
+                             "depth": depth, "status": h.status,
+                             "bankIds": None if usable[h.id] is None else sorted(usable[h.id])})
+                walk(h.id, depth + 1)
+        walk(None, 0)
+
+        return res("Fund head breakdown fetched", {
+            "projectCode": project, "heads": rows, "cells": cells, "loans": loans,
+            "banks": [{"id": b.id, "label": _bank_label(b), "type": b.type} for b in banks],
+            "projects": sorted({c["projectCode"] for c in cells if c["projectCode"]}
+                               | {r["lender"]["projectCode"] for r in loans}
+                               | {r["borrower"]["projectCode"] for r in loans}) if not project else [project],
+        }, 200)
     except Exception as e:
         return res(str(e), [], 500)
 

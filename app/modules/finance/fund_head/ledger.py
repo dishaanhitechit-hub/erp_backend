@@ -222,6 +222,32 @@ def head_balances(head_ids=None, project_code=None):
     return out
 
 
+def account_balances(project_code=None):
+    """
+    {(head_id, bank_cash_id, project_code): balance} — which account the money of each head came
+    in and went out of. Display only: spending is checked per head and project, so one account of a
+    shared head can be below zero while the head itself is not.
+    """
+    E = FundHeadEntry
+    q = db.session.query(E.head_id, E.bank_cash_id, E.project_code, E.state, E.direction, func.sum(E.amount)).filter(
+        E.state.in_(ACTIVE_STATES))
+    if project_code:
+        q = q.filter(E.project_code == project_code)
+    out = {}
+    for hid, bank, proj, state, direction, amt in q.group_by(
+            E.head_id, E.bank_cash_id, E.project_code, E.state, E.direction).all():
+        b = out.setdefault((hid, bank, proj), zero_balance())
+        amt = money(amt)
+        if state == "POSTED":
+            b["in" if direction == "IN" else "out"] += amt
+        elif direction == "OUT":
+            b["reserved"] += amt
+    for b in out.values():
+        b["posted"] = b["in"] - b["out"]
+        b["available"] = b["posted"] - b["reserved"]
+    return out
+
+
 def _contrib(wants):
     c = {}
     for w in wants:
