@@ -99,6 +99,9 @@ def _bucket(t, part, today):
 def _row(t, part):
     return {
         "id": t.id, "taskCode": t.task_code, "title": t.title, "part": part.part if part else None,
+        "description": t.description, "taskType": t.task_type, "ownerUserId": t.owner_user_id,
+        "projectName": t.project.project_name if t.project else None,
+        "startedAt": _d(part.started_at if part else t.started_at),
         "category": t.category, "status": part.status if part else t.status,
         "projectCode": t.project.project_code if t.project else None,
         "assignedByName": (t.assigner or t.creator).username if t.category != "solo" and (t.assigner or t.creator) else None,
@@ -107,6 +110,8 @@ def _row(t, part):
         "completedAt": _d(part.completed_at if part else t.completed_at),
         "jobQty": float(t.job_qty) if t.job_qty is not None else None, "isTeam": bool(t.is_team),
         "isRunning": t.run_started_at is not None, "seriesId": t.series_id,
+        "isSequential": bool(t.is_sequential), "isLocked": t.is_locked, "taskStatus": t.status,
+        "myPartId": part.id if part else None, "myPartStatus": part.status if part else None,      # of the person shown
     }
 
 
@@ -120,6 +125,8 @@ def _planned(person_id, project, viewer, today):
             if d > today:
                 out.append({"id": None, "seriesId": s.id, "title": s.title, "category": "solo", "status": "Planned",
                             "projectCode": s.project.project_code if s.project else None, "planned": True,
+                            "projectName": s.project.project_name if s.project else None, "priority": (s.template or {}).get("priority"),
+                            "taskType": (s.template or {}).get("taskType"), "description": (s.template or {}).get("description"),
                             "startDate": _d(d), "startTime": _t(s.start_time),
                             "dueDate": _d(d + timedelta(days=s.due_after_days or 0)), "dueTime": _t(s.due_time)})
     return out
@@ -143,8 +150,13 @@ def person_dashboard(args, user_id):
     rows = []
     for _, t, part in _work([person_id], project, since):
         if viewer.sees(t, person_id):
-            d = _row(t, part)
-            lists[_bucket(t, part, today)].append(d)
+            d, where = _row(t, part), _bucket(t, part, today)
+            d["isOverdue"] = where == "overdue"
+            d["myPartWaiting"] = bool(part) and not svc._turn_ok(t, part)
+            if d["myPartWaiting"]:
+                now_with = svc._current_part(t)
+                d["withName"] = now_with.user.username if now_with and now_with.user else None
+            lists[where].append(d)
             rows.append((d, t, part))
     from app.modules.mis.task.daily import with_completion
     solo = [(d, t) for d, t, part in rows if not part]

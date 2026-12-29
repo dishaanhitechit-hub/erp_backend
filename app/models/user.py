@@ -34,6 +34,12 @@ class User(db.Model):
     def check_password(self, password):
         return bcrypt.check_password_hash(self.password_hash, password)
 
+    def set_hr_password(self, password):
+        self.hr_password_hash = bcrypt.generate_password_hash(password).decode('utf-8')
+
+    def check_hr_password(self, password):
+        return bool(self.hr_password_hash) and bcrypt.check_password_hash(self.hr_password_hash, password)
+
 
 
     is_active = db.Column(db.Boolean, default=True)
@@ -41,9 +47,12 @@ class User(db.Model):
     # The user ↔ employee sync then never links or creates one for it.
     employee_opt_out = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
-    # May log in as HR (app/modules/hr/access.py). Set only by the super admin.
+    # May log in as HR (app/modules/hr/access.py). Set only by the super admin, together with a login of
+    # its own: a mail ID (lower case) and password. The normal login ID never opens HR.
     hr_access = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     hr_payroll = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())   # + salary pages
+    hr_login_email = db.Column(db.String(120), unique=True)
+    hr_password_hash = db.Column(db.Text)
 
     global_role_id = db.Column(db.Integer, db.ForeignKey("roles.id"))
 

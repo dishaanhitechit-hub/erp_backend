@@ -13,7 +13,8 @@ def login():
     loginUserName = data.get("loginUserName")
     password = data.get("password")
 
-    return login_user(loginUserName, password, as_hr=data.get("loginAs") == "hr")
+    # an HR mail ID opens HR, any other login ID the normal ERP
+    return login_user(loginUserName, password, web=data.get("web") is True)
 
 
 @auth_bp.route("/logout", methods=["POST"])

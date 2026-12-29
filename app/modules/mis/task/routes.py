@@ -340,6 +340,13 @@ def api_team_done(task_id, member_id):
     return svc.finish_team_part(task_id, member_id, _body(), get_jwt_identity())
 
 
+@mis_task_bp.route("/<int:task_id>/assign-next", methods=["POST"])
+@jwt_required()
+def api_assign_next(task_id):
+    # { userId, part?, finish?, note? } — by the person who has the work now
+    return svc.assign_next(task_id, _body(), get_jwt_identity())
+
+
 @mis_task_bp.route("/<int:task_id>/members/<int:member_id>/send-back", methods=["POST"])
 @jwt_required()
 def api_team_send_back(task_id, member_id):

@@ -80,13 +80,27 @@ def _users_for_identifier(identifier: str):
     return User.query.filter_by(login_username=identifier.strip()).all()
 
 
+def _hr_user(identifier):
+    """The HR person whose HR mail ID this is, or None."""
+    from app.modules.hr.access import user_by_mail
+    return user_by_mail(identifier)
+
+
 def _check_login(identifier, password):
-    """(user, wait): the user whose password this is, or None. wait > 0 = too many wrong tries."""
+    """(user, is HR login, wait): the user whose password this is, or None. wait > 0 = too many wrong tries."""
+    hr_user = _hr_user(identifier)
+    if hr_user:
+        key = f"rl:login-hr:{hr_user.id}"
+        allowed, wait = runtime_store.hit_rate(key, LOGIN_MAX_TRIES, LIMIT_WINDOW)
+        if allowed and hr_user.check_hr_password(password):
+            runtime_store.release(key)
+            return hr_user, True, 0
+        return None, True, wait
     users = _users_for_identifier(identifier)
     if not users:
         # counted the same way, so the answer does not tell which logins exist
         _, wait = runtime_store.hit_rate(f"rl:login-x:{_digest(identifier.strip())}", LOGIN_MAX_TRIES, LIMIT_WINDOW)
-        return None, wait
+        return None, False, wait
 
     waits = []
     for user in users:
@@ -96,12 +110,12 @@ def _check_login(identifier, password):
         waits.append(wait)
         if allowed and user.check_password(password):
             runtime_store.release(_login_key(user.id))
-            return user, 0
-    return None, min(waits)   # 0 when at least one of them could still be tried
+            return user, False, 0
+    return None, False, min(waits)   # 0 when at least one of them could still be tried
 
 
-def login_user(loginUserName, password, as_hr=False):
-    user, wait = _check_login(loginUserName, password)
+def login_user(loginUserName, password, web=False):
+    user, as_hr, wait = _check_login(str(loginUserName or ""), str(password or ""))
 
     if wait:
         return _too_many("Too many wrong passwords.", wait)
@@ -111,8 +125,8 @@ def login_user(loginUserName, password, as_hr=False):
         return res("This login is deactivated. Please contact your admin.", code=401)
 
     from app.modules.hr import access
-    if as_hr and (not user.hr_access or is_master_user(user)):
-        return res(access.NOT_HR, code=401)
+    if as_hr and not web:        # the phone apps have no HR screens
+        return res("The HR login works only on the web. Use your normal login ID here.", code=403)
     hr = access.login_claims(user) if as_hr else {}
 
     #  info in token
@@ -146,7 +160,7 @@ def forgot_password(login_username: str):
     if not allowed:
         return _too_many("Too many OTP requests.", wait)
 
-    user = User.query.filter_by(login_username=login_username).first()
+    user = _hr_user(login_username) or User.query.filter_by(login_username=login_username).first()
     # a master ID's password is only changed on the server (scripts/master_id.py)
     if not user or is_master_user(user):
         return res("If this account exists, an OTP has been sent", [])
@@ -175,14 +189,21 @@ def reset_password(reset_token: str, new_password: str):
     if not login_username:
         return res("Invalid or expired reset token", code=400)
 
-    user = User.query.filter_by(login_username=login_username).first()
+    hr_user = _hr_user(login_username)               # asked with the HR mail ID: only the HR password changes
+    user = hr_user or User.query.filter_by(login_username=login_username).first()
     if not user or is_master_user(user):
         return res("User not found", code=404)
 
     try:
-        user.set_password(new_password)
+        if hr_user:
+            from app.modules.hr.access import MIN_PASSWORD
+            if len(new_password) < MIN_PASSWORD:
+                return res(f"The HR password needs at least {MIN_PASSWORD} characters", code=400)
+            user.set_hr_password(new_password)
+        else:
+            user.set_password(new_password)
         db.session.commit()
-        runtime_store.release(_login_key(user.id))   # the new password works at once
+        runtime_store.release(f"rl:login-hr:{user.id}" if hr_user else _login_key(user.id))   # works at once
         return res("Password reset successfully", [])
     except Exception:
         db.session.rollback()

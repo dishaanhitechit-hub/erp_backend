@@ -30,7 +30,7 @@ from app.extensions import db
 from app.response import res
 from app.models.misTask import (
     MisTask, MisActivity, MisTaskReopenRequest, MisTaskMember, TASK_STATUSES, OPEN_STATUSES, TASK_PRIORITIES,
-    DEFAULT_PRIORITY,
+    DEFAULT_PRIORITY, _d,
 )
 from app.models.user import User
 from app.models.project import Project
@@ -1380,19 +1380,24 @@ def start_team_part(task_id, member_id, user_id):
     return res("Your part is started", m.to_dict())
 
 
+def _finish_part(t, m, note, user_id):
+    """In Progress → Done with a note. Returns the member whose turn starts now. Does not commit."""
+    note = (note or "").strip()
+    if not note:
+        raise _Err("Say what you did")
+    m.status, m.completed_at, m.completion_note = "Done", datetime.utcnow(), note[:2000]
+    _log(t.id, user_id, "PART_DONE", new=m.user.username if m.user else None, comment=m.completion_note)
+    _sync_team_status(t, user_id)
+    return _hand_over(t, m.user.username if m.user else None, user_id)
+
+
 @_wrap
 def finish_team_part(task_id, member_id, data, user_id):
     user_id = _uid(user_id)
     t, m = _own_part(task_id, member_id, user_id)
     if m.status != "In Progress":
         raise _Err("Start your part first" if m.status == "Pending" else f"Your part is already {m.status}")
-    note = (data.get("note") or "").strip()
-    if not note:
-        raise _Err("Say what you did")
-    m.status, m.completed_at, m.completion_note = "Done", datetime.utcnow(), note[:2000]
-    _log(t.id, user_id, "PART_DONE", new=m.user.username if m.user else None, comment=m.completion_note)
-    _sync_team_status(t, user_id)
-    nxt = _hand_over(t, m.user.username if m.user else None, user_id)
+    nxt = _finish_part(t, m, data.get("note"), user_id)
     db.session.commit()
     if nxt is not None and nxt.user_id != user_id:
         _tell(nxt.user_id, t, "Team task – your turn", user_id, "TEAM_TURN", body=m.completion_note)
@@ -1402,6 +1407,66 @@ def finish_team_part(task_id, member_id, data, user_id):
     if nxt is not None:
         return res(f"Your part is done. Handed over to {nxt.user.username if nxt.user else 'the next member'}", m.to_dict())
     return res("Team task done — all parts finished" if t.status == "Done" else "Your part is done", m.to_dict())
+
+
+@_wrap
+def assign_next(task_id, data, user_id):
+    """The person who has the work names the next person. { userId, part?, finish?, note? }
+    finish = my part is done, hand over now (needs note); else the next one is told when I finish.
+    A solo or organisation task becomes a handover chain: I am its first member, they are the second."""
+    user_id = _uid(user_id)
+    t = _get_task(task_id)
+    if not _can(t, user_id, "VIEW"):
+        raise _Err("You do not have access to this task", 403)
+    db.session.refresh(t, with_for_update=True)       # two clicks at once: the second one waits
+    _require_unlocked(t)
+    if t.status == "Cancelled":
+        raise _Err("The task is cancelled")
+    person, what = _parse_members([data], user_id, t.project)[0]
+    if person.id == user_id:
+        raise _Err("Choose another person")
+    parts = _parts(t) if t.is_team else []
+    me = next((m for m in parts if m.user_id == user_id and m.status in ("Pending", "In Progress")), None)
+    if t.is_team and me is None or not t.is_team and t.owner_user_id != user_id:
+        raise _Err("Only the person who has the work now can give it to the next person", 403)
+    if any(m.user_id == person.id for m in parts):
+        raise _Err(f"{person.username} is already in this task", 409)
+    finish = bool(data.get("finish"))
+    if finish and (me.status if me else t.status) in ("To Do", "Pending"):
+        raise _Err("Press Start first, then finish and hand over")
+
+    was_mine = not t.is_team
+    if was_mine:
+        _accept(t, user_id, "Next person added")
+        _close_reschedules(t, user_id, "The task was shared with the next person")
+        _stop_clock(t, datetime.utcnow())
+        me = MisTaskMember(task_id=t.id, user_id=user_id, added_by=user_id, seq=1, started_at=t.started_at,
+                           status="Pending" if t.status == "To Do" else "In Progress")
+        db.session.add(me)
+        t.is_team = t.is_sequential = True
+        parts = [me]
+    new = MisTaskMember(task_id=t.id, user_id=person.id, part=what, added_by=user_id)
+    db.session.add(new)
+    parts.insert(parts.index(me) + 1 if t.is_sequential else len(parts), new)
+    for n, m in enumerate(parts, 1):
+        m.seq = n
+    _log(t.id, user_id, "MEMBER_ADDED", new=person.username, comment=what)
+    db.session.flush()
+    if finish:
+        _finish_part(t, me, data.get("note"), user_id)
+    else:
+        _sync_team_status(t, user_id)
+    db.session.commit()
+
+    if finish and t.is_sequential:
+        _tell(person.id, t, "Team task – your turn", user_id, "TEAM_TURN", body=what or me.completion_note)
+    else:
+        _tell_members(t, [new], user_id)
+    for boss in {t.created_by, t.assigned_by} - {None, user_id, person.id}:
+        _tell(boss, t, f"{'Handed over to' if finish else 'Next person:'} {person.username}", user_id, "TEAM_PART_DONE",
+              body=me.completion_note)
+    return res(f"Handed over to {person.username}" if finish else f"{person.username} is next. They are told when you finish"
+               if t.is_sequential else f"{person.username} is added", t.to_dict())
 
 
 @_wrap
@@ -1451,6 +1516,9 @@ def _with_team_summary(rows, user_id):
         r["teamNames"] = [p.user.username for p in ps if p.user]
         mine = next((p for p in ps if p.user_id == user_id), None)
         r["myPartStatus"] = mine.status if mine else None
+        r["myPartId"] = mine.id if mine else None
+        r["myPartStartedAt"] = _d(mine.started_at) if mine else None
+        r["myPartCompletedAt"] = _d(mine.completed_at) if mine else None
         cur = next((p for p in ps if p.status in ("Pending", "In Progress")), None) if r.get("isSequential") else None
         r["withName"] = cur.user.username if cur and cur.user else None          # handover chain: who has the work now
         r["myPartWaiting"] = bool(mine and cur and mine.status == "Pending" and mine.id != cur.id)

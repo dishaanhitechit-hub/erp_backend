@@ -28,6 +28,7 @@ from app.models.project_location import *
 from app.modules.setting.permission_service import get_user_permissions
 from app.modules.auth.service import save_user_profile_picture
 from app.modules.hr.employee import personal
+from app.modules.hr import access as hr_access
 from collections import defaultdict
 
 
@@ -114,6 +115,10 @@ def create_user(request): # Test done & pass
         db.session.rollback()
         return res(str(err), code=409)
     personal.save(user, personal_values, keep_blank=True)
+    hr_error = _save_hr_login(user, request.form)
+    if hr_error:
+        db.session.rollback()
+        return res(hr_error, code=400)
 
     if signatureFile:
         user.signature = upload_file_to_bunny(
@@ -586,10 +591,24 @@ def get_user_by_id(userId):
         "employee": _emp_json(_linked_employee(user)),
         "employeeOptOut": bool(user.employee_opt_out),
         **personal.as_json(personal.holder(user)),
+        "hrLogin": hr_access.login_json(user),
         **_audit(user),
     }]
 
     return res("User fetched", data,200)
+
+
+def _save_hr_login(user, form):
+    """HR login part of the user form (sent only when the super admin touched it). Returns an error text or None."""
+    if "hrLogin" not in form:
+        return None
+    try:
+        hr_access.apply_access(user, {"hr": form.get("hrLogin"), "payroll": form.get("hrPayroll"),
+                                      "email": form.get("hrEmail"), "password": form.get("hrPassword")},
+                               by=get_jwt_identity())
+    except hr_access.AccessError as err:
+        return str(err)
+    return None
 
 
 def update_user(userId, request):
@@ -651,6 +670,10 @@ def update_user(userId, request):
             return res(str(err), code=409)
     if personal_values:
         personal.save(user, personal_values, keep_blank=bool(emp_choice))
+    hr_error = _save_hr_login(user, request.form)
+    if hr_error:
+        db.session.rollback()
+        return res(hr_error, code=400)
 
     # file upload
     # base_url = request.host_url

@@ -5,7 +5,8 @@
   the user logs out. Logging out ends every token of that login, also those of other projects
   opened with it ("sid").
 * A Master ID login, and its visit into someone's account, is shorter (app/modules/master_access).
-* An HR login (app/modules/hr/access.py) also stops when the user's HR or Payroll tick changes.
+* An HR login (app/modules/hr/access.py) has its own password: changing that one ends it, changing the
+  normal one does not. It also stops when the user's HR or Payroll tick changes.
 * Checking costs one database query per request, however often the request asks.
 """
 import hashlib
@@ -38,10 +39,11 @@ def password_mark(password_hash):
 
 
 def issue(user, claims, sid=None, lasts=None):
+    password_hash = user.hr_password_hash if claims.get("hr") else user.password_hash
     return create_access_token(
         identity=str(user.id),
         expires_delta=min(lasts, time_left()) if lasts else time_left(),
-        additional_claims={**claims, "pwm": password_mark(user.password_hash), "sid": sid or str(uuid.uuid4())},
+        additional_claims={**claims, "pwm": password_mark(password_hash), "sid": sid or str(uuid.uuid4())},
     )
 
 
@@ -70,18 +72,21 @@ def _look_up(payload):
     ended = [x for x in (payload.get("jti"), payload.get("sid")) if x]
     row = (
         db.session.query(User.is_active, User.password_hash, Role.name, User.hr_access, User.hr_payroll,
+                         User.hr_password_hash,
                          db.session.query(TokenBlocklist.id).filter(TokenBlocklist.jti.in_(ended)).exists())
         .select_from(User).outerjoin(Role, User.global_role_id == Role.id)
         .filter(User.id == user_id).first()
     )
     if row is None:
         return True, None
-    active, password_hash, role, hr_access, hr_payroll, logged_out = row
+    active, password_hash, role, hr_access, hr_payroll, hr_password_hash, logged_out = row
     from app.modules.hr.access import over
     if logged_out or active is False or over(payload, hr_access, hr_payroll):
         return True, None
     # logins made before this check existed carry no mark: they end with the change of the secret
     mark = payload.get("pwm")
+    if payload.get("hr"):
+        password_hash = hr_password_hash
     if mark and (not hmac.compare_digest(mark, password_mark(password_hash))
                  or ("role" in payload and payload["role"] != role)):
         return True, None
