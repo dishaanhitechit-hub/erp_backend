@@ -7,6 +7,7 @@ from app.modules.resources.stock.service import (
     get_stock_list,
     get_stock_item_detail,
     get_stock_ledger_summary,
+    get_stock_batches,
     get_stock_ledger_movements,
     get_closing_stock_list,
     get_closing_stock_detail,
@@ -93,6 +94,27 @@ def stock_ledger_summary():
     if not project_code:
         return res("project_code is required", [], 400)
     return get_stock_ledger_summary(project_code, as_of_date)
+
+
+# ══════════════════════════════════════════════════════════════════
+# GET /resource/stock/batches
+# ?project_code & (item_code | item_id | order_item_id) & location_id
+# Stock left batch by batch, in the order it would be issued
+# ══════════════════════════════════════════════════════════════════
+
+@stock_bp.route("/batches", methods=["GET"])
+@jwt_required()
+def stock_batches():
+    project_code = request.args.get("project_code", "").strip()
+    item_code = request.args.get("item_code", "").strip() or None
+    item_id = request.args.get("item_id", type=int)
+    order_item_id = request.args.get("order_item_id", type=int)
+    if not project_code:
+        return res("project_code is required", [], 400)
+    if not (item_code or item_id or order_item_id):
+        return res("item_code, item_id or order_item_id is required", [], 400)
+    return get_stock_batches(project_code, item_code, item_id,
+                             request.args.get("location_id", "").strip() or None, order_item_id)
 
 
 # ══════════════════════════════════════════════════════════════════

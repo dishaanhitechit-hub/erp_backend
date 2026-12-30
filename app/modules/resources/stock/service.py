@@ -522,8 +522,10 @@ def get_stock_ledger_movements(project_code, item_code, location_id=None,
     master = (db.session.query(Item).options(joinedload(Item.unit))
               .filter(Item.item_code == item_code).first())
 
+    from app.modules.finance.accounting.stock_ledger_service import batches_of_entries
+    entry_batches = batches_of_entries([e for e, _, _ in page_rows])
     movements = []
-    for e, rq, rv in page_rows:
+    for (e, rq, rv), batches in zip(page_rows, entry_batches):
         qty = float(e.quantity or 0)
         movements.append({
             "id": e.id,
@@ -541,6 +543,7 @@ def get_stock_ledger_movements(project_code, item_code, location_id=None,
             "wacRate": float((rv / rq).quantize(Decimal("0.01"))) if rq > 0 else 0,
             "locationId": e.location_id,
             "isReversal": e.is_reversal,
+            "batches": batches,
         })
 
     return res("Stock ledger movements fetched", {
@@ -553,6 +556,36 @@ def get_stock_ledger_movements(project_code, item_code, location_id=None,
         "pagination": {"currentPage": page, "totalPages": total_pages, "total": total, "limit": limit},
         "movements": movements,
     }, 200)
+
+
+def get_stock_batches(project_code, item_code=None, item_id=None, location_id=None, order_item_id=None):
+    """
+    Stock left, batch by batch, in the order it would be issued: old stock
+    (received before batches began) first, then by receipt date. With
+    order_item_id (return to the vendor) that PO line's own receipts come first.
+    Without location_id every location is listed.
+    """
+    from app.models.stockLedger import StockLedger
+    from app.modules.finance.accounting.stock_ledger_service import batch_out, stock_layers, stock_ledger_key
+
+    item_ids = [stock_ledger_key(order_item_id, item_id)] if (item_id or order_item_id) else [
+        r[0] for r in db.session.query(StockLedger.item_id).filter(
+            StockLedger.project_code == project_code, StockLedger.item_code == item_code).distinct()]
+    out = []
+    for iid in item_ids:
+        locations = [location_id] if location_id else [r[0] for r in db.session.query(StockLedger.location_id).filter(
+            StockLedger.project_code == project_code, StockLedger.item_id == iid).distinct()]
+        for loc in sorted(locations, key=lambda x: x or ""):
+            layers, _ = stock_layers(iid, project_code, loc)
+            if order_item_id:
+                layers.sort(key=lambda x: x[0] is None or x[0].order_item_id != order_item_id)
+            for b, q, v in layers:
+                out.append({**batch_out(b, q, v), "free": float(q), "value": float(v), "locationId": loc,
+                            "qtyReceived": float(b.qty_received) if b else None,
+                            "sameOrder": bool(b and order_item_id and b.order_item_id == order_item_id),
+                            "units": [], "untagged": 0})
+    return res("Stock batches fetched", {"trackingMode": "STOCK", "batches": out,
+                                         "totalFree": sum(b["free"] for b in out)}, 200)
 
 
 # ══════════════════════════════════════════════════════════════════

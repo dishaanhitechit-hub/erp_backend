@@ -32,6 +32,7 @@ from app.modules.work_flow import (
 import json
 from app.models.user import User
 from app.modules.asset_management.common import AssetError
+from app.modules.finance.accounting.stock_ledger_service import StockLedgerError
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
 
@@ -39,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 # Issue categories that need a PO reference
 PO_REQUIRED_CATEGORIES = {"Return_to_Vendor", "Chargeable_to_Vendor", "Site_Transfer_Order"}
+VENDOR_RETURN_CATEGORIES = {"Return_to_Vendor", "Chargeable_to_Vendor"}
 
 # Mapping: GIN issueCategory → which PO category_code values to show
 ISSUE_TO_PO_CATEGORY = {
@@ -102,7 +104,7 @@ def _line_stock_qty(gin, gi):
     PO lines  — GRN received − issued on live GINs, this line's own qty added back;
     stock lines — balance at the line's store location, plus whatever this line has
     already taken out of the stock ledger (so an approved GIN still reads right)."""
-    if gi.is_asset:
+    if gi.is_asset and not gi.order_item_id:
         return None
     own = Decimal(str(gi.issue_qty or 0))
     if gi.order_item_id:
@@ -205,6 +207,72 @@ def get_orders_by_vendor(data):
 # 2. GET ORDER ITEMS FOR GIN  (populate GIN item grid)
 # ══════════════════════════════════════════════════════════════════
 
+def _stock_line(gin, row, order_item_id, item_id, location, qty):
+    """
+    rate / amount / stock_batch_id of a stock item line: the chosen batch
+    (checked), else what oldest-first would take now. Fixed again on approval.
+    """
+    from app.models.stockLedger import StockBatch
+    from app.modules.finance.accounting import stock_ledger_service as sls
+    key = sls.stock_ledger_key(order_item_id, item_id)
+    if not key:                                 # an Asset Code line: priced by the asset register
+        return {"rate": Decimal("0"), "amount": Decimal("0")}
+    returned = order_item_id if gin.issue_category in VENDOR_RETURN_CATEGORIES else None
+    batch_id = int(row["stockBatchId"]) if row.get("stockBatchId") else None
+    if batch_id:
+        b = StockBatch.query.get(batch_id)
+        if (not b or b.is_reversed or b.item_id != key or b.project_code != gin.project_code
+                or (b.location_id or None) != location):
+            raise AssetError("The chosen batch is not stock of this item at this store — pick it again")
+        if str(b.receipt_date) > str(gin.gin_date)[:10]:
+            raise AssetError(f"Batch {b.batch_no} was received on {b.receipt_date:%d-%m-%Y}, after the GIN date")
+        if returned and b.order_item_id != int(returned):
+            raise AssetError(f"Batch {b.batch_no} did not come on this order, so it cannot be returned against it")
+    try:
+        taken = sls.plan_issue(key, gin.project_code, location, qty, batch_id=batch_id, order_item_id=returned)
+    except sls.StockLedgerError as e:
+        raise AssetError(str(e), 409)
+    amount = sum((v for _, _, v in taken), Decimal("0"))
+    return {"rate": (amount / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "amount": amount,
+            "stock_batch_id": batch_id}
+
+
+def _stock_line_batches(gin, gi, taken):
+    """Batches of a stock item line for screen and print: taken, or planned before approval."""
+    from app.modules.finance.accounting import stock_ledger_service as sls
+    from app.models.stockLedger import StockBatch
+    batch = StockBatch.query.get(gi.stock_batch_id) if gi.stock_batch_id else None
+    out = {"stockBatchId": gi.stock_batch_id, "stockBatchNo": batch.batch_no if batch else None,
+           "batches": taken.get(gi.id, []), "batchesPlanned": False}
+    if gi.id in taken or gin.workflow_status in ("Approved", "Rejected", "Cancelled"):
+        return out
+    key = sls.stock_ledger_key(gi.order_item_id, gi.item_id)
+    out["batchesPlanned"] = True
+    if key:
+        returned = gi.order_item_id if gin.issue_category in VENDOR_RETURN_CATEGORIES else None
+        try:
+            rows = sls.plan_issue(key, gin.project_code, gi.stock_location, gi.issue_qty,
+                                  batch_id=gi.stock_batch_id, order_item_id=returned)
+        except sls.StockLedgerError:
+            rows = []                           # stock moved on since the draft; approval says so
+        if any(b for b, _, _ in rows):
+            out["batches"] = [sls.batch_out(*r) for r in rows]
+    return out
+
+
+def _order_line_names(oi):
+    """Code / name / unit of a PO line — an Asset Code line has no item master."""
+    if oi.is_asset and oi.asset_code:
+        from app.modules.asset_management.registration import asset_tracking
+        a = oi.asset
+        return {"isAsset": True, "assetCode": oi.asset_code, "itemCode": oi.asset_code,
+                "itemName": a.asset_name if a else None,
+                "itemUnit": a.unit.unit_name if a and a.unit else None, **asset_tracking(a)}
+    return {"isAsset": False, "itemCode": oi.item_code,
+            "itemName": oi.item.item_name if oi.item else None,
+            "itemUnit": oi.item.unit.unit_name if oi.item and oi.item.unit else None}
+
+
 def get_order_items_for_gin(order_id):
     """
     Fetches order items for a given order_id.
@@ -282,9 +350,7 @@ def get_order_items_for_gin(order_id):
             items.append({
                 "orderItemId": oi.id,
                 "itemId": oi.item.id if oi.item else None,
-                "itemCode": oi.item_code,
-                "itemName": oi.item.item_name if oi.item else None,
-                "itemUnit": oi.item.unit.unit_name if oi.item and oi.item.unit else None,
+                **_order_line_names(oi),
                 "note": oi.custom_note,
                 "stockQty": float(stock),
                 "preIssuedQty": float(issued),
@@ -492,7 +558,7 @@ def create_gin(data, user_id, files=None):
         db.session.add(gin)
         db.session.flush()
 
-        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance, stock_ledger_key
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
         from app.modules.asset_management import gin_assets
 
         gin_assets.apply_header(gin, data)
@@ -529,23 +595,12 @@ def create_gin(data, user_id, files=None):
                     db.session.rollback()
                     return res(f"Only {stock} qty in stock for item {item_code}", [], 400)
             elif item_id:
-                rq, rv, wac = get_stock_balance(item_id, project_code, stock_location)
+                rq, _, _ = get_stock_balance(item_id, project_code, stock_location)
                 if issue_qty > rq:
                     item_obj = Item.query.get(item_id)
                     item_code = item_obj.item_code if item_obj else str(item_id)
                     db.session.rollback()
                     return res(f"Only {rq} qty in stock for item {item_code} at {stock_location or 'all locations'}", [], 400)
-
-            # Get WAC rate for this item at the issue location. A PO-based GRN
-            # keys its stock_ledger rows by order_item_id (see post_grn_stock),
-            # so a PO-based issue must read the same key — the master item_id
-            # finds no stock there and values the issue at 0.
-            rq, rv, wac = get_stock_balance(
-                stock_ledger_key(order_item_id if is_po_based else None, item_id),
-                project_code,
-                stock_location,
-            )
-            amount = (issue_qty * wac).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             gin_item = GinItem(
                 gin_id=gin.id,
@@ -553,8 +608,7 @@ def create_gin(data, user_id, files=None):
                 item_id=int(item_id) if item_id else None,
                 ginl=generate_ginl_no(line_no),
                 issue_qty=issue_qty,
-                rate=wac,
-                amount=amount,
+                **_stock_line(gin, row, order_item_id if is_po_based else None, item_id, stock_location, issue_qty),
                 stock_location=stock_location,
                 item_used_location=row.get("itemUsedLocation"),
             )
@@ -666,6 +720,8 @@ def get_gin_details(gin_id):
             for it in Item.query.filter(Item.id.in_(item_ids)).all():
                 item_map[it.id] = it
 
+        from app.modules.finance.accounting.stock_ledger_service import taken_by
+        taken = taken_by("gin", gin.id)
         items = []
         total_amount = Decimal("0")
         for gi in gin.items:
@@ -689,13 +745,12 @@ def get_gin_details(gin_id):
             amount = float(gi.amount or 0)
             total_amount += Decimal(str(gi.amount or 0))
 
+            from app.modules.asset_management.gin_assets import gin_item_extras
+            _extra = gin_item_extras(gi, gin)
+            if not gi.is_asset:
+                _extra.update(_stock_line_batches(gin, gi, taken))
             if gi.is_asset and not item_code:
-                from app.modules.asset_management.gin_assets import gin_item_extras as _gx
-                _extra = _gx(gi)
-                item_code, item_name = _extra.get("assetCode"), _extra.get("assetName")
-            else:
-                from app.modules.asset_management.gin_assets import gin_item_extras as _gx
-                _extra = _gx(gi)
+                item_code, item_name, unit_name = (_extra["assetCode"], _extra["assetName"], _extra["assetUnit"])
             items.append({
                 **_extra,
                 "id": gi.id,
@@ -813,6 +868,8 @@ def submit_gin(gin_id, submitted_by=None):
             except Exception as e:
                 logger.error(f"Stock posting failed for GIN {gin.id}: {e}")
                 db.session.rollback()
+                if isinstance(e, StockLedgerError):          # e.g. the chosen batch ran out meanwhile
+                    return res(f"Not approved. {e}", [], 409)
                 return res(f"GIN approved but stock posting failed: {e}", [], 500)
             try:
                 post_document("gin", gin.id, user_id=submitted_by)
@@ -938,6 +995,8 @@ def approve_gin(gin_id, approved_by=None, comments=None):
             except Exception as e:
                 logger.error(f"Stock posting failed for GIN {gin.id}: {e}")
                 db.session.rollback()
+                if isinstance(e, StockLedgerError):          # e.g. the chosen batch ran out meanwhile
+                    return res(f"Not approved. {e}", [], 409)
                 return res(f"Approval saved but stock posting failed: {e}", [], 500)
             try:
                 post_document("gin", gin.id, user_id=approved_by)
@@ -1251,7 +1310,7 @@ def edit_gin(gin_id, data, user_id, files=None):
         db.session.flush()
 
         is_po_based = gin.issue_category in PO_REQUIRED_CATEGORIES
-        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance, stock_ledger_key
+        from app.modules.finance.accounting.stock_ledger_service import get_stock_balance
 
         for line_no, row in enumerate(items, start=1):
             issue_qty = Decimal(str(row.get("issueQty") or 0))
@@ -1281,19 +1340,12 @@ def edit_gin(gin_id, data, user_id, files=None):
                     db.session.rollback()
                     return res(f"Only {stock} qty in stock for item {order_item.item_code}", [], 400)
             elif item_id:
-                rq, rv, wac = get_stock_balance(item_id, gin.project_code, stock_location)
+                rq, _, _ = get_stock_balance(item_id, gin.project_code, stock_location)
                 if issue_qty > rq:
                     item_obj = Item.query.get(item_id)
                     item_code = item_obj.item_code if item_obj else str(item_id)
                     db.session.rollback()
                     return res(f"Only {rq} qty in stock for item {item_code}", [], 400)
-
-            rq, rv, wac = get_stock_balance(
-                stock_ledger_key(order_item_id if is_po_based else None, item_id),
-                gin.project_code,
-                stock_location,
-            )
-            amount = (issue_qty * wac).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             gin_item = GinItem(
                 gin_id=gin.id,
@@ -1301,8 +1353,7 @@ def edit_gin(gin_id, data, user_id, files=None):
                 item_id=int(item_id) if item_id else None,
                 ginl=generate_ginl_no(line_no),
                 issue_qty=issue_qty,
-                rate=wac,
-                amount=amount,
+                **_stock_line(gin, row, order_item_id if is_po_based else None, item_id, stock_location, issue_qty),
                 stock_location=stock_location,
                 item_used_location=row.get("itemUsedLocation"),
             )
@@ -1466,6 +1517,8 @@ def get_gin_by_uuid(gin_uuid):
             for it in Item.query.filter(Item.id.in_(list(item_ids_set))).all():
                 item_master_map[it.id] = it
 
+        from app.modules.finance.accounting.stock_ledger_service import taken_by
+        taken = taken_by("gin", gin.id)
         items = []
         total_issue_qty = Decimal('0')
         total_amount = Decimal('0')
@@ -1494,7 +1547,16 @@ def get_gin_by_uuid(gin_uuid):
             total_issue_qty += issue_qty
             total_amount += amount
 
+            from app.modules.asset_management.gin_assets import gin_item_extras
+            _extra = gin_item_extras(gi, gin)
+            if not gi.is_asset:
+                _extra.update(_stock_line_batches(gin, gi, taken))
+            if gi.is_asset and not item_code:
+                item_code, item_name, unit = (_extra["assetCode"], _extra["assetName"], _extra["assetUnit"])
+                order_qty = Decimal(str(oi.qty or 0)) if oi else order_qty
+
             items.append({
+                **_extra,
                 "ginItemId":        gi.id,
                 "ginl":             gi.ginl,
                 "orderItemId":      gi.order_item_id,

@@ -44,6 +44,18 @@ def _asset_dict(a):
     }
 
 
+def _codes_with_number(search):
+    """Asset Codes having a batch no., vendor batch / lot no., tag or serial like `search`."""
+    like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    codes = {c for (c,) in db.session.query(AssetBatch.asset_code).filter(
+        AssetBatch.is_reversed.is_(False),
+        or_(AssetBatch.batch_no.ilike(like), AssetBatch.supplier_batch_no.ilike(like))).distinct()}
+    codes |= {c for (c,) in db.session.query(AssetUnit.asset_code).filter(
+        AssetUnit.is_active.is_(True),
+        or_(AssetUnit.unit_tag.ilike(like), AssetUnit.serial_no.ilike(like))).distinct()}
+    return codes
+
+
 def register(args):
     """
     One row per Asset Code for a project (or the whole company without projectCode):
@@ -91,12 +103,14 @@ def register(args):
     batch_counts = dict(bq.group_by(AssetBatch.asset_code).all())
 
     search = (args.get("search") or "").strip().lower()
+    by_number = _codes_with_number(search) if search else set()
     info = _asset_info(agg.keys())
     out = []
     for code, a in agg.items():
         asset = info.get(code)
         row = _asset_dict(asset)
-        if search and search not in f"{code} {row['assetName'] or ''} {row['assetDisplayCode'] or ''}".lower():
+        text = f"{code} {row['assetName'] or ''} {row['assetDisplayCode'] or ''} {row['categoryName'] or ''}"
+        if search and code not in by_number and search not in text.lower():
             continue
         individual = row["trackingMode"] == "INDIVIDUAL"
         row.update({
@@ -122,6 +136,7 @@ def _batch_row(b, p=None, pos=None, tagged=None, openings=None):
         "grnId": b.grn_id, "grnNo": grn.grn_no if grn else None, "grnUuid": grn.grn_uuid if grn else None,
         "orderId": b.order_id, "orderNo": order.order_no if order else None,
         "vendorName": b.vendor.ledger_name if b.vendor else None,
+        "supplierBatchNo": b.supplier_batch_no,
         "receiptDate": iso(b.receipt_date), "unitCost": f(b.unit_cost), "qtyReceived": f(b.qty_received),
         "isReversed": bool(b.is_reversed), "remarks": b.remarks,
         "createdTs": b.created_at.isoformat() + "Z" if b.created_at else None,

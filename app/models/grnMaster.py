@@ -335,6 +335,11 @@ class GrnItem(db.Model):
         nullable=True
     )
 
+    # Asset Code lines: vendor's batch / lot no., and serial numbers of tagged-unit
+    # codes [{serialNo, make, modelNo}] — carried to the asset register on approval
+    supplier_batch_no = db.Column(db.String(60), nullable=True)
+    unit_serials = db.Column(db.JSON, nullable=True)
+
     created_at = db.Column(
         db.DateTime,
         default=datetime.utcnow

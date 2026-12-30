@@ -63,7 +63,8 @@ def active_batch_for(source_type, source_line_id):
 def register_receipt(*, asset, project_code, qty, source_type, source_id, source_line_id,
                      ref_no, receipt_date, txn_type, user_id=None, unit_cost=None,
                      grn_id=None, grn_item_id=None, order_id=None, order_item_id=None,
-                     vendor_id=None, location=None, serials=None, remarks=None):
+                     vendor_id=None, location=None, serials=None, remarks=None,
+                     supplier_batch_no=None):
     """Create a batch + its AVAILABLE position (+ units for INDIVIDUAL). Idempotent."""
     existing = active_batch_for(source_type, source_line_id)
     if existing:
@@ -83,6 +84,7 @@ def register_receipt(*, asset, project_code, qty, source_type, source_id, source
         grn_id=grn_id, grn_item_id=grn_item_id, order_id=order_id, order_item_id=order_item_id,
         vendor_id=vendor_id, receipt_date=receipt_date or date.today(), unit_cost=unit_cost,
         qty_received=qty, remarks=remarks, created_by=user_id,
+        supplier_batch_no=supplier_batch_no,
     )
     db.session.add(batch)
     db.session.flush()
@@ -98,7 +100,7 @@ def register_receipt(*, asset, project_code, qty, source_type, source_id, source
         db.session.add_all(units)
         db.session.flush()
         if serials:
-            tag_units(batch, [{"serialNo": s} for s in serials], user_id)
+            tag_units(batch, [s if isinstance(s, dict) else {"serialNo": s} for s in serials], user_id)
     return batch
 
 
@@ -132,12 +134,139 @@ def on_grn_approved(grn, user_id=None):
             unit_cost=oi.rate if oi is not None else None,
             grn_id=grn.id, grn_item_id=gi.id, order_id=grn.order_id,
             order_item_id=gi.order_item_id, vendor_id=grn.vendor_id,
-            location=gi.store_location,
+            location=gi.store_location, supplier_batch_no=gi.supplier_batch_no,
+            # an Asset Code switched to by-quantity after the draft was saved has no units
+            serials=(gi.unit_serials or None) if is_individual(asset) else None,
         ))
     # the borrower's new stock repays its open loans first (C1/C2)
     from .earmarks import on_borrower_grn
     on_borrower_grn(grn, batches, user_id)
     return batches
+
+
+# ── batch / serial numbers typed on the GRN ─────────────────────────────────
+
+def registers_assets(category):
+    """Only purchase GRNs make a new batch in the register."""
+    from app.modules.finance.accounting.perpetual_inventory_config import (
+        GRN_PURCHASE_CATEGORIES, normalise_category,
+    )
+    return normalise_category(category) in GRN_PURCHASE_CATEGORIES
+
+
+def _text(val, limit, what):
+    s = str(val if val is not None else "").strip()
+    if len(s) > limit:
+        raise AssetError(f"{what} is too long (at most {limit} characters)")
+    return s or None
+
+
+def grn_line_tracking(category, order_item, row, qty, used=None):
+    """
+    {supplier_batch_no, unit_serials} of a GRN line, checked. Both are optional:
+    units without a serial arrive "to tag". `used` collects the serials of the
+    whole GRN ({(asset code, serial)}) so none is entered on two lines.
+    """
+    lot = _text(row.get("supplierBatchNo"), 60, "Batch / lot no.")
+    entries = []
+    for s in row.get("serials") or []:
+        s = s if isinstance(s, dict) else {"serialNo": s}
+        serial = _text(s.get("serialNo"), 100, "Serial number")
+        if serial:
+            entries.append({"serialNo": serial, "make": _text(s.get("make"), 100, "Make"),
+                            "modelNo": _text(s.get("modelNo"), 100, "Model")})
+    if not lot and not entries:
+        return {}
+    code = asset_code_of(order_item)
+    if not code:
+        if entries:
+            raise AssetError("Serial numbers are kept for Asset Code lines only")
+        return {"supplier_batch_no": lot}              # stock item: its receipt is a stock batch
+    if not registers_assets(category):
+        raise AssetError("Batch and serial numbers are entered on purchase GRNs only")
+    if entries:
+        asset = Asset.query.filter_by(asset_code=code).first()
+        if not asset:
+            raise AssetError(f"Asset Code {code} not found", 404)
+        name = f"{asset.asset_name} ({code})"
+        if not is_individual(asset):
+            raise AssetError(f"{name} is tracked by quantity — serial numbers are not used")
+        n = whole(d(qty), name)
+        if len(entries) > n:
+            raise AssetError(f"{name}: {len(entries)} serial numbers for {n} unit(s)")
+        used = used if used is not None else set()
+        for e in entries:
+            key = (code, e["serialNo"].lower())
+            if key in used:
+                raise AssetError(f"{name}: serial {e['serialNo']} is entered twice")
+            used.add(key)
+        clash = AssetUnit.query.filter(
+            AssetUnit.asset_code == code, AssetUnit.is_active.is_(True),
+            db.func.lower(AssetUnit.serial_no).in_([e["serialNo"].lower() for e in entries])).first()
+        if clash:
+            raise AssetError(f"{name}: serial {clash.serial_no} is already on unit "
+                             f"{clash.unit_tag or clash.id}", 409)
+    return {"supplier_batch_no": lot, "unit_serials": entries or None}
+
+
+def grn_tracking_out(grn):
+    """{grn item id: batch / serial fields} for the GRN screen and print."""
+    lines = [gi for gi in grn.items if gi.is_asset and gi.asset_code]
+    out = _stock_tracking(grn, [gi for gi in grn.items if not gi.is_asset])
+    if not lines:
+        return out
+    assets = {a.asset_code: a for a in Asset.query.filter(
+        Asset.asset_code.in_({gi.asset_code for gi in lines})).all()}
+    batches = {b.grn_item_id: b for b in AssetBatch.query.filter(
+        AssetBatch.grn_item_id.in_([gi.id for gi in lines]), AssetBatch.is_reversed.is_(False)).all()}
+    # site transfer receipts make no new batch: show the sender's batches that arrived
+    moved = {}
+    for r in (AssetLedger.query.filter_by(ref_type="GRN", ref_id=grn.id, txn_type="SITE_TRANSFER_IN",
+                                          is_reversal=False, is_reversed=False).order_by(AssetLedger.id).all()):
+        qty, unit_ids = moved.setdefault(r.ref_line_id, {}).get(r.batch_id, (0, []))
+        moved[r.ref_line_id][r.batch_id] = (qty + d(r.qty), unit_ids + ([r.unit_id] if r.unit_id else []))
+    moved_batches = {b.id: b for b in AssetBatch.query.filter(
+        AssetBatch.id.in_({k for m in moved.values() for k in m})).all()} if moved else {}
+    moved_units = {u.id: u for u in AssetUnit.query.filter(AssetUnit.id.in_(
+        {u for m in moved.values() for _, ids in m.values() for u in ids})).all()} if moved else {}
+    units = {}
+    if batches:
+        for u in (AssetUnit.query.filter(AssetUnit.batch_id.in_([b.id for b in batches.values()]))
+                  .order_by(AssetUnit.id).all()):
+            units.setdefault(u.batch_id, []).append(u)
+    for gi in lines:
+        b = batches.get(gi.id)
+        here = units.get(b.id, []) if b else [moved_units[u] for _, ids in moved.get(gi.id, {}).values() for u in ids]
+        arrived = [(b, gi.current_received_qty)] if b else [
+            (moved_batches[k], q) for k, (q, _) in moved.get(gi.id, {}).items()]
+        out[gi.id] = {
+            **asset_tracking(assets.get(gi.asset_code)),
+            "supplierBatchNo": gi.supplier_batch_no, "serials": gi.unit_serials or [],
+            "batches": [{"batchId": x.id, "batchNo": x.batch_no, "supplierBatchNo": x.supplier_batch_no,
+                         "qty": float(q or 0),
+                         "unitCost": float(x.unit_cost) if x.unit_cost is not None else None} for x, q in arrived],
+            "units": [{"id": u.id, "unitTag": u.unit_tag, "serialNo": u.serial_no} for u in here if u.unit_tag],
+            "untagged": sum(1 for u in here if not u.unit_tag and u.is_active),
+        }
+    return out
+
+
+def _stock_tracking(grn, lines):
+    """Stock item lines: the vendor's lot, and the stock batch made on approval."""
+    if not lines:
+        return {}
+    from app.models.stockLedger import StockBatch
+    from app.modules.finance.accounting.stock_ledger_service import batch_out
+    made = {b.grn_item_id: b for b in StockBatch.query.filter(
+        StockBatch.grn_item_id.in_([gi.id for gi in lines]), StockBatch.is_reversed.is_(False)).all()}
+    return {gi.id: {"supplierBatchNo": gi.supplier_batch_no,
+                    "batches": [batch_out(made[gi.id], made[gi.id].qty_received, made[gi.id].amount)]
+                    if gi.id in made else []} for gi in lines}
+
+
+def asset_tracking(asset):
+    return {"trackingMode": (asset.tracking_mode or "BATCH") if asset else None,
+            "serialRequired": bool(asset.serial_required) if asset else False}
 
 
 # ── tagging ──────────────────────────────────────────────────────────────────

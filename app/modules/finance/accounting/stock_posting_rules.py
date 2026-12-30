@@ -783,6 +783,8 @@ def post_grn_stock(grn_id, user_id=None):
             quantity=qty,
             rate=rate,
             user_id=user_id,
+            supplier_batch_no=item.supplier_batch_no,
+            order_item_id=item.order_item_id,
         )
         if entry:
             entries.append(entry)
@@ -793,7 +795,8 @@ def post_grn_stock(grn_id, user_id=None):
 def post_gin_stock(gin_id, user_id=None):
     """
     Create stock-out entries for each GIN item — category-aware.
-    Rate = WAC from stock_ledger_service.get_gin_item_rate().
+    Rate = that of the batches taken (chosen batch, else oldest first); stock
+    received before batches began is issued at its weighted average (WAC).
     Quantity is stored as NEGATIVE (stock-out).
 
     All categories reduce stock. The category is recorded in the stock ledger
@@ -864,8 +867,13 @@ def post_gin_stock(gin_id, user_id=None):
             quantity=-qty,
             rate=rate,
             user_id=user_id,
+            batch_id=item.stock_batch_id,
+            order_item_id=item.order_item_id if gin.issue_category in GIN_VENDOR_RETURN_CATEGORIES else None,
+            at_batch_rate=True,
         )
         if entry:
+            # the line shows what its batches really cost
+            item.rate, item.amount = entry.rate, -_d(entry.amount)
             entries.append(entry)
 
     return entries

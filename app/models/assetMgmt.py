@@ -45,6 +45,7 @@ class AssetBatch(db.Model):
     receipt_date = db.Column(db.Date, nullable=False)
     unit_cost = db.Column(db.Numeric(14, 2), nullable=True)
     qty_received = db.Column(db.Numeric(14, 3), nullable=False)
+    supplier_batch_no = db.Column(db.String(60), nullable=True)     # vendor's batch / lot no.
 
     is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     reversed_at = db.Column(db.DateTime, nullable=True)

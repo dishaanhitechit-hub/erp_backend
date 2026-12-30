@@ -128,7 +128,7 @@ def add_asset_line(gin, row, line_no, ginl):
             raise AssetError(f"Line {line_no}: batch is not a batch of {asset.asset_code}")
     unit_ids = _ids(row.get("unitIds"))
     _check_qty(asset, gin.project_code, qty, batch_id, unit_ids)
-    rate = _rate(asset.asset_code, gin.project_code, batch_id, unit_ids)
+    rate = _rate(asset, gin.project_code, qty, batch_id, unit_ids)
     gi = GinItem(gin_id=gin.id, ginl=ginl, issue_qty=qty, rate=rate,
                  amount=(qty * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
                  is_asset=True, asset_code=asset.asset_code, asset_batch_id=batch_id,
@@ -140,20 +140,52 @@ def add_asset_line(gin, row, line_no, ginl):
     return gi
 
 
-def _rate(asset_code, project, batch_id=None, unit_ids=None):
-    """Display rate: cost of the chosen batch / units' batches, else average of free batches."""
-    if unit_ids:
-        ids = {u.batch_id for u in AssetUnit.query.filter(AssetUnit.id.in_(unit_ids)).all()}
-        batches = AssetBatch.query.filter(AssetBatch.id.in_(ids)).all()
-    elif batch_id:
-        batches = [AssetBatch.query.get(batch_id)]
-    else:
-        from .loans import free_positions
-        batches = [b for _, b in free_positions(asset_code, slot(project))]
-    costs = [d(b.unit_cost) for b in batches if b is not None and b.unit_cost is not None]
-    if not costs:
+def _weighted(parts):
+    """Purchase rate over [(batch, qty)]; batches without a cost are left out."""
+    known = [(d(b.unit_cost), d(q)) for b, q in parts if b is not None and b.unit_cost is not None]
+    total = sum((q for _, q in known), Decimal(0))
+    if total <= 0:
         return Decimal("0")
-    return (sum(costs) / len(costs)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return (sum((c * q for c, q in known), Decimal(0)) / total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _rate(asset, project, qty, batch_id=None, unit_ids=None, order_item_id=None):
+    """Rate of the batches this line will take (picked units / batch, else oldest first)."""
+    return _weighted([(b, q) for b, q, _ in
+                      allocate(asset, slot(project), qty, batch_id, unit_ids, order_item_id)])
+
+
+def _set_rate(gi, rate):
+    gi.rate = rate
+    gi.amount = (d(gi.issue_qty) * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _taken(gi):
+    """[(batch, qty, [unit ids])] an approved GIN line really moved (from the asset ledger)."""
+    rows = (AssetLedger.query.filter_by(ref_type="GIN", ref_id=gi.gin_id, ref_line_id=gi.id,
+                                        is_reversal=False, is_reversed=False).order_by(AssetLedger.id).all())
+    out = {}
+    for r in rows:
+        qty, units = out.setdefault(r.batch_id, [Decimal(0), []])
+        out[r.batch_id][0] = qty + d(r.qty)
+        if r.unit_id:
+            units.append(r.unit_id)
+    batches = {b.id: b for b in AssetBatch.query.filter(AssetBatch.id.in_(out or [-1])).all()}
+    return [(batches[k], q, u) for k, (q, u) in out.items()]
+
+
+def _line_batches(gin, gi, asset, unit_ids):
+    """(batches, planned): what the line took, or — before approval — what it would take now."""
+    taken = _taken(gi)
+    if taken:
+        return taken, False
+    if asset is None or gin.workflow_status in ("Approved", "Rejected", "Cancelled"):
+        return [], False
+    oi = gi.order_item_id if gin.issue_category in VENDOR_RETURN else None
+    try:
+        return allocate(asset, slot(gin.project_code), gi.issue_qty, gi.asset_batch_id, unit_ids, oi), True
+    except AssetError:
+        return [], True               # stock moved on since the draft; approval says so
 
 
 def _registered_here(asset_code, project, order_item_id=None):
@@ -204,6 +236,8 @@ def mark_po_line(gin, gi, order_item, row):
         unit_ids = [u.id for u in q.order_by(AssetUnit.id).limit(n).all()]
     _check_qty(asset, gin.project_code, d(gi.issue_qty), batch_id, unit_ids, oi_filter)
     gi.asset_batch_id = batch_id
+    # assets are not in the stock ledger: the line shows its batch's own purchase rate
+    _set_rate(gi, _rate(asset, gin.project_code, d(gi.issue_qty), batch_id, unit_ids, oi_filter))
     db.session.flush()
     _unit_rows(gi, unit_ids)
 
@@ -247,6 +281,21 @@ def clear_units(gin_id):
 # ── final approval ──────────────────────────────────────────────────────────
 
 def on_gin_approved(gin, user_id=None):
+    out = _move_assets(gin, user_id)
+    _reprice(gin)
+    return out
+
+
+def _reprice(gin):
+    """The rate of an "oldest first" line follows the batches really taken."""
+    for gi in gin.items:
+        if gi.is_asset and gi.asset_code:
+            taken = [(b, q) for b, q, _ in _taken(gi)]
+            if taken:
+                _set_rate(gi, _weighted(taken))
+
+
+def _move_assets(gin, user_id=None):
     lines = [gi for gi in gin.items if gi.is_asset and gi.asset_code]
     if gin.issue_category == LOAN:
         items = [gi for gi in gin.items if not gi.is_asset and gi.item_id]
@@ -407,17 +456,26 @@ def gin_extras(gin):
     }
 
 
-def gin_item_extras(gi):
+def gin_item_extras(gi, gin=None):
     if not gi.is_asset:
         return {"isAsset": False}
+    if gin is None:
+        from app.models.ginMaster import GinMaster
+        gin = GinMaster.query.get(gi.gin_id)
     asset = Asset.query.filter_by(asset_code=gi.asset_code).first()
     units = (AssetUnit.query.join(GinItemUnit, GinItemUnit.unit_id == AssetUnit.id)
              .filter(GinItemUnit.gin_item_id == gi.id).order_by(AssetUnit.id).all())
     batch = AssetBatch.query.get(gi.asset_batch_id) if gi.asset_batch_id else None
+    batches, planned = _line_batches(gin, gi, asset, [u.id for u in units])
     return {
         "isAsset": True, "assetCode": gi.asset_code, "assetName": asset.asset_name if asset else None,
-        "trackingMode": asset.tracking_mode if asset else None,
+        "assetUnit": asset.unit.unit_name if asset and asset.unit else None,
+        "trackingMode": (asset.tracking_mode or "BATCH") if asset else None,
         "assetBatchId": gi.asset_batch_id, "assetBatchNo": batch.batch_no if batch else None,
         "unitIds": [u.id for u in units],
         "units": [{"id": u.id, "unitTag": u.unit_tag, "serialNo": u.serial_no} for u in units],
+        "batches": [{"batchId": b.id, "batchNo": b.batch_no, "supplierBatchNo": b.supplier_batch_no,
+                     "qty": float(q), "unitCost": float(b.unit_cost) if b.unit_cost is not None else None}
+                    for b, q, _ in batches],
+        "batchesPlanned": planned,
     }
