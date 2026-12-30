@@ -424,9 +424,27 @@ def _get_account_name(account_type, account_id):
 # TRIAL BALANCE
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _fy_start(day):
+    """First day of the financial year `day` falls in (1 April when that year
+    is not in the master)."""
+    fy = FinancialYear.query.filter(FinancialYear.start_date <= day, FinancialYear.end_date >= day).first()
+    return fy.start_date if fy else date_type(day.year if day.month >= 4 else day.year - 1, 4, 1)
+
+
+def _pl_cc_ids():
+    """CCs reported in the Profit & Loss: P&L-linked, or in a P&L group."""
+    groups = db.session.query(GroupMaster.id).filter(GroupMaster.head_under == "Profit & Loss")
+    return {i for (i,) in db.session.query(CCCode.id).filter(
+        or_(CCCode.pl_linked.is_(True), CCCode.group_id.in_(groups)))}
+
+
 def get_trial_balance(params):
     """
     Trial Balance: all accounts with debit/credit totals.
+
+    Income and expense accounts start every financial year from zero: with a
+    From date, what they carried from earlier years is shown on one row,
+    "Profit & Loss A/c — brought forward", and not on each account again.
     """
     from_date = _parse_date(params.get("from_date"))
     to_date = _parse_date(params.get("to_date"))
@@ -462,9 +480,18 @@ def get_trial_balance(params):
     # Opening = everything before from_date. A trial balance lists CLOSING
     # balances (opening + period), not the period movement alone.
     opening = {}
+    pl_brought = Decimal("0")          # Dr − Cr of the P&L accounts, earlier years
     if from_date:
         for r in q.filter(AccountingLedger.posting_date < from_date).group_by(*group_cols).all():
             opening[(r[0], r[1], r[2], r[3])] = (_d(r[4]), _d(r[5]))
+        pl_ids = _pl_cc_ids()
+        for r in q.filter(AccountingLedger.posting_date < _fy_start(from_date)).group_by(*group_cols).all():
+            k = (r[0], r[1], r[2], r[3])
+            if r[0] != "CC" or r[1] not in pl_ids:
+                continue
+            dr, cr = opening[k]
+            opening[k] = (dr - _d(r[4]), cr - _d(r[5]))
+            pl_brought += _d(r[4]) - _d(r[5])
 
     if from_date:
         q = q.filter(AccountingLedger.posting_date >= from_date)
@@ -483,15 +510,10 @@ def get_trial_balance(params):
     tb_bc_ids = {r[3] for r in raw_rows if r[0] == "BankCash" and r[3]}
 
     cc_cache = {}
-    cc_group_cache = {}
     if tb_cc_ids:
         for cc in CCCode.query.filter(CCCode.id.in_(list(tb_cc_ids))).all():
             cc_cache[cc.id] = cc
-            if cc.group_id and cc.group_id not in cc_group_cache:
-                cc_group_cache[cc.group_id] = None
-        if cc_group_cache:
-            for grp in GroupMaster.query.filter(GroupMaster.id.in_(list(cc_group_cache.keys()))).all():
-                cc_group_cache[grp.id] = grp
+    group_cache = {g.id: g for g in GroupMaster.query.all()}
 
     vendor_cache = {}
     if tb_vendor_ids:
@@ -538,15 +560,23 @@ def get_trial_balance(params):
 
         name = _cached_name(acct_type, acct_id) if acct_id else "Unknown"
 
-        group_name = None
-        head_under = None
-        if acct_type == "CC" and cc_id:
-            cc = cc_cache.get(cc_id)
-            if cc and cc.group_id:
-                grp = cc_group_cache.get(cc.group_id)
-                if grp:
-                    group_name = grp.group_name
-                    head_under = grp.head_under
+        # where the account is reported: a P&L-linked CC sits in its P&L group
+        group_name = head_under = grp = None
+        if acct_type == "CC" and cc_cache.get(cc_id):
+            cc = cc_cache[cc_id]
+            grp = group_cache.get(cc.pl_group_id if cc.pl_linked and cc.pl_group_id else cc.group_id)
+            head_under = "Profit & Loss" if cc.pl_linked else None
+        elif acct_type == "Vendor":
+            v = vendor_cache.get(vendor_id)
+            group_name = "Sundry Debtors" if v is not None and v.is_debtor else "Sundry Creditors"
+            head_under = "Balance Sheet"
+        elif acct_type == "BankCash":
+            bc = bc_cache.get(bc_id)
+            grp = group_cache.get(bc.group_id) if bc else None
+            group_name = "Cash-in-Hand" if bc and (bc.type or "").upper() == "CASH" else "Bank Accounts"
+            head_under = "Balance Sheet"
+        if grp:
+            group_name, head_under = grp.group_name, head_under or grp.head_under
 
         closing_dr = net if net > 0 else Decimal("0")
         closing_cr = -net if net < 0 else Decimal("0")
@@ -571,6 +601,17 @@ def get_trial_balance(params):
         period_cr += cr_total
 
     rows.sort(key=lambda r: (r["accountType"], r["accountName"]))
+    if pl_brought:
+        dr, cr = max(pl_brought, Decimal("0")), max(-pl_brought, Decimal("0"))
+        rows.append({
+            "accountType": "P&L", "accountId": None,
+            "accountName": "Profit & Loss A/c — brought forward (earlier years)",
+            "groupName": "Equity", "headUnder": "Balance Sheet",
+            "openingDebit": float(dr), "openingCredit": float(cr), "debit": 0.0, "credit": 0.0,
+            "closingDebit": float(dr), "closingCredit": float(cr),
+        })
+        grand_dr += dr
+        grand_cr += cr
 
     return {
         "message": "OK",
@@ -1768,7 +1809,8 @@ def get_voucher_register(params):
 # ═══════════════════════════════════════════════════════════════════════════
 
 def get_outstanding_payables(params):
-    """Vendors with net credit (we owe them)."""
+    """Every party with a net credit (we owe them) — the Balance Sheet's Sundry
+    Creditors. A client is in it when it paid more than we billed (advance)."""
     as_of_date = _parse_date(params.get("as_of_date") or params.get("to_date"))
     project_code = params.get("project_code")
 
@@ -1799,12 +1841,14 @@ def get_outstanding_payables(params):
         if net <= 0:
             continue
         v = Vendor.query.get(vid)
-        if not v or v.is_debtor:
+        if not v:
             continue
         rows.append({
             "vendorId": v.id,
             "ledgerCode": v.ledger_code,
             "ledgerName": v.ledger_name,
+            "partyType": "Client" if v.is_debtor else "Vendor",
+            "note": "Advance received from client" if v.is_debtor else "",
             "outstanding": float(net),
         })
         total += net
@@ -1822,7 +1866,8 @@ def get_outstanding_payables(params):
 
 
 def get_outstanding_receivables(params):
-    """Debtors (customers) with net debit (they owe us)."""
+    """Every party with a net debit (they owe us) — the Balance Sheet's Sundry
+    Debtors. A vendor is in it when it was paid more than it billed (advance)."""
     as_of_date = _parse_date(params.get("as_of_date") or params.get("to_date"))
     project_code = params.get("project_code")
 
@@ -1853,12 +1898,14 @@ def get_outstanding_receivables(params):
         if net <= 0:
             continue
         v = Vendor.query.get(vid)
-        if not v or not v.is_debtor:
+        if not v:
             continue
         rows.append({
             "vendorId": v.id,
             "ledgerCode": v.ledger_code,
             "ledgerName": v.ledger_name,
+            "partyType": "Client" if v.is_debtor else "Vendor",
+            "note": "Advance / excess paid to vendor" if not v.is_debtor else "",
             "outstanding": float(net),
         })
         total += net
@@ -2135,6 +2182,8 @@ def get_group_ledger(params):
         GroupMaster.status != "Deleted",
     ).order_by(GroupMaster.group_name).all()
 
+    # accounts without a group in the master still count, on rows of their own
+    ungrouped = {k: {"dr": Decimal("0"), "cr": Decimal("0")} for k in ("UNGROUPED_BANKS", "UNGROUPED_CC")}
     group_totals = {}
     for g in all_groups:
         group_totals[g.id] = {"dr": Decimal("0"), "cr": Decimal("0")}
@@ -2165,19 +2214,21 @@ def get_group_ledger(params):
 
         for cc_id, dr, cr in cc_balances:
             cc = cc_map.get(cc_id)
-            if not cc:
-                continue
             dr_val = _d(dr)
             cr_val = _d(cr)
+            if not cc:
+                ungrouped["UNGROUPED_CC"]["dr"] += dr_val
+                ungrouped["UNGROUPED_CC"]["cr"] += cr_val
+                continue
             # pl_linked overrides: use pl_group_id instead of group_id
             if cc.pl_linked and cc.pl_group_id:
                 gid = cc.pl_group_id
             else:
                 gid = cc.group_id
-            if gid:
-                t = group_totals.setdefault(gid, {"dr": Decimal("0"), "cr": Decimal("0")})
-                t["dr"] += dr_val
-                t["cr"] += cr_val
+            t = (group_totals.setdefault(gid, {"dr": Decimal("0"), "cr": Decimal("0")}) if gid
+                 else ungrouped["UNGROUPED_CC"])
+            t["dr"] += dr_val
+            t["cr"] += cr_val
 
     # --- 2) BankCash accounts: group via BankCash.group_id ---
     bank_q = db.session.query(
@@ -2188,9 +2239,8 @@ def get_group_ledger(params):
     ).group_by(BankCash.group_id)
 
     for gid, dr, cr in bank_q.all():
-        if gid is None:
-            continue
-        t = group_totals.setdefault(gid, {"dr": Decimal("0"), "cr": Decimal("0")})
+        t = (group_totals.setdefault(gid, {"dr": Decimal("0"), "cr": Decimal("0")}) if gid
+             else ungrouped["UNGROUPED_BANKS"])
         t["dr"] += _d(dr)
         t["cr"] += _d(cr)
 
@@ -2243,6 +2293,13 @@ def get_group_ledger(params):
             "net": float(dr - cr),
         })
 
+    for key, label in (("UNGROUPED_BANKS", "Bank & Cash (no group set)"), ("UNGROUPED_CC", "CC codes (no group set)")):
+        dr, cr = ungrouped[key]["dr"], ungrouped[key]["cr"]
+        if dr or cr:
+            rows.append({"groupId": None, "groupKey": key, "groupName": label,
+                         "headUnder": "Balance Sheet" if key == "UNGROUPED_BANKS" else None,
+                         "debit": float(dr), "credit": float(cr), "net": float(dr - cr)})
+
     rows.sort(key=lambda r: r["groupName"])
 
     return {
@@ -2284,9 +2341,14 @@ def create_financial_year(data, user_id):
     if not fy_code or not start_date or not end_date:
         return {"message": "fy_code, start_date, end_date required", "data": []}, 400
 
+    if end_date <= start_date:
+        return {"message": "End date must be after start date", "data": []}, 400
     existing = FinancialYear.query.filter_by(fy_code=fy_code).first()
     if existing:
         return {"message": f"FY {fy_code} already exists", "data": []}, 409
+    clash = FinancialYear.query.filter(FinancialYear.start_date <= end_date, FinancialYear.end_date >= start_date).first()
+    if clash:
+        return {"message": f"These dates overlap FY {clash.fy_code}", "data": []}, 409
 
     fy = FinancialYear(
         fy_code=fy_code,
@@ -2298,3 +2360,17 @@ def create_financial_year(data, user_id):
     db.session.commit()
 
     return {"message": f"Financial Year {fy_code} created", "data": {"id": fy.id}}, 201
+
+
+def set_financial_year_lock(fy_id, data):
+    """Lock (or unlock) a financial year. In a locked year nothing can be
+    posted, cancelled or sent back, so its reports no longer change."""
+    fy = db.session.get(FinancialYear, fy_id)
+    if not fy:
+        return {"message": "Financial year not found", "data": []}, 404
+    if not isinstance((data or {}).get("locked"), bool):
+        return {"message": "locked must be true or false", "data": []}, 400
+    fy.is_locked = data["locked"]
+    db.session.commit()
+    return {"message": f"Financial Year {fy.fy_code} {'locked' if fy.is_locked else 'unlocked'}",
+            "data": {"id": fy.id, "isLocked": fy.is_locked}}, 200

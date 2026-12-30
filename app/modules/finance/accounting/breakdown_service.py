@@ -35,6 +35,13 @@ VENDOR_GROUP_KEYS = {
 }
 
 
+# Accounts with no group in the master (rows "… (no group set)")
+UNGROUPED_KEYS = {
+    "UNGROUPED_BANKS": "Bank & Cash (no group set)",
+    "UNGROUPED_CC": "CC codes (no group set)",
+}
+
+
 def _dr():
     return func.coalesce(func.sum(case(
         (AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount),
@@ -58,6 +65,14 @@ def _group_line_filter(group_id=None, group_key=None):
     """Ledger lines that make up one Group Ledger row. Mirrors get_group_ledger:
     CC -> pl_group_id when P&L-linked, else group_id; bank/cash -> its
     group_id; vendors -> Sundry Debtors / Creditors by the is_debtor flag."""
+    if group_key == "UNGROUPED_BANKS":
+        ids = db.session.query(BankCash.id).filter(BankCash.group_id.is_(None))
+        return and_(AccountingLedgerLine.account_type == "BankCash", AccountingLedgerLine.bank_cash_id.in_(ids))
+    if group_key == "UNGROUPED_CC":
+        grouped = db.session.query(CCCode.id).filter(or_(
+            CCCode.group_id.isnot(None), and_(CCCode.pl_linked.is_(True), CCCode.pl_group_id.isnot(None))))
+        return and_(AccountingLedgerLine.account_type == "CC",
+                    or_(AccountingLedgerLine.cc_id.is_(None), ~AccountingLedgerLine.cc_id.in_(grouped)))
     if group_key:
         _, is_debtor = VENDOR_GROUP_KEYS[group_key]
         debtor_ids = db.session.query(Vendor.id).filter(Vendor.is_debtor.is_(True))
@@ -89,7 +104,7 @@ def get_group_breakdown(params):
     group_key = (params.get("group_key") or "").strip().upper() or None
     group_id = None
     if group_key:
-        if group_key not in VENDOR_GROUP_KEYS:
+        if group_key not in VENDOR_GROUP_KEYS and group_key not in UNGROUPED_KEYS:
             return _bad("Unknown group_key")
     else:
         try:
@@ -177,7 +192,9 @@ def get_group_breakdown(params):
         })
     by_type.sort(key=lambda r: -(r["debit"] + r["credit"]))
 
-    if group_key:
+    if group_key in UNGROUPED_KEYS:
+        title, head_under = UNGROUPED_KEYS[group_key], None
+    elif group_key:
         title, head_under = VENDOR_GROUP_KEYS[group_key][0], "Balance Sheet"
     else:
         g = GroupMaster.query.get(group_id)

@@ -1,0 +1,257 @@
+"""
+What is still payable on a purchase bill / journal — one rule for every screen
+(payment picker, payment rows, advance adjustment, payment history).
+
+Purchase bill
+    open = invoice total − paid − in progress − advance adjusted − debit notes
+  * paid / in progress come from the bill's OWN rows, so one payment covering
+    several bills is counted on each of them, not only on the first.
+  * a Cancelled or Rejected payment holds nothing.
+  * an Approved debit note made on the bill's BRR lowers what is payable.
+  * money already paid against a PROFORMA of the same BRR counts on the vendor's
+    tax bill (the ledger has it as a debit on the vendor), so it is not asked twice.
+
+Journal
+    payable to a vendor = that vendor's Cr lines, not the total debit: in
+    Dr expense 1,00,000 / Cr vendor 99,000 / Cr TDS 1,000 the vendor gets 99,000.
+    Single entry (no Cr line) = total debit, paid directly as the expense.
+"""
+from decimal import Decimal
+
+from sqlalchemy import func
+
+from app.extensions import db
+from app.models.billPaymentReceipt import (
+    BillPaymentReceiptGst, BillPaymentReceiptItem, BillPaymentReceiptMaster,
+)
+from app.models.purchaseBill import PurchaseBillItem, PurchaseBillMaster
+
+DEAD = ("Rejected", "Cancelled")
+TWO = Decimal("0.01")
+ZERO = Decimal("0.00")
+
+
+def d2(v):
+    return Decimal(str(v or 0)).quantize(TWO)
+
+
+def split_by_weight(total, weights):
+    """{key: part} of `total` in proportion to {key: weight}; parts add up exactly."""
+    total = d2(total)
+    weights = {k: Decimal(str(w)) for k, w in weights.items() if Decimal(str(w or 0)) > 0}
+    whole = sum(weights.values(), ZERO)
+    if not weights or total <= 0:
+        return {}
+    keys, out, used = list(weights), {}, ZERO
+    for i, k in enumerate(keys):
+        part = total - used if i == len(keys) - 1 else (total * weights[k] / whole).quantize(TWO)
+        out[k], used = part, used + part
+    return out
+
+
+# ── purchase bills ──────────────────────────────────────────────────────────
+
+def payments_on_bills(bill_ids, exclude_id=None):
+    """({bill id: approved}, {bill id: in progress}) — amount settled on the bill
+    (basic + GST rows, before the payment's own discount / round off), plus what
+    was paid against a proforma of the same BRR."""
+    ids = {int(i) for i in bill_ids if i}
+    paid, inprog = _own_payments(ids, exclude_id)
+    proforma_of = _proformas_behind(ids)            # {tax bill: [proforma bills]}
+    if proforma_of:
+        p_paid, p_prog = _own_payments({p for ps in proforma_of.values() for p in ps}, exclude_id)
+        for bill_id, ps in proforma_of.items():
+            for box, src in ((paid, p_paid), (inprog, p_prog)):
+                extra = sum(src.get(p, 0.0) for p in ps)
+                if extra:
+                    box[bill_id] = round(box.get(bill_id, 0.0) + extra, 2)
+    return paid, inprog
+
+
+def _bills_by_brr(brr_ids):
+    """{brr id: ([approved tax bill ids], [approved proforma ids])}, oldest first."""
+    out = {}
+    for bid, brr_id, mode in (db.session.query(PurchaseBillMaster.id, PurchaseBillMaster.brr_id, PurchaseBillMaster.mode)
+                              .filter(PurchaseBillMaster.brr_id.in_(brr_ids),
+                                      PurchaseBillMaster.workflow_status == "Approved")
+                              .order_by(PurchaseBillMaster.id)):
+        out.setdefault(brr_id, ([], []))[1 if _is_proforma(mode) else 0].append(bid)
+    return out
+
+
+def _proformas_behind(ids):
+    if not ids:
+        return {}
+    brr_ids = {b for (b,) in db.session.query(PurchaseBillMaster.brr_id)
+               .filter(PurchaseBillMaster.id.in_(ids), PurchaseBillMaster.brr_id.isnot(None))}
+    if not brr_ids:
+        return {}
+    return {tax[0]: pro for tax, pro in _bills_by_brr(brr_ids).values() if tax and pro and tax[0] in ids}
+
+
+def replaced_proformas(bills):
+    """Ids of proforma bills whose BRR now has an approved tax bill: they are no
+    longer payable themselves."""
+    pro = {b.id: b.brr_id for b in bills if _is_proforma(b.mode) and b.brr_id}
+    if not pro:
+        return set()
+    have = {brr for brr, (tax, _) in _bills_by_brr(set(pro.values())).items() if tax}
+    return {bid for bid, brr in pro.items() if brr in have}
+
+
+def _own_payments(ids, exclude_id=None):
+    """({bill id: approved}, {bill id: in progress}) from the bill's own payment rows."""
+    if not ids:
+        return {}, {}
+    M, I, G = BillPaymentReceiptMaster, BillPaymentReceiptItem, BillPaymentReceiptGst
+    live = [M.workflow_status.notin_(DEAD), func.coalesce(M.payment_type, "bill") != "advance"]
+    if exclude_id:
+        live.append(M.id != exclude_id)
+    paid, inprog = {}, {}
+
+    def add(bill_id, status, amount):
+        if bill_id in ids and amount:
+            box = paid if status == "Approved" else inprog
+            box[bill_id] = box.get(bill_id, 0.0) + float(amount)
+
+    # basic rows: by the bill each row belongs to
+    for bill_id, status, amount in (
+            db.session.query(PurchaseBillItem.purchase_bill_id, M.workflow_status, func.sum(I.current_amount))
+            .join(I, I.pb_item_id == PurchaseBillItem.id).join(M, M.id == I.receipt_id)
+            .filter(PurchaseBillItem.purchase_bill_id.in_(ids), *live)
+            .group_by(PurchaseBillItem.purchase_bill_id, M.workflow_status)):
+        add(bill_id, status, amount)
+    # old rows that carry no bill row: they belong to the payment's own bill
+    for bill_id, status, amount in (
+            db.session.query(M.purchase_bill_id, M.workflow_status, func.sum(I.current_amount))
+            .join(I, I.receipt_id == M.id)
+            .filter(M.purchase_bill_id.in_(ids), I.pb_item_id.is_(None), I.je_line_id.is_(None), *live)
+            .group_by(M.purchase_bill_id, M.workflow_status)):
+        add(bill_id, status, amount)
+    # GST rows: "<bill id>:IGST" on a multi-bill payment, plain "IGST" on a single one
+    prefixed = db.or_(*[G.gst_type.like(f"{i}:%") for i in ids])
+    for gst_type, own_bill, status, amount in (
+            db.session.query(G.gst_type, M.purchase_bill_id, M.workflow_status, G.current_amount)
+            .join(M, M.id == G.receipt_id)
+            .filter(G.is_selected.is_(True), *live,
+                    db.or_(db.and_(M.purchase_bill_id.in_(ids), ~G.gst_type.contains(":")), prefixed))):
+        head = (gst_type or "").split(":", 1)[0] if ":" in (gst_type or "") else None
+        add(int(head) if head and head.isdigit() else own_bill, status, amount)
+    return ({k: round(v, 2) for k, v in paid.items()}, {k: round(v, 2) for k, v in inprog.items()})
+
+
+def _is_proforma(mode):
+    return "proforma" in (mode or "").lower()
+
+
+def _notes_by_bill(bills):
+    """{bill id: [approved debit notes]} — a note is made on the BRR; when a BRR
+    has more than one approved bill the note is taken off the first tax bill."""
+    from app.models.debitNote import DebitNoteMaster
+    brr_ids = {b.brr_id for b in bills if b.brr_id}
+    if not brr_ids:
+        return {}
+    owner = {brr: tax[0] for brr, (tax, _) in _bills_by_brr(brr_ids).items() if tax}
+    vendor_of = {b.id: b.vendor_id for b in bills}
+    out = {}
+    for dn in DebitNoteMaster.query.filter(DebitNoteMaster.brr_id.in_(brr_ids),
+                                           DebitNoteMaster.workflow_status == "Approved"):
+        bid = owner.get(dn.brr_id)
+        if bid in vendor_of and dn.vendor_id == vendor_of[bid]:
+            out.setdefault(bid, []).append(dn)
+    return out
+
+
+def debit_notes_on_bills(bills):
+    """{bill id: approved debit note total}."""
+    return {bid: float(sum((d2(n.total_amount) for n in notes), ZERO))
+            for bid, notes in _notes_by_bill(bills).items()}
+
+
+def take_off_debit_notes(bill, item_rows, gst_rows):
+    """
+    Lower `balanceAmount` of a bill's rows by its approved debit notes and show
+    it as `debitNoteAmount`: first the rows of the same CC / GST type, any
+    amount left over on the remaining rows. Money paid against a proforma of the
+    same BRR is taken off the same way and shown in `paidAmount`.
+    """
+    for r in item_rows + gst_rows:
+        r.setdefault("debitNoteAmount", 0.0)
+    notes = _notes_by_bill([bill]).get(bill.id) or []
+
+    def take(rows, amount, field="debitNoteAmount"):
+        amount = d2(amount)
+        for r in rows:
+            if amount <= 0:
+                break
+            part = min(amount, max(d2(r["balanceAmount"]), ZERO))
+            r["balanceAmount"] = float(d2(r["balanceAmount"]) - part)
+            r[field] = float(d2(r.get(field)) + part)
+            amount -= part
+        return amount
+
+    left = ZERO
+    for n in notes:
+        got = ZERO
+        for i in n.items:
+            left += take([r for r in item_rows if r.get("ccCode") == i.cc_code], i.basic_amount)
+            got += d2(i.basic_amount)
+        for g in n.gst_lines:
+            if g.is_selected:
+                left += take([r for r in gst_rows if (r.get("gstType") or "").split(":", 1)[-1] == g.gst_type],
+                             g.gst_amount)
+                got += d2(g.gst_amount)
+        left += max(d2(n.total_amount) - got, ZERO)
+    take(item_rows + gst_rows, left)
+
+    pro = _proformas_behind({bill.id}).get(bill.id)
+    if pro:
+        paid, inprog = _own_payments(set(pro))
+        take(item_rows + gst_rows, sum(paid.values()) + sum(inprog.values()), "paidAmount")
+
+
+# ── journals ────────────────────────────────────────────────────────────────
+
+def is_single_entry(je):
+    """Dr lines only: no creditor, the payment itself books the expense."""
+    return not any(l.dr_cr == "Cr" for l in je.lines)
+
+
+def journal_payable(je, vendor_id=None):
+    """Amount a voucher payment can settle: the vendor's Cr lines (every vendor
+    when none is given); the whole voucher for single entry."""
+    if is_single_entry(je):
+        return d2(sum((d2(l.debit_amount) for l in je.lines), ZERO))
+    return d2(sum((d2(l.credit_amount) for l in je.lines
+                   if l.dr_cr == "Cr" and l.vendor_id and (not vendor_id or l.vendor_id == int(vendor_id))), ZERO))
+
+
+def journal_shares(je, vendor_id=None):
+    """{Dr CC line id: part payable on it}. Equal to the line's own amount when
+    the vendor is the only creditor."""
+    dr = {l.id: d2(l.debit_amount) for l in sorted(je.lines, key=lambda x: x.id)
+          if l.dr_cr == "Dr" and l.account_type == "CC"}
+    payable = journal_payable(je, vendor_id)
+    if payable == sum(dr.values(), ZERO):
+        return dr
+    return split_by_weight(payable, dr)
+
+
+def first_creditor(je):
+    """The Cr line that names the vendor to pay (TDS / other CC lines skipped)."""
+    cr = [l for l in sorted(je.lines, key=lambda x: x.sl_no or 0) if l.dr_cr == "Cr"]
+    return next((l for l in cr if l.vendor_id), cr[0] if cr else None)
+
+
+def payments_on_journal(je_id, vendor_id):
+    """Settled / in progress on one journal for one vendor, from the payment rows
+    (one payment may cover several journals)."""
+    from app.models.journalEntry import JournalEntryLine
+    M, I = BillPaymentReceiptMaster, BillPaymentReceiptItem
+    live = (M.payment_type == "voucher", M.vendor_id == vendor_id, M.workflow_status.notin_(DEAD))
+    rows = (db.session.query(func.coalesce(func.sum(I.current_amount), 0))
+            .join(M, M.id == I.receipt_id).join(JournalEntryLine, JournalEntryLine.id == I.je_line_id)
+            .filter(JournalEntryLine.journal_id == je_id, *live).scalar())
+    old = (db.session.query(func.coalesce(func.sum(I.current_amount), 0)).join(M, M.id == I.receipt_id)
+           .filter(M.journal_entry_id == je_id, I.je_line_id.is_(None), *live).scalar())
+    return d2(rows) + d2(old)

@@ -5,8 +5,9 @@ Every financial document posts here on approval. Each posting creates one
 AccountingLedger header + balanced AccountingLedgerLine rows.
 """
 
+import logging
 from decimal import Decimal
-from datetime import date as date_type
+from datetime import date as date_type, timedelta
 
 from app.extensions import db
 from app.models.accounting import (
@@ -20,13 +21,41 @@ class PostingError(Exception):
     pass
 
 
-def _resolve_fy(posting_date):
-    """Return the financial_year_id for a given date, or None."""
-    fy = FinancialYear.query.filter(
+# A posting outside these dates is a typing mistake (year 0026, 2206 …): it would
+# sit in the books but fall outside every date filter.
+EARLIEST_POSTING_DATE = date_type(2015, 1, 1)
+MAX_DAYS_AHEAD = 366
+
+
+def fy_for(posting_date):
+    """The FinancialYear a date falls in, or None."""
+    return FinancialYear.query.filter(
         FinancialYear.start_date <= posting_date,
         FinancialYear.end_date >= posting_date,
     ).first()
+
+
+def _checked_fy_id(posting_date):
+    """financial_year_id of a posting date; refuses a wrong date or a locked year."""
+    if not isinstance(posting_date, date_type):
+        raise PostingError("The document has no date — enter it before approving")
+    if not (EARLIEST_POSTING_DATE <= posting_date <= date_type.today() + timedelta(days=MAX_DAYS_AHEAD)):
+        raise PostingError(f"Document date {posting_date.strftime('%d-%m-%Y')} is not a valid accounting date — "
+                           "check the year")
+    fy = fy_for(posting_date)
+    if fy is not None and fy.is_locked:
+        raise PostingError(f"Financial year {fy.fy_code} is locked — "
+                           f"{posting_date.strftime('%d-%m-%Y')} falls in it")
     return fy.id if fy else None
+
+
+def _check_accounts(lines_data):
+    """Every line must name its account: a line without one is in no report."""
+    need = {"CC": "cc_id", "Vendor": "vendor_id", "BankCash": "bank_cash_id"}
+    for l in lines_data:
+        field = need.get(l["account_type"])
+        if field is None or not l.get(field):
+            raise PostingError(f"A {l['dr_cr']} line of {l['amount']} has no account ({l.get('narration') or ''})")
 
 
 def active_posting(source_type, source_id, for_update=False):
@@ -80,6 +109,8 @@ def post_document(source_type, source_id, user_id=None):
     if header_data is None or not lines_data:
         return None
 
+    _check_accounts(lines_data)
+
     total_dr = sum(Decimal(str(l["amount"])) for l in lines_data if l["dr_cr"] == "Dr")
     total_cr = sum(Decimal(str(l["amount"])) for l in lines_data if l["dr_cr"] == "Cr")
 
@@ -109,7 +140,7 @@ def post_document(source_type, source_id, user_id=None):
         raise PostingError(f"Zero-amount entry for {source_type}:{source_id}")
 
     posting_date = header_data["posting_date"]
-    fy_id = _resolve_fy(posting_date) if isinstance(posting_date, date_type) else None
+    fy_id = _checked_fy_id(posting_date)
 
     ledger = AccountingLedger(
         posting_date=posting_date,
@@ -146,6 +177,27 @@ def post_document(source_type, source_id, user_id=None):
         ))
 
     return ledger
+
+
+def post_or_error(source_type, source_id, user_id=None):
+    """
+    Post a document at final approval. Returns None when it is in the books (or
+    posts nothing by rule), else a message for the user — the caller must then
+    roll back and refuse the approval, so "Approved" always means "posted".
+    """
+    db.session.flush()
+    sp = db.session.begin_nested()
+    try:
+        post_document(source_type, source_id, user_id)
+        sp.commit()
+        return None
+    except PostingError as e:
+        sp.rollback()
+        return f"Cannot approve — accounting posting failed: {e}"
+    except Exception as e:
+        sp.rollback()
+        logging.getLogger(__name__).exception("Posting of %s #%s failed", source_type, source_id)
+        return f"Cannot approve — accounting posting failed: {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}"
 
 
 def reverse_posting(source_type, source_id, user_id=None, remarks=None):

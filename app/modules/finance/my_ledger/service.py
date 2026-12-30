@@ -1,14 +1,52 @@
-from app.modules.finance.accounting.ledger_service import get_voucher_register
+from sqlalchemy import func
+
+from app.extensions import db
+from app.models.accounting import AccountingLedger, AccountingLedgerLine
+from app.modules.finance.accounting.ledger_service import _parse_date as _day, get_voucher_register
 from app.models.project import Project
 from app.response import res
 
 
-def _entries_from_vouchers(vouchers):
+def _bank_moves(project_code, from_date, to_date):
     """
-    Convert central voucher-register entries to the legacy my-ledger entry format
-    and compute running balance + summary.
+    Bank + cash movement of the company:
+      ({posting id: (in, out)}, {project code: balance before from_date})
+    Every voucher has equal debit and credit, so a balance over whole vouchers
+    is always zero; what the project HOLDS is its bank and cash balance.
+    """
+    q = (db.session.query(AccountingLedger.id, AccountingLedger.project_code, AccountingLedger.posting_date,
+                          AccountingLedgerLine.dr_cr, func.sum(AccountingLedgerLine.amount))
+         .join(AccountingLedger, AccountingLedger.id == AccountingLedgerLine.posting_id)
+         .filter(AccountingLedgerLine.account_type == "BankCash",
+                 AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False)))
+    if project_code:
+        q = q.filter(AccountingLedger.project_code == project_code)
+    if to_date:
+        q = q.filter(AccountingLedger.posting_date <= to_date)
+    moves, opening = {}, {}
+    for pid, project, day, dr_cr, amount in q.group_by(AccountingLedger.id, AccountingLedger.project_code,
+                                                       AccountingLedger.posting_date, AccountingLedgerLine.dr_cr):
+        amount = float(amount or 0)
+        if from_date and day < from_date:
+            opening[project] = opening.get(project, 0.0) + (amount if dr_cr == "Dr" else -amount)
+            continue
+        got, paid = moves.get(pid, (0.0, 0.0))
+        moves[pid] = (got + amount, paid) if dr_cr == "Dr" else (got, paid + amount)
+    return moves, opening
+
+
+def _entries_from_vouchers(vouchers, moves, opening=0.0, from_date=None):
+    """
+    Central voucher-register entries in the my-ledger format. `amount` is the
+    voucher's value; debit / credit is the money it brought into / took out of
+    bank and cash, and the balance runs on that.
     """
     entries = []
+    opening = round(opening, 2)
+    if opening:
+        entries.append({"date": str(from_date), "docType": "Opening Balance", "docNo": "", "docId": None,
+                        "vendorName": None, "particular": "Bank and cash balance brought forward",
+                        "amount": 0.0, "debit": 0.0, "credit": 0.0})
     for v in vouchers:
         entries.append({
             "date":       v.get("date"),
@@ -17,11 +55,12 @@ def _entries_from_vouchers(vouchers):
             "docId":      v.get("sourceId"),
             "vendorName": None,
             "particular": v.get("remarks") or v.get("voucherNo", ""),
-            "debit":      v.get("totalDebit", 0.0),
-            "credit":     v.get("totalCredit", 0.0),
+            "amount":     v.get("totalDebit", 0.0),
+            "debit":      round(moves.get(v.get("postingId"), (0.0, 0.0))[0], 2),
+            "credit":     round(moves.get(v.get("postingId"), (0.0, 0.0))[1], 2),
         })
 
-    balance = 0.0
+    balance = opening
     for e in entries:
         balance += e["debit"] - e["credit"]
         e["balance"]     = round(abs(balance), 2)
@@ -29,8 +68,9 @@ def _entries_from_vouchers(vouchers):
 
     total_debit  = round(sum(e["debit"]  for e in entries), 2)
     total_credit = round(sum(e["credit"] for e in entries), 2)
-    closing      = round(total_debit - total_credit, 2)
+    closing      = round(opening + total_debit - total_credit, 2)
     summary = {
+        "openingBalance": opening,
         "totalDebit":     total_debit,
         "totalCredit":    total_credit,
         "closingBalance": round(abs(closing), 2),
@@ -43,6 +83,7 @@ def get_my_ledger(data):
     project_code = data.get("projectCode") or None
     from_date    = data.get("fromDate")
     to_date      = data.get("toDate")
+    moves, opening = _bank_moves(project_code, _day(from_date), _day(to_date))
 
     if project_code:
         proj = Project.query.filter_by(project_code=project_code).first()
@@ -55,7 +96,8 @@ def get_my_ledger(data):
         if status != 200:
             return res("My ledger fetch failed", [], status)
 
-        entries, summary = _entries_from_vouchers(result["data"]["entries"])
+        entries, summary = _entries_from_vouchers(
+            result["data"]["entries"], moves, opening.get(project_code, 0.0), from_date)
 
         return res("My ledger fetched", {
             "mode":        "project",
@@ -84,13 +126,16 @@ def get_my_ledger(data):
     projects   = Project.query.order_by(Project.project_code).all()
     all_debit  = 0.0
     all_credit = 0.0
+    all_opening = 0.0
     proj_blocks = []
 
     for proj in projects:
         pv = by_project.get(proj.project_code, [])
-        if not pv:
+        before = opening.get(proj.project_code, 0.0)
+        if not pv and not round(before, 2):
             continue
-        entries, summary = _entries_from_vouchers(pv)
+        entries, summary = _entries_from_vouchers(pv, moves, before, from_date)
+        all_opening += before
         all_debit  += summary["totalDebit"]
         all_credit += summary["totalCredit"]
         proj_blocks.append({
@@ -101,7 +146,7 @@ def get_my_ledger(data):
             "entries":     entries,
         })
 
-    closing = round(all_debit - all_credit, 2)
+    closing = round(all_opening + all_debit - all_credit, 2)
     return res("My ledger fetched", {
         "mode":    "all",
         "filters": {"fromDate": from_date, "toDate": to_date},

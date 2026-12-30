@@ -8,7 +8,12 @@ from app.models.pettyCashDocketVoucher import PettyCashDocketVoucher
 from app.models.contraEntry import ContraEntryMaster, ContraEntryLine
 from app.models.bankCash import BankCash, BankCashProject
 from app.models.project import Project
+from app.models.accounting import AccountingLedger, AccountingLedgerLine
+from app.models.billPaymentReceipt import BillPaymentReceiptMaster
+from app.models.journalVoucher import PettyCashJournalLine, PettyCashJournalVoucher
+from app.modules.finance.accounting.ledger_service import SOURCE_TYPE_LABELS
 from app.response import res
+from app.utils.date_utils import parse_date
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -75,6 +80,21 @@ def get_project_linked_accounts(params):
 # 2. ACCOUNT LEDGER
 # ══════════════════════════════════════════════════════════════════
 
+def _docket_settlements(project_code):
+    """
+    {(bill payment id, account id)} — payments of a Bulk Docket journal made from
+    the same account the dockets were spent from. Those dockets are already on
+    this ledger, so the payment that settles them must not be deducted again.
+    """
+    pay = BillPaymentReceiptMaster
+    rows = (db.session.query(pay.id, PettyCashDocketVoucher.bank_cash_id)
+            .join(PettyCashJournalVoucher, PettyCashJournalVoucher.linked_journal_id == pay.journal_entry_id)
+            .join(PettyCashJournalLine, PettyCashJournalLine.journal_voucher_id == PettyCashJournalVoucher.id)
+            .join(PettyCashDocketVoucher, PettyCashDocketVoucher.id == PettyCashJournalLine.docket_voucher_id)
+            .filter(pay.project_code == project_code, PettyCashDocketVoucher.bank_cash_id.isnot(None)).distinct())
+    return {(a, b) for a, b in rows}
+
+
 def get_petty_cash_account_ledger(params):
     try:
         project_code = params.get("projectCode")
@@ -109,7 +129,18 @@ def get_petty_cash_account_ledger(params):
                 for b in BankCash.query.filter(BankCash.id.in_(account_ids)).all()
             }
 
-        # ── CR entries: contra lines where this account is credited ──
+        # credit = money into the account, debit = money out of it
+        def entry(day, kind, ref, text, account_id, money_in, money_out):
+            acc = bc_map.get(account_id)
+            return {
+                "date": day, "type": kind, "referenceNo": ref, "description": text,
+                "bankCode": acc.bank_code if acc else None, "accountType": acc.type if acc else None,
+                "debit": float(money_out or 0), "credit": float(money_in or 0),
+            }
+
+        all_entries = []
+
+        # Contra: a Dr line puts money INTO the account, a Cr line takes it out
         contra_q = (
             db.session.query(ContraEntryLine, ContraEntryMaster)
             .join(ContraEntryMaster, ContraEntryMaster.id == ContraEntryLine.contra_id)
@@ -117,69 +148,59 @@ def get_petty_cash_account_ledger(params):
                 ContraEntryMaster.project_code == project_code,
                 ContraEntryMaster.workflow_status == "Approved",
                 ContraEntryLine.account_id.in_(account_ids),
-                ContraEntryLine.dr_cr == "Cr",
             )
         )
-        if from_date:
-            contra_q = contra_q.filter(ContraEntryMaster.entry_date >= from_date)
-        if to_date:
-            contra_q = contra_q.filter(ContraEntryMaster.entry_date <= to_date)
-
-        cr_entries = []
         for line, master in contra_q.all():
-            bc = bc_map.get(line.account_id)
-            cr_entries.append({
-                "date":        master.entry_date,
-                "type":        "Contra",
-                "referenceNo": master.voucher_no,
-                "description": master.remarks or "Contra entry",
-                "bankCode":    bc.bank_code if bc else None,
-                "accountType": bc.type if bc else None,
-                "debit":       0.0,
-                "credit":      float(line.credit_amount or 0),
-            })
+            all_entries.append(entry(master.entry_date, "Contra", master.voucher_no, master.remarks or "Contra entry",
+                                     line.account_id, line.debit_amount, line.credit_amount))
 
-        # ── DR entries: approved docket vouchers ─────────────────────
-        docket_q = PettyCashDocketVoucher.query.filter(
-            PettyCashDocketVoucher.project_code == project_code,
-            PettyCashDocketVoucher.workflow_status == "Approved",
-            PettyCashDocketVoucher.bank_cash_id.in_(account_ids),
-        )
-        if from_date:
-            docket_q = docket_q.filter(PettyCashDocketVoucher.voucher_date >= from_date)
-        if to_date:
-            docket_q = docket_q.filter(PettyCashDocketVoucher.voucher_date <= to_date)
+        # Approved dockets: spent from the account named on the docket
+        for v in PettyCashDocketVoucher.query.filter(
+                PettyCashDocketVoucher.project_code == project_code,
+                PettyCashDocketVoucher.workflow_status == "Approved",
+                PettyCashDocketVoucher.bank_cash_id.in_(account_ids)).all():
+            all_entries.append(entry(v.voucher_date, "Docket", v.voucher_no, v.expenses_by, v.bank_cash_id,
+                                     0, v.total_amount))
 
-        dr_entries = []
-        for v in docket_q.all():
-            bc = bc_map.get(v.bank_cash_id)
-            dr_entries.append({
-                "date":        v.voucher_date,
-                "type":        "Docket",
-                "referenceNo": v.voucher_no,
-                "description": v.expenses_by,
-                "bankCode":    bc.bank_code if bc else None,
-                "accountType": bc.type if bc else None,
-                "debit":       float(v.total_amount or 0),
-                "credit":      0.0,
-            })
+        # Everything else that moved the account in the accounts (bill payments,
+        # receipts, vouchers, opening balance …)
+        skip = _docket_settlements(project_code)
+        for line, post in (db.session.query(AccountingLedgerLine, AccountingLedger)
+                           .join(AccountingLedger, AccountingLedger.id == AccountingLedgerLine.posting_id)
+                           .filter(AccountingLedger.project_code == project_code,
+                                   AccountingLedger.is_reversal.is_(False), AccountingLedger.is_reversed.is_(False),
+                                   AccountingLedger.source_type != "contra_entry",
+                                   AccountingLedgerLine.account_type == "BankCash",
+                                   AccountingLedgerLine.bank_cash_id.in_(account_ids)).all()):
+            if post.source_type == "bill_payment" and (post.source_id, line.bank_cash_id) in skip:
+                continue
+            money_in = line.amount if line.dr_cr == "Dr" else 0
+            all_entries.append(entry(
+                post.posting_date, SOURCE_TYPE_LABELS.get(post.source_type, post.source_type), post.voucher_no,
+                line.narration or post.remarks or "", line.bank_cash_id, money_in, line.amount - money_in))
 
-        # ── Merge & sort by date ──────────────────────────────────────
-        all_entries = sorted(cr_entries + dr_entries, key=lambda x: x["date"])
+        # ── Sort, opening balance, running balance ────────────────────
+        start_day, end_day = parse_date(from_date, "fromDate"), parse_date(to_date, "toDate")
+        if end_day:
+            all_entries = [e for e in all_entries if e["date"] <= end_day]
+        opening = 0.0
+        if start_day:
+            opening = sum(e["credit"] - e["debit"] for e in all_entries if e["date"] < start_day)
+            all_entries = [e for e in all_entries if e["date"] >= start_day]
+        all_entries.sort(key=lambda x: x["date"])
 
-        # ── Running balance ───────────────────────────────────────────
-        balance = 0.0
-        for entry in all_entries:
-            balance += entry["credit"] - entry["debit"]
-            entry["balance"] = round(balance, 2)
-            entry["date"]    = _fmt(entry["date"])
-
-        # ── Summary ───────────────────────────────────────────────────
         total_credit = sum(e["credit"] for e in all_entries)
         total_debit  = sum(e["debit"]  for e in all_entries)
+        if round(opening, 2):
+            all_entries.insert(0, entry(start_day, "Opening Balance", "", "Balance brought forward", None, 0, 0))
+        balance = opening
+        for e in all_entries:
+            balance += e["credit"] - e["debit"]
+            e["balance"] = round(balance, 2)
+            e["date"]    = _fmt(e["date"])
 
         # ── Pending dockets (not affecting balance) ───────────────────
-        _PENDING_EXCLUDE = ("Approved", "Rejected")
+        _PENDING_EXCLUDE = ("Approved", "Rejected", "Cancelled")
         pending_vouchers = PettyCashDocketVoucher.query.filter(
             PettyCashDocketVoucher.project_code == project_code,
             PettyCashDocketVoucher.bank_cash_id.in_(account_ids),
@@ -206,7 +227,8 @@ def get_petty_cash_account_ledger(params):
         summary = {
             "totalCredit":  round(total_credit, 2),
             "totalDebit":   round(total_debit, 2),
-            "balance":      round(total_credit - total_debit, 2),
+            "openingBalance": round(opening, 2),
+            "balance":      round(opening + total_credit - total_debit, 2),
             "pendingDebit": round(pending_debit, 2),
         }
 

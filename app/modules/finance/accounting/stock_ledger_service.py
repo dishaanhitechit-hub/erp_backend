@@ -112,6 +112,12 @@ def post_stock_entry(
     prev_qty = _d(prev.running_qty) if prev else Decimal("0")
     prev_val = _d(prev.running_value) if prev else Decimal("0")
 
+    # An issue that empties the position takes the whole value left on it: the
+    # average rate has two decimals, so qty × rate would leave a few paise or
+    # rupees of value on zero quantity.
+    if qty < 0 and prev_qty == -qty and 0 < abs(prev_val + amt) <= abs(qty) * Decimal("0.01"):
+        amt = -prev_val
+
     running_qty = prev_qty + qty
     running_value = prev_val + amt
 

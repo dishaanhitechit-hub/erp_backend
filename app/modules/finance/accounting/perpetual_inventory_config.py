@@ -43,7 +43,7 @@ CATEGORY-AWARE RULES (apply regardless of perpetual flag):
     With_Out_Purchases_Order → stock-in at entered rate (no PO)
     Site_Transfer_Order   → stock-in (transfer from another project, no vendor)
     Customer_Supply_Order → stock-in at zero cost (customer-provided material)
-    Returnable_Inventory  → stock-in (temporary, may go back)
+    Returnable_Inventory  → stock-in at zero cost (borrowed, goes back)
     Loan_Return           → stock-in (returned from borrower)
 
   PB categories (via BRR.order_category):
@@ -98,6 +98,9 @@ GRN_TRANSFER_CATEGORIES = {"Site_Transfer_Order"}
 GRN_CUSTOMER_SUPPLY_CATEGORIES = {"Customer_Supply_Order"}
 
 GRN_RETURNABLE_CATEGORIES = {"Returnable_Inventory", "Loan_Return"}
+
+# Material that is not ours and has no cost in the accounts: quantity only
+GRN_NOT_OUR_COST_CATEGORIES = GRN_CUSTOMER_SUPPLY_CATEGORIES | {"Returnable_Inventory"}
 
 
 # ─── PB CATEGORIES THAT SHOULD NOT POST ──────────────────────────

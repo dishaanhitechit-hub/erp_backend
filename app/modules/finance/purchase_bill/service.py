@@ -10,18 +10,17 @@ import json
 
 from app.models.purchaseBill import PurchaseBillMaster, PurchaseBillItem, PurchaseBillGst
 from app.models.brrMaster import BrrMaster
-from app.models.brbMaster import BrbMaster, BrbItem
-from app.models.orderMaster import OrderMaster, OrderItem
-from app.models.ORDER_projectwork import ProjectWorkOrderMaster, ProjectWorkOrderItem
-from app.models.grnMaster import GrnItem
-from app.models.srnMaster import SrnMaster, SrnItem
-from app.models.item import Item
+from app.models.brbMaster import BrbMaster
+from app.models.orderMaster import OrderMaster
+from app.models.ORDER_projectwork import ProjectWorkOrderMaster
 from app.models.cc_code import CCCode
 from app.models.category_group import CategoryMaster
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+from app.modules.finance.gst_amounts import bill_gst
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -85,47 +84,37 @@ def _resolve_input_gst_ccs():
 
 
 def _cc_summary_from_brb(brb_id, billing_type):
-    """CC-grouped basic amounts and GST from a single BRB record."""
-    if billing_type == "GRN":
-        rows = (
-            db.session.query(
-                CCCode.cc_code,
-                CCCode.cc_name,
-                func.sum(BrbItem.amount).label("basic_amount"),
-                func.sum(BrbItem.gst_amount).label("gst_amount"),
-            )
-            .join(GrnItem, GrnItem.id      == BrbItem.grn_item_id)
-            .join(Item,    Item.item_code  == GrnItem.item_code)
-            .join(CCCode,  CCCode.id       == Item.cc_code_id)
-            .filter(BrbItem.brb_id == brb_id)
-            .group_by(CCCode.cc_code, CCCode.cc_name)
-            .all()
-        )
-    else:  # SRN
-        rows = (
-            db.session.query(
-                CCCode.cc_code,
-                CCCode.cc_name,
-                func.sum(BrbItem.amount).label("basic_amount"),
-                func.sum(BrbItem.gst_amount).label("gst_amount"),
-            )
-            .join(SrnItem,              SrnItem.id              == BrbItem.srn_item_id)
-            .join(ProjectWorkOrderItem, ProjectWorkOrderItem.id == SrnItem.pw_order_item_id)
-            .join(Item,                 Item.item_code          == ProjectWorkOrderItem.item_code)
-            .join(CCCode,               CCCode.id               == Item.cc_code_id)
-            .filter(BrbItem.brb_id == brb_id)
-            .group_by(CCCode.cc_code, CCCode.cc_name)
-            .all()
-        )
-    return [
-        {
-            "ccCode":      r.cc_code,
-            "ccName":      r.cc_name,
-            "basicAmount": float(r.basic_amount or 0),
-            "gstAmount":   float(r.gst_amount   or 0),
-        }
-        for r in rows
-    ]
+    """CC-grouped basic amounts and GST from a single BRB record — item lines,
+    asset lines and service lines (see billing/cc_summary.py)."""
+    from app.modules.billing.cc_summary import cc_summary
+    return cc_summary(brb_id, billing_type, strict=True)
+
+
+def _is_proforma(mode):
+    return "proforma" in (mode or "").lower()
+
+
+def _tax_bills_of(brr_ids):
+    """Bills that use up a BRR. A proforma is only a request for payment, so the
+    vendor's tax invoice can still be booked on the same BRR."""
+    if not brr_ids:
+        return []
+    return [r for r in PurchaseBillMaster.query.filter(PurchaseBillMaster.brr_id.in_(brr_ids))
+            .with_entities(PurchaseBillMaster.brr_id, PurchaseBillMaster.workflow_status, PurchaseBillMaster.mode)
+            .all() if not _is_proforma(r.mode)]
+
+
+def _rows_problem(brr_id, basic_total):
+    """The bill's rows must add up to the approved billing of its BRR: a missing
+    row would be booked as a price saving and the vendor owed too little."""
+    billed = db.session.query(func.sum(BrbMaster.basic_amount)).filter(
+        BrbMaster.brr_id == brr_id, BrbMaster.workflow_status == "Approved").scalar()
+    if billed is None:
+        return None
+    if abs(Decimal(str(billed)) - Decimal(str(basic_total or 0))) > 1:
+        return (f"The rows add up to {Decimal(str(basic_total or 0)):,.2f} but the approved billing of this BRR is "
+                f"{Decimal(str(billed)):,.2f}. Select the BRR again so that every line is loaded.")
+    return None
 
 
 def _get_order_no_for_brr(brr):
@@ -350,12 +339,7 @@ def get_brr_list_for_order(data):
 
         # Determine billing status for each BRR by querying PurchaseBillMaster directly
         brr_ids = [r.id for r in rows]
-        linked_bills = (
-            PurchaseBillMaster.query
-            .filter(PurchaseBillMaster.brr_id.in_(brr_ids))
-            .with_entities(PurchaseBillMaster.brr_id, PurchaseBillMaster.workflow_status)
-            .all()
-        ) if brr_ids else []
+        linked_bills = _tax_bills_of(brr_ids)
 
         # Group statuses by brr_id
         brr_status_map = {}
@@ -450,12 +434,7 @@ def get_available_brrs(data):
         }
 
         # Batch-resolve billing status from PurchaseBillMaster
-        linked_bills = (
-            PurchaseBillMaster.query
-            .filter(PurchaseBillMaster.brr_id.in_(brr_id_list))
-            .with_entities(PurchaseBillMaster.brr_id, PurchaseBillMaster.workflow_status)
-            .all()
-        )
+        linked_bills = _tax_bills_of(brr_id_list)
         brr_status_map = {}
         for lb in linked_bills:
             brr_status_map.setdefault(lb.brr_id, set()).add(lb.workflow_status)
@@ -571,29 +550,22 @@ def get_brr_items_grouped(data):
             for idx, k in enumerate(cc_order)
         ]
 
-        # Build gstLines: SGST + CGST (each half) and IGST (full)
-        # Use dedicated Input GST CC codes (GST Input SGST/CGST/IGST)
+        # GST of the WHOLE bill, one row per type: SGST + CGST (half each) or IGST
+        # (full). It used to be sent once per CC and the form took the first set
+        # only, so a bill with two CCs lost the GST of the second one.
         input_gst_ccs = _resolve_input_gst_ccs()
         gst_lines = []
-        for k in cc_order:
-            entry     = cc_totals[k]
-            basic_amt = entry["basicAmount"]
-            gst_amt   = entry["gstAmount"]
-            if gst_amt <= 0:
-                continue
-            eff_pct  = (gst_amt / basic_amt * 100).quantize(Decimal("0.01")) if basic_amt else Decimal("0")
-            half_pct = (eff_pct  / 2).quantize(Decimal("0.01"))
-            half_amt = (gst_amt  / 2).quantize(Decimal("0.01"))
-            fallback_cc   = entry["ccCode"]
-            fallback_name = entry["ccName"]
-            sgst_cc, sgst_name = input_gst_ccs.get("SGST", (fallback_cc, fallback_name))
-            cgst_cc, cgst_name = input_gst_ccs.get("CGST", (fallback_cc, fallback_name))
-            igst_cc, igst_name = input_gst_ccs.get("IGST", (fallback_cc, fallback_name))
-            gst_lines.extend([
-                {"gstType": "SGST", "ccCode": sgst_cc, "ccName": sgst_name, "percent": float(half_pct), "gstAmount": float(half_amt), "isSelected": False},
-                {"gstType": "CGST", "ccCode": cgst_cc, "ccName": cgst_name, "percent": float(half_pct), "gstAmount": float(half_amt), "isSelected": False},
-                {"gstType": "IGST", "ccCode": igst_cc, "ccName": igst_name, "percent": float(eff_pct),  "gstAmount": float(gst_amt),  "isSelected": False},
-            ])
+        basic_all = sum((c["basicAmount"] for c in cc_totals.values()), Decimal("0"))
+        gst_all   = sum((c["gstAmount"] for c in cc_totals.values()), Decimal("0")).quantize(Decimal("0.01"))
+        if gst_all > 0:
+            pct  = (gst_all / basic_all * 100) if basic_all else Decimal("0")
+            half = (gst_all / 2).quantize(Decimal("0.01"))
+            for gst_type, rate, amount in (("SGST", pct / 2, gst_all - half), ("CGST", pct / 2, half),
+                                           ("IGST", pct, gst_all)):
+                cc, name = input_gst_ccs.get(gst_type, (gst_type, f"Input-{gst_type}"))
+                gst_lines.append({"gstType": gst_type, "ccCode": cc, "ccName": name,
+                                  "percent": float(rate.quantize(Decimal("0.0001"))),
+                                  "gstAmount": float(amount), "isSelected": False})
 
         return res("BRR items grouped by CC Code", {
             "brrId":          brr.id,
@@ -657,13 +629,18 @@ def create_purchase_bill(data, user_id):
         gst_lines = data.get("gstLines", [])
 
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_total   = sum(
-            (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01"))
-            for g in gst_lines if g.get("isSelected")
-        )
+        gst_amounts = bill_gst(basic_total, gst_lines)
+        gst_total   = sum(gst_amounts, Decimal("0"))
         discount  = Decimal(str(data.get("discount")  or 0))
         round_off = Decimal(str(data.get("roundOff")  or 0))
         total     = basic_total + gst_total - discount + round_off
+
+        problem = _rows_problem(brr.id, basic_total)
+        if problem:
+            return res(problem, [], 400)
+        if not _is_proforma(mode) and any(
+                b.workflow_status not in ("Rejected", "Cancelled") for b in _tax_bills_of([brr.id])):
+            return res(f"BRR {brr.brr_no} already has a purchase bill", [], 400)
 
         purchase_bill_no   = _generate_purchase_bill_no()
         purchase_bill_uuid = str(_uuid.uuid4())
@@ -672,7 +649,7 @@ def create_purchase_bill(data, user_id):
             purchase_bill_no   = purchase_bill_no,
             purchase_bill_uuid = purchase_bill_uuid,
             mode               = mode,
-            processing_date    = parse_date(data.get("processingDate"), "processingDate") or date.today(),
+            processing_date    = parse_entry_date(data.get("processingDate"), "Processing date") or today_ist(),
             project_code       = project_code,
             vendor_id          = vendor_id,
             brr_id             = brr.id,
@@ -705,7 +682,7 @@ def create_purchase_bill(data, user_id):
                 basic_amount     = Decimal(str(row.get("basicAmount") or 0)),
             ))
 
-        for g in gst_lines:
+        for g, gst_amt in zip(gst_lines, gst_amounts):
             db.session.add(PurchaseBillGst(
                 purchase_bill_id = bill.id,
                 gst_type         = g.get("gstType"),
@@ -713,7 +690,7 @@ def create_purchase_bill(data, user_id):
                 cc_name          = g.get("ccName"),
                 description      = g.get("description"),
                 percent          = Decimal(str(g.get("percent")   or 0)),
-                gst_amount       = (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01")) if g.get("isSelected") else Decimal("0"),
+                gst_amount       = gst_amt,
                 is_selected      = bool(g.get("isSelected")),
             ))
 
@@ -857,12 +834,15 @@ def edit_purchase_bill(bill_id, data, user_id):
             bill.brr_date = brr.brr_date
 
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_total   = sum(
-            (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01"))
-            for g in gst_lines if g.get("isSelected")
-        )
+        gst_amounts = bill_gst(basic_total, gst_lines)
+        gst_total   = sum(gst_amounts, Decimal("0"))
         discount  = Decimal(str(data.get("discount")  or 0))
         round_off = Decimal(str(data.get("roundOff")  or 0))
+
+        problem = _rows_problem(bill.brr_id, basic_total) if bill.brr_id else None
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
 
         for idx, row in enumerate(items, start=1):
             db.session.add(PurchaseBillItem(
@@ -875,7 +855,7 @@ def edit_purchase_bill(bill_id, data, user_id):
                 basic_amount     = Decimal(str(row.get("basicAmount") or 0)),
             ))
 
-        for g in gst_lines:
+        for g, gst_amt in zip(gst_lines, gst_amounts):
             db.session.add(PurchaseBillGst(
                 purchase_bill_id = bill.id,
                 gst_type         = g.get("gstType"),
@@ -883,7 +863,7 @@ def edit_purchase_bill(bill_id, data, user_id):
                 cc_name          = g.get("ccName"),
                 description      = g.get("description"),
                 percent          = Decimal(str(g.get("percent")   or 0)),
-                gst_amount       = (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01")) if g.get("isSelected") else Decimal("0"),
+                gst_amount       = gst_amt,
                 is_selected      = bool(g.get("isSelected")),
             ))
 
@@ -927,6 +907,9 @@ def submit_purchase_bill(bill_id, user_id):
             return res("Purchase bill already submitted", [], 400)
         if not bill.items:
             return res("Purchase bill has no items", [], 400)
+        problem = _rows_problem(bill.brr_id, bill.basic_amount) if bill.brr_id else None
+        if problem:
+            return res(problem, [], 400)
 
         if bill.workflow_status == "Reback":
             bill.current_level = 0
@@ -960,12 +943,11 @@ def submit_purchase_bill(bill_id, user_id):
 
         if bill.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("purchase_bill", bill.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for PurchaseBill {bill.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("purchase_bill", bill.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -1049,12 +1031,11 @@ def approve_purchase_bill(bill_id, approved_by, comments=None):
         # Post to central accounting ledger on final approval
         if bill.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("purchase_bill", bill.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for PB {bill.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("purchase_bill", bill.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 

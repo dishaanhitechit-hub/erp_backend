@@ -1,6 +1,6 @@
 from app.utils.pagination import set_pagination
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from collections import defaultdict
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload
@@ -12,6 +12,7 @@ from app.models.orderMaster import OrderItem
 from app.models.item import Item
 from app.models.asset import Asset
 from app.models.cc_code import CCCode
+from app.models.stockLedger import StockLedger
 from app.response import res
 
 
@@ -25,131 +26,115 @@ def _fmt_date(d):
 # STOCK LIST  —  grouped by CC Code
 # ══════════════════════════════════════════════════════════════════
 
-def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=None):
+OTHER_STOCK_SOURCES = {            # stock moved without a GRN / GIN of this project
+    "asset_receipt":     "Loan receipt",
+    "asset_loan_return": "Loan return",
+}
 
-    # ── received from GRN ────────────────────────────────────────
-    # PO receipts AND receipts without a PO (no order line → item code on the
-    # GRN line, valued at 0 like the stock ledger values them)
+
+def _grn_movements(project_code):
+    """
+    Approved GRN lines of a project, one row per line.
+    Value = what the line added to stock (stock ledger); a line that has no
+    stock-ledger row yet falls back to order rate × qty (0 for material that
+    is not our cost: customer-supplied / returnable).
+    """
     code_col = func.coalesce(OrderItem.item_code, GrnItem.item_code)
-    is_asset_col = func.coalesce(OrderItem.is_asset, False)
-    grn_q = (
-        db.session.query(
-            code_col.label("item_code"),
-            OrderItem.asset_code.label("asset_code"),
-            is_asset_col.label("is_asset"),
-            func.coalesce(func.sum(GrnItem.current_received_qty), 0).label("total_received_qty"),
-            # customer-supplied material is not our cost: received at 0 (as in the stock ledger)
-            func.coalesce(
-                func.sum(GrnItem.current_received_qty * db.case(
-                    (func.replace(func.coalesce(GrnMaster.received_category, ""), " ", "_")
-                     == "Customer_Supply_Order", 0),
-                    else_=func.coalesce(OrderItem.rate, 0))), 0
-            ).label("total_received_amount"),
-        )
-        .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
-        .outerjoin(OrderItem, OrderItem.id == GrnItem.order_item_id)
-        .filter(
-            GrnMaster.project_code == project_code,
-            GrnMaster.workflow_status == "Approved",
-            code_col.isnot(None),
-        )
-    )
-    if item_category:
-        grn_q = grn_q.filter(GrnMaster.item_category == item_category)
+    category = func.replace(func.coalesce(GrnMaster.received_category, ""), " ", "_")
+    by_rate = GrnItem.current_received_qty * db.case(
+        (category.in_(["Customer_Supply_Order", "Returnable_Inventory"]), 0),
+        else_=func.coalesce(OrderItem.rate, 0))
+    cols = {
+        "code":     code_col,
+        "asset":    OrderItem.asset_code,
+        "is_asset": func.coalesce(OrderItem.is_asset, False),
+        "qty":      func.coalesce(GrnItem.current_received_qty, 0),
+        "amount":   func.coalesce(StockLedger.amount, by_rate, 0),
+        "date":     GrnMaster.grn_date,
+    }
+    base = (db.session.query(GrnItem)
+            .join(GrnMaster, GrnMaster.id == GrnItem.grn_id)
+            .outerjoin(OrderItem, OrderItem.id == GrnItem.order_item_id)
+            .outerjoin(StockLedger, db.and_(StockLedger.source_type == "grn",
+                                            StockLedger.source_id == GrnMaster.id,
+                                            StockLedger.source_line_id == GrnItem.id,
+                                            StockLedger.is_reversal.is_(False)))
+            .filter(GrnMaster.project_code == project_code, GrnMaster.workflow_status == "Approved",
+                    db.or_(code_col.isnot(None), OrderItem.asset_code.isnot(None))))
+    return base, cols
 
-    grn_rows = grn_q.group_by(code_col, OrderItem.asset_code, is_asset_col).all()
 
-    if not grn_rows:
+def _gin_movements(project_code):
+    """Approved GIN lines of a project — issued against a PO line or straight
+    from stock (Project Consumption …) — valued at what left the stock ledger."""
+    cols = {
+        "code":     db.case((GinItem.order_item_id.isnot(None), OrderItem.item_code), else_=Item.item_code),
+        "asset":    OrderItem.asset_code,
+        "is_asset": func.coalesce(OrderItem.is_asset, False),
+        "qty":      func.coalesce(GinItem.issue_qty, 0),
+        "amount":   func.coalesce(-StockLedger.amount, GinItem.issue_qty * func.coalesce(OrderItem.rate, GinItem.rate), 0),
+        "date":     GinMaster.gin_date,
+    }
+    base = (db.session.query(GinItem)
+            .join(GinMaster, GinMaster.id == GinItem.gin_id)
+            .outerjoin(OrderItem, OrderItem.id == GinItem.order_item_id)
+            .outerjoin(Item, Item.id == GinItem.item_id)
+            .outerjoin(StockLedger, db.and_(StockLedger.source_type == "gin",
+                                            StockLedger.source_id == GinMaster.id,
+                                            StockLedger.source_line_id == GinItem.id,
+                                            StockLedger.is_reversal.is_(False)))
+            .filter(GinMaster.project_code == project_code, GinMaster.workflow_status == "Approved",
+                    db.or_(GinItem.order_item_id.isnot(None), GinItem.item_id.isnot(None))))
+    return base, cols
+
+
+def _other_movements(project_code):
+    """Inter-project loan movements of items (stock ledger only)."""
+    return StockLedger.query.filter(StockLedger.project_code == project_code,
+                                    StockLedger.source_type.in_(list(OTHER_STOCK_SOURCES)),
+                                    StockLedger.item_code.isnot(None))
+
+
+def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=None, as_of_date=None):
+    """Received − issued = stock of every item, up to `as_of_date` when given."""
+    totals = {}      # (item code, asset code, is asset) → [received qty, value, issued qty, value]
+
+    def add(base, cols, category_col, at):
+        if item_category:
+            base = base.filter(category_col == item_category)
+        if as_of_date:
+            base = base.filter(cols["date"] <= as_of_date)
+        rows = base.with_entities(cols["code"], cols["asset"], cols["is_asset"],
+                                  func.sum(cols["qty"]), func.sum(cols["amount"])) \
+                   .group_by(cols["code"], cols["asset"], cols["is_asset"]).all()
+        for code, asset, is_asset, qty, amount in rows:
+            key = (code, asset, True) if is_asset else (code, None, False)
+            if not (asset if is_asset else code):
+                continue
+            t = totals.setdefault(key, [Decimal("0")] * 4)
+            t[at] += Decimal(str(qty or 0))
+            t[at + 1] += Decimal(str(amount or 0))
+
+    add(*_grn_movements(project_code), GrnMaster.item_category, 0)
+    add(*_gin_movements(project_code), GinMaster.item_category, 2)
+    if not item_category:          # a loan carries no item category
+        q = _other_movements(project_code)
+        if as_of_date:
+            q = q.filter(StockLedger.transaction_date <= as_of_date)
+        for code, qty, amount in (q.with_entities(StockLedger.item_code, func.sum(StockLedger.quantity),
+                                                  func.sum(StockLedger.amount))
+                                  .group_by(StockLedger.item_code, StockLedger.source_type).all()):
+            t = totals.setdefault((code, None, False), [Decimal("0")] * 4)
+            qty, amount = Decimal(str(qty or 0)), Decimal(str(amount or 0))
+            at, sign = (0, 1) if qty >= 0 else (2, -1)
+            t[at] += qty * sign
+            t[at + 1] += amount * sign
+
+    if not totals:
         return res("Stock list fetched", [], 200)
 
-    normal_codes = [r.item_code  for r in grn_rows if not r.is_asset and r.item_code]
-    asset_codes  = [r.asset_code for r in grn_rows if r.is_asset and r.asset_code]
-
-    # ── issued from GIN (PO-based: via OrderItem) ─────────────────
-    gin_filter = []
-    if normal_codes:
-        gin_filter.append(OrderItem.item_code.in_(normal_codes))
-    if asset_codes:
-        gin_filter.append(OrderItem.asset_code.in_(asset_codes))
-
-    gin_q = (
-        db.session.query(
-            OrderItem.item_code.label("item_code"),
-            OrderItem.asset_code.label("asset_code"),
-            func.coalesce(func.sum(GinItem.issue_qty), 0).label("total_issued_qty"),
-            func.coalesce(
-                func.sum(GinItem.issue_qty * OrderItem.rate), 0
-            ).label("total_issued_amount"),
-        )
-        .join(GinMaster, GinMaster.id == GinItem.gin_id)
-        .join(OrderItem, OrderItem.id == GinItem.order_item_id)
-        .filter(
-            GinMaster.project_code == project_code,
-            GinMaster.workflow_status == "Approved",
-            db.or_(*gin_filter) if gin_filter else db.false(),
-        )
-    )
-    if item_category:
-        gin_q = gin_q.filter(GinMaster.item_category == item_category)
-
-    gin_map = {}
-    for r in gin_q.group_by(OrderItem.item_code, OrderItem.asset_code).all():
-        gin_map[(r.item_code, r.asset_code)] = {
-            "total_issued_qty": Decimal(str(r.total_issued_qty or 0)),
-            "total_issued_amount": Decimal(str(r.total_issued_amount or 0)),
-        }
-
-    # ── issued from GIN (stock-based: via Item, no PO) ───────────
-    # Project_Consumption and similar categories issue from stock
-    # using item_id (Item.id) instead of order_item_id.
-    if normal_codes:
-        gin_stock_q = (
-            db.session.query(
-                Item.item_code.label("item_code"),
-                func.coalesce(func.sum(GinItem.issue_qty), 0).label("total_issued_qty"),
-                func.coalesce(
-                    func.sum(GinItem.issue_qty * GinItem.rate), 0
-                ).label("total_issued_amount"),
-            )
-            .join(GinMaster, GinMaster.id == GinItem.gin_id)
-            .join(Item, Item.id == GinItem.item_id)
-            .filter(
-                GinMaster.project_code == project_code,
-                GinMaster.workflow_status == "Approved",
-                GinItem.order_item_id.is_(None),
-                GinItem.item_id.isnot(None),
-                Item.item_code.in_(normal_codes),
-            )
-        )
-        if item_category:
-            gin_stock_q = gin_stock_q.filter(GinMaster.item_category == item_category)
-
-        for r in gin_stock_q.group_by(Item.item_code).all():
-            key = (r.item_code, None)
-            if key in gin_map:
-                gin_map[key]["total_issued_qty"] += Decimal(str(r.total_issued_qty or 0))
-                gin_map[key]["total_issued_amount"] += Decimal(str(r.total_issued_amount or 0))
-            else:
-                gin_map[key] = {
-                    "total_issued_qty": Decimal(str(r.total_issued_qty or 0)),
-                    "total_issued_amount": Decimal(str(r.total_issued_amount or 0)),
-                }
-
-    # ── issued VALUE = what the issues actually took out of stock ─
-    # (weighted average on the GIN date, from the stock ledger) — so Stock
-    # Amount here equals the Stock Ledger (WAC) value of the same item.
-    # Issued qty stays from the approved GINs.
-    if normal_codes:
-        from app.models.stockLedger import StockLedger
-        for code, val in (db.session.query(StockLedger.item_code, func.sum(StockLedger.amount))
-                          .filter(StockLedger.project_code == project_code,
-                                  StockLedger.source_type == "gin",
-                                  StockLedger.item_code.in_(normal_codes))
-                          .group_by(StockLedger.item_code).all()):
-            key = (code, None)
-            entry = gin_map.setdefault(key, {"total_issued_qty": Decimal("0"),
-                                             "total_issued_amount": Decimal("0")})
-            entry["total_issued_amount"] = -Decimal(str(val or 0))
+    normal_codes = [k[0] for k in totals if not k[2]]
+    asset_codes  = [k[1] for k in totals if k[2]]
 
     # ── item master (normal + asset) ─────────────────────────────
     item_map = (
@@ -174,22 +159,15 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
     # ── group by CC code ─────────────────────────────────────────
     groups = defaultdict(lambda: {"items": [], "totalStockAmount": Decimal('0')})
 
-    for row in grn_rows:
-        if row.is_asset:
-            code      = row.asset_code
+    for (item_code, asset_code, is_asset), (receivedQty, receivedAmt, issuedQty, issuedAmt) in totals.items():
+        if is_asset:
+            code      = asset_code
             master    = asset_map.get(code)
             item_name = master.asset_name if master else None
         else:
-            code      = row.item_code
+            code      = item_code
             master    = item_map.get(code)
             item_name = master.item_name if master else None
-
-        gin = gin_map.get((row.item_code, row.asset_code))
-
-        receivedQty = Decimal(str(row.total_received_qty or 0))
-        receivedAmt = Decimal(str(row.total_received_amount or 0))
-        issuedQty   = gin["total_issued_qty"] if gin else Decimal('0')
-        issuedAmt   = gin["total_issued_amount"] if gin else Decimal('0')
 
         stockQty    = receivedQty - issuedQty
         stockAmount = receivedAmt - issuedAmt
@@ -207,7 +185,7 @@ def get_stock_list(project_code, item_category=None, page=1, limit=10, cc_codes=
             "itemCode":       code,
             "itemName":       item_name,
             "unit":           master.unit.unit_name if master and master.unit else None,
-            "isAsset":        bool(row.is_asset),
+            "isAsset":        is_asset,
             "rate":           float(rate),
             "receivedQty":    float(receivedQty),
             "receivedAmount": float(receivedAmt),
@@ -279,95 +257,78 @@ def _paginate(entries, page, limit):
 def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, to_date=None,
                        grn_page=1, gin_page=1, entries_limit=10):
 
-    item_filter = (
-        (OrderItem.asset_code == item_code) if is_asset
-        else (OrderItem.item_code == item_code)
-    )
+    ZERO = Decimal("0")
 
-    # ── GRN entries ──────────────────────────────────────────────
-    grn_q = (
-        db.session.query(
-            GrnMaster.id.label("grn_id"),
-            GrnMaster.grn_no,
-            GrnMaster.grn_date,
-            GrnItem.current_received_qty,
-            GrnItem.store_location,
-            OrderItem.rate,
-        )
-        .join(GrnItem, GrnItem.grn_id == GrnMaster.id)
-        .join(OrderItem, OrderItem.id == GrnItem.order_item_id)
-        .filter(
-            GrnMaster.project_code == project_code,
-            GrnMaster.workflow_status == "Approved",
-            item_filter,
-        )
-    )
-    if from_date:
-        grn_q = grn_q.filter(GrnMaster.grn_date >= from_date)
-    if to_date:
-        grn_q = grn_q.filter(GrnMaster.grn_date <= to_date)
+    def rows_of(base, cols, *extra):
+        """Every approved line of the item up to `to_date` (what is before
+        `from_date` makes the opening stock)."""
+        q = (base.filter(cols["asset"] == item_code, cols["is_asset"].is_(True)) if is_asset
+             else base.filter(cols["code"] == item_code, cols["is_asset"].is_(False)))
+        if to_date:
+            q = q.filter(cols["date"] <= to_date)
+        return q.with_entities(cols["date"].label("date"), cols["qty"].label("qty"),
+                               cols["amount"].label("amount"), *extra).order_by(cols["date"]).all()
 
-    grn_entries         = []
-    total_received_qty  = Decimal('0')
-    total_received_amt  = Decimal('0')
-    for r in grn_q.order_by(GrnMaster.grn_date).all():
-        qty    = Decimal(str(r.current_received_qty or 0))
-        rate   = Decimal(str(r.rate or 0))
-        amount = qty * rate
-        total_received_qty += qty
-        total_received_amt += amount
-        grn_entries.append({
-            "grnId":         r.grn_id,
-            "grnNo":         r.grn_no,
-            "grnDate":       _fmt_date(r.grn_date),
-            "receivedQty":   float(qty),
-            "rate":          float(rate),
-            "amount":        float(amount),
-            "storeLocation": r.store_location,
+    day = lambda d: d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d or "")[:10]
+    start = day(from_date) if from_date else None
+    opening = [ZERO, ZERO]
+    grn_entries, gin_entries = [], []
+    received, issued = [ZERO, ZERO], [ZERO, ZERO]
+
+    def take(row_date, qty, amount, sign, entry):
+        qty, amount = Decimal(str(qty or 0)), Decimal(str(amount or 0))
+        if start and day(row_date) < start:
+            opening[0] += sign * qty
+            opening[1] += sign * amount
+            return
+        total = received if sign > 0 else issued
+        total[0] += qty
+        total[1] += amount
+        (grn_entries if sign > 0 else gin_entries).append({
+            **entry, ("receivedQty" if sign > 0 else "issuedQty"): float(qty),
+            "rate": float((amount / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if qty else 0.0,
+            "amount": float(amount),
         })
 
-    # ── GIN entries ──────────────────────────────────────────────
-    gin_q = (
-        db.session.query(
-            GinMaster.id.label("gin_id"),
-            GinMaster.gin_no,
-            GinMaster.gin_date,
-            GinItem.issue_qty,
-            GinItem.item_used_location,
-            OrderItem.rate,
-        )
-        .join(GinItem, GinItem.gin_id == GinMaster.id)
-        .join(OrderItem, OrderItem.id == GinItem.order_item_id)
-        .filter(
-            GinMaster.project_code == project_code,
-            GinMaster.workflow_status == "Approved",
-            item_filter,
-            GinItem.order_item_id.isnot(None),
-        )
-    )
-    if from_date:
-        gin_q = gin_q.filter(GinMaster.gin_date >= from_date)
-    if to_date:
-        gin_q = gin_q.filter(GinMaster.gin_date <= to_date)
-
-    gin_entries        = []
-    total_issued_qty   = Decimal('0')
-    total_issued_amt   = Decimal('0')
-    for r in gin_q.order_by(GinMaster.gin_date).all():
-        qty    = Decimal(str(r.issue_qty or 0))
-        rate   = Decimal(str(r.rate or 0))
-        amount = qty * rate
-        total_issued_qty += qty
-        total_issued_amt += amount
-        gin_entries.append({
-            "ginId":       r.gin_id,
-            "ginNo":       r.gin_no,
-            "ginDate":     _fmt_date(r.gin_date),
-            "issuedQty":   float(qty),
-            "rate":        float(rate),
-            "amount":      float(amount),
-            "useLocation": r.item_used_location,
-        })
+    for r in rows_of(*_grn_movements(project_code), GrnMaster.id.label("doc_id"), GrnMaster.grn_no.label("doc_no"),
+                     GrnItem.store_location.label("place")):
+        take(r.date, r.qty, r.amount, 1, {"grnId": r.doc_id, "grnNo": r.doc_no, "grnDate": _fmt_date(r.date),
+                                          "storeLocation": r.place})
+    for r in rows_of(*_gin_movements(project_code), GinMaster.id.label("doc_id"), GinMaster.gin_no.label("doc_no"),
+                     GinItem.item_used_location.label("place")):
+        take(r.date, r.qty, r.amount, -1, {"ginId": r.doc_id, "ginNo": r.doc_no, "ginDate": _fmt_date(r.date),
+                                           "useLocation": r.place})
+    if not is_asset:
+        q = _other_movements(project_code).filter(StockLedger.item_code == item_code)
+        if to_date:
+            q = q.filter(StockLedger.transaction_date <= to_date)
+        for m in q.order_by(StockLedger.transaction_date, StockLedger.id):
+            label = OTHER_STOCK_SOURCES[m.source_type] + (" (cancelled)" if m.is_reversal else "")
+            if m.quantity >= 0:
+                take(m.transaction_date, m.quantity, m.amount, 1, {
+                    "grnId": None, "grnNo": label, "grnDate": _fmt_date(m.transaction_date),
+                    "storeLocation": m.location_id})
+            else:
+                take(m.transaction_date, -m.quantity, -m.amount, -1, {
+                    "ginId": None, "ginNo": label, "ginDate": _fmt_date(m.transaction_date),
+                    "useLocation": m.location_id})
+        grn_entries.sort(key=lambda e: e["grnDate"] or "")
+        gin_entries.sort(key=lambda e: e["ginDate"] or "")
+    # one date-wise ledger of both, each row with the stock left after it
+    merged = sorted([{"type": "GRN", "date": e["grnDate"], "no": e["grnNo"], "docId": e["grnId"], "qtyIn": e["receivedQty"],
+                      "qtyOut": 0.0, "rate": e["rate"], "amount": e["amount"], "storeLocation": e["storeLocation"],
+                      "useLocation": None} for e in grn_entries]
+                    + [{"type": "GIN", "date": e["ginDate"], "no": e["ginNo"], "docId": e["ginId"], "qtyIn": 0.0,
+                        "qtyOut": e["issuedQty"], "rate": e["rate"], "amount": e["amount"], "storeLocation": None,
+                        "useLocation": e["useLocation"]} for e in gin_entries],
+                    key=lambda e: (e["date"] or "", e["type"] == "GIN"))
+    qty_left, amount_left = float(opening[0]), float(opening[1])
+    for e in merged:
+        qty_left += e["qtyIn"] - e["qtyOut"]
+        amount_left += e["amount"] if e["type"] == "GRN" else -e["amount"]
+        e["balQty"], e["balAmt"] = round(qty_left, 3), round(amount_left, 2)
+    total_received_qty, total_received_amt = received
+    total_issued_qty, total_issued_amt = issued
 
     # ── item master ──────────────────────────────────────────────
     if is_asset:
@@ -389,9 +350,13 @@ def _build_item_detail(project_code, item_code, is_asset=False, from_date=None, 
             "totalReceivedAmount": float(total_received_amt),
             "totalIssuedQty":      float(total_issued_qty),
             "totalIssuedAmount":   float(total_issued_amt),
-            "stockQty":            float(total_received_qty - total_issued_qty),
-            "stockAmount":         float(total_received_amt - total_issued_amt),
+            # stock at the end of the period = opening + received − issued
+            "openingQty":          float(opening[0]),
+            "openingAmount":       float(opening[1]),
+            "stockQty":            float(opening[0] + total_received_qty - total_issued_qty),
+            "stockAmount":         float(opening[1] + total_received_amt - total_issued_amt),
         },
+        "ledger":     _paginate(merged, grn_page, entries_limit),
         "grnEntries": _paginate(grn_entries, grn_page, entries_limit),
         "ginEntries": _paginate(gin_entries, gin_page, entries_limit),
     }

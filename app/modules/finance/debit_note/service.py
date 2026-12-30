@@ -11,6 +11,8 @@ from app.models.debitNote import DebitNoteMaster, DebitNoteItem, DebitNoteGst
 from app.models.brrMaster import BrrMaster
 from app.models.vendor import Vendor as VendorModel
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
+from app.modules.finance.gst_amounts import note_gst
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
     is_creator,
@@ -130,15 +132,13 @@ def create_debit_note(data, user_id):
             return res("At least one item required", [], 400)
 
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_total   = sum(
-            (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01"))
-            for g in gst_lines if g.get("isSelected")
-        )
+        gst_amounts = note_gst(basic_total, gst_lines, items)
+        gst_total   = sum(gst_amounts, Decimal("0"))
 
         dn = DebitNoteMaster(
             debit_note_no    = _generate_dn_no(),
             debit_note_uuid  = str(_uuid.uuid4()),
-            entry_date       = parse_date(data.get("entryDate")) or date.today(),
+            entry_date       = parse_entry_date(data.get("entryDate"), "Date") or today_ist(),
             project_code     = project_code,
             brr_id           = data.get("brrId") or None,
             vendor_id        = data.get("vendorId") or None,
@@ -171,14 +171,14 @@ def create_debit_note(data, user_id):
                 total_amount  = basic + gst,
             ))
 
-        for g in gst_lines:
+        for g, gst_amt in zip(gst_lines, gst_amounts):
             db.session.add(DebitNoteGst(
                 debit_note_id = dn.id,
                 gst_type      = g.get("gstType"),
                 cc_code       = g.get("ccCode"),
                 cc_name       = g.get("ccName"),
                 percent       = Decimal(str(g.get("percent")   or 0)),
-                gst_amount    = (basic_total * Decimal(str(g.get("percent") or 0)) / 100).quantize(Decimal("0.01")) if g.get("isSelected") else Decimal("0"),
+                gst_amount    = gst_amt,
                 is_selected   = bool(g.get("isSelected")),
             ))
 
@@ -192,7 +192,7 @@ def create_debit_note(data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -246,7 +246,7 @@ def get_debit_note_list(data):
         return res("Debit note list fetched", result, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -260,7 +260,7 @@ def get_debit_note_details(dn_id):
             return res("Debit note not found", [], 404)
         return res("Debit note details fetched", _build_dn_payload(dn), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -296,7 +296,7 @@ def edit_debit_note(dn_id, data, user_id):
             ("remarks",        "remarks"),
         ]:
             if data.get(key) is not None:
-                val = parse_date(data.get(key)) if attr in date_fields else (data.get(key) or None)
+                val = (parse_entry_date if attr == "entry_date" else parse_date)(data.get(key)) if attr in date_fields else (data.get(key) or None)
                 setattr(dn, attr, val)
 
         DebitNoteItem.query.filter_by(debit_note_id=dn.id).delete()
@@ -321,9 +321,7 @@ def edit_debit_note(dn_id, data, user_id):
             ))
 
         gst_total = Decimal("0")
-        for g in gst_lines:
-            pct = Decimal(str(g.get("percent") or 0))
-            amt = (basic_total * pct / 100).quantize(Decimal("0.01")) if g.get("isSelected") else Decimal("0")
+        for g, amt in zip(gst_lines, note_gst(basic_total, gst_lines, items)):
             gst_total += amt
             db.session.add(DebitNoteGst(
                 debit_note_id = dn.id,
@@ -350,7 +348,7 @@ def edit_debit_note(dn_id, data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -399,22 +397,21 @@ def submit_debit_note(dn_id, user_id):
 
         if dn.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("debit_note", dn.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for DebitNote {dn.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("debit_note", dn.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
         return res("Debit note submitted", {"id": dn.id, "workflowStatus": dn.workflow_status}, 200)
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -463,12 +460,11 @@ def approve_debit_note(dn_id, approved_by, comments=None):
 
         if dn.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("debit_note", dn.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for DN {dn.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("debit_note", dn.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -476,10 +472,10 @@ def approve_debit_note(dn_id, approved_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -517,10 +513,10 @@ def reback_debit_note(dn_id, reback_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -560,10 +556,10 @@ def reject_debit_note(dn_id, rejected_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -600,7 +596,7 @@ def get_debit_note_history(dn_id):
         }, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -615,7 +611,7 @@ def get_dn_my_approval_status(dn_id, user_id):
         data = get_my_approval_status(dn.project_code, _MODULE, dn, user_id)
         return res("Approval status", data, 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -629,7 +625,7 @@ def get_debit_note_by_uuid(dn_uuid):
             return res("Debit note not found", [], 404)
         return res("Debit note details fetched", _build_dn_payload(dn), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -674,7 +670,7 @@ def get_dn_brr_picker(project_code, vendor_id=None):
 
         return res("BRR picker fetched", result, 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 def delete_debit_note(dn_id):
@@ -697,7 +693,7 @@ def delete_debit_note(dn_id):
         return res("Debit Note deleted successfully", [], 200)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)

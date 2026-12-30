@@ -3,6 +3,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime
 
 from app.response import res
+from app.utils.date_utils import parse_date
 from app.modules.resources.stock.service import (
     get_stock_list,
     get_stock_item_detail,
@@ -24,6 +25,7 @@ stock_bp = Blueprint("stock", __name__)
 #   project_code  (required)
 #   item_category (optional)
 #   cc_code       (optional)
+#   as_of_date    (optional) stock as at this date, default all
 # ══════════════════════════════════════════════════════════════════
 
 @stock_bp.route("/list", methods=["GET"])
@@ -38,7 +40,12 @@ def stock_list():
     if not project_code:
         return res("project_code is required", [], 400)
 
-    return get_stock_list(project_code, item_category, page, limit, cc_codes=cc_codes)
+    try:
+        as_of = parse_date(request.args.get("as_of_date", "").strip() or None, "as_of_date")
+    except ValueError as e:
+        return res(str(e), [], 400)
+
+    return get_stock_list(project_code, item_category, page, limit, cc_codes=cc_codes, as_of_date=as_of)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -66,6 +73,12 @@ def stock_item_detail():
 
     if not item_code and not search:
         return res("item_code or search is required", [], 400)
+
+    try:
+        from_date = parse_date(from_date, "from_date")
+        to_date = parse_date(to_date, "to_date")
+    except ValueError as e:
+        return res(str(e), [], 400)
 
     return get_stock_item_detail(
         project_code,

@@ -235,6 +235,10 @@ def _mark_cancelled(key, record, user_id, reason):
     entry = U.UNAPPROVE_MODULES[key]
     now = datetime.utcnow()
     level = getattr(record, "current_level", None)
+    # release what it was built from (e.g. the Bulk Dockets of a JB journal)
+    from app.modules.delete_manager.dependency_map import DEPENDENCY_MAP
+    for ref_model, fk_col in (DEPENDENCY_MAP.get(entry.get("dep")) or {}).get("release_first", []):
+        ref_model.query.filter(getattr(ref_model, fk_col) == record.id).update({fk_col: None}, synchronize_session=False)
     record.workflow_status = "Cancelled"
     for attr, value in (("locked", True), ("cancelled_by", user_id), ("cancelled_at", now),
                         ("cancellation_reason", reason), ("updated_by", user_id), ("updated_at", now)):
@@ -243,6 +247,24 @@ def _mark_cancelled(key, record, user_id, reason):
 
     write_cancel_history(U._project(entry, record), U._value(entry["history"], record), record.id,
                          level, user_id, f"[Cancelled — reversal posted] {reason}")
+
+
+def stock_gone_problem(source_type, record):
+    """A receipt can't be cancelled once its material was issued: the stock
+    would go below zero. Returns the reason, or None."""
+    from decimal import Decimal
+    from app.models.stockLedger import StockLedger
+    from .stock_ledger_service import get_stock_balance
+    came_in = {}
+    for r in StockLedger.query.filter_by(source_type=source_type, source_id=record.id):
+        k = (r.item_id, r.project_code, r.location_id)
+        came_in.setdefault(k, [Decimal("0"), r.item_code])[0] += Decimal(str(r.quantity or 0))
+    for (item_id, project, loc), (qty, code) in came_in.items():
+        have = get_stock_balance(item_id, project, loc)[0]
+        if qty > 0 and have < qty:
+            return (f"{code or 'An item'}: only {max(have, Decimal('0')):f} of the {qty:f} received is still in stock"
+                    f"{f' at {loc}' if loc else ''} — the rest was issued. Cancel those issues first.")
+    return None
 
 
 def cancel_document(key, record_id, user_id, reason, check_permission=True):
@@ -279,6 +301,9 @@ def cancel_document(key, record_id, user_id, reason, check_permission=True):
 
         if entry.get("stock"):
             from .stock_ledger_service import reverse_stock_entry
+            problem = stock_gone_problem(entry["stock"], record)
+            if problem:
+                raise ReversalBlocked(problem, 400)
             reverse_stock_entry(entry["stock"], record.id, user_id)   # errors abort everything
         if entry.get("bank_line"):
             _release_bank_line(record, user_id)

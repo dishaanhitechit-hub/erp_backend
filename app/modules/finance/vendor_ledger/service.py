@@ -8,7 +8,15 @@ def _central_to_legacy(central_data):
     Transform central ledger response format to legacy vendor ledger format
     so the existing frontend contract is preserved.
     """
+    # what the party's balance was before the From date (central = Dr − Cr)
+    opening = round(central_data.get("openingBalance") or 0.0, 2)
     entries = []
+    if opening:
+        entries.append({
+            "date": central_data.get("fromDate"), "docType": "Opening Balance", "docNo": "", "docId": None,
+            "projectCode": None, "particular": "Balance brought forward", "debit": 0.0, "credit": 0.0,
+            "balance": abs(opening), "balanceType": "Cr" if opening < 0 else "Dr",
+        })
     for e in central_data.get("entries", []):
         central_balance = e.get("balance", 0.0)
         entries.append({
@@ -27,15 +35,29 @@ def _central_to_legacy(central_data):
 
     total_debit  = round(sum(e["debit"]  for e in entries), 2)
     total_credit = round(sum(e["credit"] for e in entries), 2)
-    closing      = round(total_credit - total_debit, 2)
+    closing      = round(total_credit - total_debit - opening, 2)
 
     summary = {
+        "openingBalance":     abs(opening),
+        "openingBalanceType": "Cr" if opening < 0 else "Dr",
         "totalDebit":     total_debit,
         "totalCredit":    total_credit,
         "closingBalance": round(abs(closing), 2),
         "balanceType":    "Cr" if closing >= 0 else "Dr",
     }
     return summary, entries
+
+
+def _advance_memo(vendor_id, project_code):
+    """Advances still open today. They are not part of the ledger above (they
+    are booked on Advance to Vendor), so they are shown beside it."""
+    from app.modules.finance.advance_adjustment.service import vendor_open_advances
+    rows = vendor_open_advances(vendor_id, project_code)
+    return {
+        "outstanding": round(sum(float(left) for _, left in rows), 2),
+        "requests": [{"id": pr.id, "prNo": pr.pr_no, "projectCode": pr.project_code, "outstanding": float(left)}
+                     for pr, left in rows],
+    }
 
 
 def get_vendor_ledger(data):
@@ -75,6 +97,7 @@ def get_vendor_ledger(data):
             "toDate":      to_date,
         },
         "summary": summary,
+        "advance": _advance_memo(vendor.id, project_code),
         "entries": entries,
     }, 200)
 
@@ -112,5 +135,6 @@ def get_vendor_ledger_by_uuid(vendor_uuid, data):
             "toDate":      to_date,
         },
         "summary": summary,
+        "advance": _advance_memo(vendor.id, project_code),
         "entries": entries,
     }, 200)

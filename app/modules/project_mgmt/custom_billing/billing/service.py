@@ -1385,11 +1385,11 @@ def submit_billing(bill_id, submitted_by):
             bill.submitted_at      = datetime.utcnow()
             bill.final_approved_at = datetime.utcnow()
 
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document(bill.mode, bill.id, submitted_by)
-            except Exception:
-                pass
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error(bill.mode, bill.id, submitted_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
         else:
             bill.workflow_status = f"Pending_L{first_level.level_no}"
             bill.current_level   = first_level.level_no
@@ -1484,8 +1484,11 @@ def approve_billing(bill_id, approved_by, comments=None):
             bill.approved_by       = approved_by
             bill.final_approved_at = datetime.utcnow()
 
-            from app.modules.finance.accounting import post_document
-            post_document(bill.mode, bill.id, approved_by)
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error(bill.mode, bill.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         bill.updated_by = approved_by
         bill.updated_at = datetime.utcnow()

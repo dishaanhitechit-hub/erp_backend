@@ -191,6 +191,7 @@ def _services_unbilled_by_cc(project_code, from_date, to_date):
         LEFT JOIN (SELECT bi.srn_item_id, SUM(bi.billing_qty) billed FROM brb_items bi
                    JOIN brb_master bm ON bm.id = bi.brb_id AND bm.workflow_status = 'Approved'
                    JOIN purchase_bill_master pb ON pb.brr_id = bm.brr_id AND pb.workflow_status = 'Approved'
+                        AND pb.mode NOT ILIKE '%proforma%'
                    GROUP BY bi.srn_item_id) b ON b.srn_item_id = si.id
         WHERE 1 = 1 {p} {f} {t}
         GROUP BY 1"""

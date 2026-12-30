@@ -884,6 +884,21 @@ def get_cc_code_by_id(ccId):
     return res("CC Code fetched successfully", [row], 200)
 
 
+# CCs the accounting postings look up by their code. Without one of them the
+# documents that need it can no longer be approved.
+SYSTEM_CC_CODES = frozenset({
+    "GRNC", "STIH", "ITRC", "DCLR", "CAAV", "UWIP", "UHLD", "SAMD", "SNBQ", "SUSW", "SFWN",
+    "DSCR", "DSCA", "ROFE", "ROFI", "DRMC", "OBE",
+})
+
+
+def _system_cc_problem(cc, what):
+    if (cc.cc_code or "").upper() in SYSTEM_CC_CODES:
+        return (f"CC code {cc.cc_code} is used by the system for automatic accounting entries, "
+                f"so {what}. You can still change its name and group.")
+    return None
+
+
 def update_cc_code(ccId, data):
     cc = CCCode.query.get(ccId)
 
@@ -891,6 +906,14 @@ def update_cc_code(ccId, data):
         return res("CC Code not found", [], 404)
 
     newCcCode = data.get("ccCode", cc.cc_code)
+    new_status = data.get("status") or cc.status
+    if new_status not in ("Active", "Inactive"):
+        return res("Status must be Active or Inactive", [], 400)
+    problem = ((newCcCode != cc.cc_code and _system_cc_problem(cc, "its code can't be changed"))
+               or (new_status == "Inactive" and cc.status != "Inactive"
+                   and _system_cc_problem(cc, "it can't be made Inactive")))
+    if problem:
+        return res(problem, [], 400)
 
     existing = CCCode.query.filter(
         CCCode.cc_code == newCcCode,
@@ -966,15 +989,12 @@ def update_cc_code(ccId, data):
     cc.category_code = newCategory
     cc.sub_group_id = sub.id if sub else None
     cc.cc_code = newCcCode
+    cc.status = new_status
     # cc.head_under = new_head_under
     cc.is_non_ledger = new_is_non_ledger
     if "gstAccountType" in data:
         cc.gst_account_type = data.get("gstAccountType") or None
     cc.pl_linked, cc.pl_group_id, cc.pl_sub_group_id = pl
-
-    if cc.gst_account_type:
-        from app.modules.finance.accounting.posting_rules import clear_gst_cc_cache
-        clear_gst_cc_cache()
 
     try:
         db.session.commit()
@@ -989,6 +1009,9 @@ def delete_cc_code(ccId):
 
     if not cc:
         return res("CC Code not found", [], 404)
+    problem = _system_cc_problem(cc, "it can't be deleted")
+    if problem:
+        return res(problem, [], 409)
 
     from app.modules.finance.accounting.deletion_guard import cc_has_postings
     if cc_has_postings(cc.id):

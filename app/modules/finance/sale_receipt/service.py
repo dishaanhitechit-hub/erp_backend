@@ -15,6 +15,7 @@ import uuid as _uuid
 from app.models.saleReceipt import SaleReceiptMaster
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.finance.bank_statement.service import (
     LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
     release_line as _release_bank_line, line_payload as _bank_line_payload,
@@ -91,7 +92,7 @@ def create_sale_receipt(data, user_id):
         receipt = SaleReceiptMaster(
             receipt_no      = _generate_receipt_no(),
             receipt_uuid    = str(_uuid.uuid4()),
-            entry_date      = date.today(),
+            entry_date      = parse_entry_date(data.get("entryDate")) or today_ist(),
             project_code    = project_code,
             payment_mode    = data.get("paymentMode"),
             cash_ac_id      = data.get("cashAcId") or None,
@@ -123,7 +124,7 @@ def create_sale_receipt(data, user_id):
             "loanRepaid":  float(sum(p.amount for p in repayments)),
         }, 201)
 
-    except (FundHeadError, LinkError) as e:
+    except (FundHeadError, LinkError, ValueError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -259,6 +260,20 @@ def edit_sale_receipt(receipt_id, data, user_id):
         new = {attr: data.get(key) or None for key, attr in fields if data.get(key) is not None}
         new_total = (Decimal(str(data.get("totalAmount") or 0)) if data.get("totalAmount") is not None
                      else receipt.total_amount)
+        # Money already matched to invoices sits in the ledger on this account: moving
+        # the receipt to another account (or below that amount) would leave it there.
+        from app.modules.finance.sale_receipt_billing.open_amounts import allocated_on_receipt
+        allocated = allocated_on_receipt(receipt.id)
+        if allocated > 0:
+            before = _receipt_bank(receipt)
+            later = _receipt_bank(SimpleNamespace(**{a: new.get(a, getattr(receipt, a))
+                                                     for a in ("payment_mode", "cash_ac_id", "bank_ac_id")}))
+            if (int(before) if before else None) != (int(later) if later else None):
+                return res(f"₹{allocated:,.2f} of this receipt is already matched to invoices on this account. "
+                           "Cancel those receipt billings first, then change the bank / cash account.", [], 400)
+            if Decimal(str(new_total or 0)) < allocated:
+                return res(f"The amount can't be less than ₹{allocated:,.2f}, which is already matched to invoices",
+                           [], 400)
         # loan repayments follow the amount / account; settle them before the receipt itself changes
         after = SimpleNamespace(**{a: new.get(a, getattr(receipt, a)) for a in ("payment_mode", "cash_ac_id", "bank_ac_id")})
         new_bank = _receipt_bank(after)
@@ -269,6 +284,8 @@ def edit_sale_receipt(receipt_id, data, user_id):
             for attr, value in new.items():
                 setattr(receipt, attr, value)
             receipt.total_amount = new_total
+            if data.get("entryDate"):
+                receipt.entry_date = parse_entry_date(data["entryDate"])
             receipt.updated_by = user_id
             receipt.updated_at = datetime.utcnow()
             apply_receipt_parts(receipt, data, repayments)
@@ -283,7 +300,7 @@ def edit_sale_receipt(receipt_id, data, user_id):
         db.session.commit()
         return res("Sale receipt updated", {"id": receipt.id, "receiptNo": receipt.receipt_no}, 200)
 
-    except (FundHeadError, LinkError) as e:
+    except (FundHeadError, LinkError, ValueError) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:

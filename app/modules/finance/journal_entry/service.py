@@ -11,6 +11,7 @@ from app.models.cc_code import CCCode
 from app.models.vendor import Vendor
 from app.models.journalVoucher import PettyCashJournalVoucher, PettyCashJournalLine
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 
 def _resolve_ref_bill_doc_no(ref_bill_type, ref_bill_id):
     """Return a display doc number for the linked adjustment bill reference."""
@@ -84,6 +85,54 @@ def _generate_voucher_no(mode="new_voucher"):
         except Exception:
             num = 0
     return prefix + str(num + 1).zfill(5)
+
+
+SINGLE_ENTRY_MODES = ("new_voucher", "bulk_docket")
+
+
+def check_lines(lines, entry_mode="new_voucher"):
+    """
+    (total debit, total credit) of the lines sent by the form.
+    Raises ValueError when they could not be posted: a line without exactly one
+    account, an amount on the wrong side, or Dr <> Cr.
+
+    Single entry (Dr lines only) is allowed for a New Voucher / Bulk Docket: it
+    has no creditor, so nothing is posted until it is paid — the payment then
+    books Dr expense / Cr bank (posting_rules._direct_payment_rows).
+    """
+    if not lines:
+        raise ValueError("At least one Dr line required")
+    dr = cr = Decimal("0")
+    n_dr = n_cr = 0
+    for i, l in enumerate(lines, start=1):
+        side = l.get("drCr")
+        if side not in ("Dr", "Cr"):
+            raise ValueError(f"Line {i}: choose Dr or Cr")
+        if bool(l.get("ccId")) == bool(l.get("vendorId")):
+            raise ValueError(f"Line {i}: select one account (CC code or vendor)")
+        debit  = Decimal(str(l.get("debitAmount")  or 0))
+        credit = Decimal(str(l.get("creditAmount") or 0))
+        own, other = (debit, credit) if side == "Dr" else (credit, debit)
+        if own <= 0 or other != 0:
+            raise ValueError(f"Line {i}: enter an amount greater than 0 on the {side} side only")
+        dr, cr = dr + debit, cr + credit
+        n_dr, n_cr = n_dr + (side == "Dr"), n_cr + (side == "Cr")
+    if not n_dr:
+        raise ValueError("At least one Dr line required")
+    if not n_cr:
+        if entry_mode not in SINGLE_ENTRY_MODES:
+            raise ValueError("At least one Cr line required")
+        return dr, cr
+    if dr != cr:
+        raise ValueError(f"Total debit ({dr:,.2f}) must equal total credit ({cr:,.2f})")
+    return dr, cr
+
+
+def _check_saved_lines(entry):
+    """Same check on a saved voucher, before it is submitted (older drafts)."""
+    return check_lines([{"drCr": l.dr_cr, "ccId": l.cc_id, "vendorId": l.vendor_id,
+                         "debitAmount": l.debit_amount, "creditAmount": l.credit_amount}
+                        for l in entry.lines], entry.entry_mode or "new_voucher")
 
 
 def _build_line_payload(line):
@@ -170,14 +219,10 @@ def create_journal_entry(data, user_id):
             return res("You are not authorized to create journal entries", [], 403)
 
         lines_data = data.get("lines", [])
-        if len(lines_data) < 1:
-            return res("At least one Dr line required", [], 400)
-
-        has_cr = any(l.get("drCr") == "Cr" for l in lines_data)
-        total_debit  = sum(Decimal(str(l.get("debitAmount")  or 0)) for l in lines_data)
-        total_credit = sum(Decimal(str(l.get("creditAmount") or 0)) for l in lines_data)
-        if has_cr and total_debit != total_credit:
-            return res("Total debit must equal total credit", [], 400)
+        try:
+            total_debit, total_credit = check_lines(lines_data, data.get("entryMode") or "new_voucher")
+        except ValueError as ve:
+            return res(str(ve), [], 400)
 
         entry_mode = data.get("entryMode", "new_voucher")
         if entry_mode not in _MODE_PREFIX:
@@ -198,7 +243,7 @@ def create_journal_entry(data, user_id):
         ref_type = data.get("refBillType") or None
         ref_id   = int(data["refBillId"]) if data.get("refBillId") else None
 
-        entry_date = parse_date(data.get("entryDate"), "entryDate") or date.today()
+        entry_date = parse_entry_date(data.get("entryDate"), "Date") or today_ist()
         try:
             is_rec, rec_day, rec_end = parse_recurring_fields(data, entry_mode, entry_date)
         except ValueError as ve:
@@ -231,8 +276,7 @@ def create_journal_entry(data, user_id):
             credit       = Decimal(str(row.get("creditAmount") or 0))
             cc_id        = row.get("ccId")
             vendor_id    = row.get("vendorId")
-            customer_ref = row.get("customerRef") or None
-            acc_type     = "CC" if cc_id else "Vendor" if vendor_id else ("Customer" if customer_ref else None)
+            acc_type     = "CC" if cc_id else "Vendor"
             db.session.add(JournalEntryLine(
                 journal_id    = entry.id,
                 sl_no         = row.get("slNo") or idx,
@@ -240,7 +284,6 @@ def create_journal_entry(data, user_id):
                 dr_cr         = row.get("drCr"),
                 cc_id         = cc_id,
                 vendor_id     = vendor_id,
-                customer_ref  = customer_ref,
                 debit_amount  = debit,
                 credit_amount = credit,
             ))
@@ -390,17 +433,13 @@ def edit_journal_entry(entry_id, data, user_id):
             return res("You are not authorized to edit this journal entry", [], 403)
 
         lines_data = data.get("lines", [])
-        if len(lines_data) < 1:
-            return res("At least one Dr line required", [], 400)
-
-        has_cr = any(l.get("drCr") == "Cr" for l in lines_data)
-        total_debit  = sum(Decimal(str(l.get("debitAmount")  or 0)) for l in lines_data)
-        total_credit = sum(Decimal(str(l.get("creditAmount") or 0)) for l in lines_data)
-        if has_cr and total_debit != total_credit:
-            return res("Total debit must equal total credit", [], 400)
+        try:
+            total_debit, total_credit = check_lines(lines_data, entry.entry_mode or "new_voucher")
+        except ValueError as ve:
+            return res(str(ve), [], 400)
 
         if data.get("entryDate"):
-            entry.entry_date = parse_date(data["entryDate"], "entryDate") or entry.entry_date
+            entry.entry_date = parse_entry_date(data["entryDate"], "Date") or entry.entry_date
 
         if data.get("remarks") is not None:
             entry.remarks = data["remarks"]
@@ -428,8 +467,7 @@ def edit_journal_entry(entry_id, data, user_id):
             credit       = Decimal(str(row.get("creditAmount") or 0))
             cc_id        = row.get("ccId")
             vendor_id    = row.get("vendorId")
-            customer_ref = row.get("customerRef") or None
-            acc_type     = "CC" if cc_id else "Vendor" if vendor_id else ("Customer" if customer_ref else None)
+            acc_type     = "CC" if cc_id else "Vendor"
             db.session.add(JournalEntryLine(
                 journal_id   = entry.id,
                 sl_no        = row.get("slNo") or idx,
@@ -437,7 +475,6 @@ def edit_journal_entry(entry_id, data, user_id):
                 dr_cr        = row.get("drCr"),
                 cc_id        = cc_id,
                 vendor_id    = vendor_id,
-                customer_ref = customer_ref,
                 debit_amount  = debit,
                 credit_amount = credit,
             ))
@@ -473,6 +510,10 @@ def submit_journal_entry(entry_id, user_id):
             return res("Journal entry already submitted", [], 400)
         if not entry.lines:
             return res("Journal entry has no lines", [], 400)
+        try:
+            _check_saved_lines(entry)
+        except ValueError as ve:
+            return res(f"{ve}. Edit the journal and save it again.", [], 400)
 
         if entry.workflow_status == "Reback":
             entry.current_level = 0
@@ -506,12 +547,11 @@ def submit_journal_entry(entry_id, user_id):
 
         if entry.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("journal_entry", entry.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for JournalEntry {entry.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("journal_entry", entry.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -574,12 +614,11 @@ def approve_journal_entry(entry_id, approved_by, comments=None):
 
         if entry.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("journal_entry", entry.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for JE {entry.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("journal_entry", entry.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -660,6 +699,9 @@ def reject_journal_entry(entry_id, rejected_by, comments=None):
             return res("You are not the current approver", [], 403)
 
         entry.workflow_status = "Rejected"
+        # its Bulk Dockets can be journalised again
+        PettyCashJournalVoucher.query.filter_by(linked_journal_id=entry.id).update(
+            {"linked_journal_id": None}, synchronize_session=False)
         entry.locked          = True
         entry.rejected_at     = datetime.utcnow()
         entry.rejected_by     = rejected_by

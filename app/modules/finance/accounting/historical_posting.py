@@ -63,6 +63,15 @@ def _NO_GL_SOURCE_TYPES():
     return ("sale_certified_bill",)
 
 
+def _posts_nothing(source_type, doc):
+    """Approved documents that have no accounts entry by rule."""
+    if source_type in ("purchase_bill", "sale_bill"):
+        return "proforma" in (doc.mode or "").lower()
+    if source_type == "journal_entry":        # single entry: booked by its payment
+        return not any(l.dr_cr == "Cr" for l in doc.lines)
+    return False
+
+
 def _get_model_class(model_name):
     """Import a model class by name."""
     if model_name == "PurchaseBillMaster":
@@ -242,7 +251,7 @@ def run_historical_posting(user_id, options=None):
                         # GRN/GIN may legitimately have no GL entries (legacy mode)
                         # but their stock was already posted above — count as success.
                         posted_count += 1
-                    elif source_type in _NO_GL_SOURCE_TYPES():
+                    elif source_type in _NO_GL_SOURCE_TYPES() or _posts_nothing(source_type, doc):
                         # No GL posting by policy: certified bills are an
                         # approval step; claims and uncertified statements
                         # post nothing while revenue is recognised at invoice.
@@ -331,6 +340,16 @@ def get_posting_status():
             not_posted = approved_q.filter(~Model.id.in_(posted_ids_q))
             if source_type in _NO_GL_SOURCE_TYPES():
                 pending_count = 0
+            elif source_type == "journal_entry":
+                # single entry (Dr only) is booked by its payment, not by itself
+                from app.models.journalEntry import JournalEntryLine
+                pending_count = not_posted.filter(
+                    db.exists().where(db.and_(JournalEntryLine.journal_id == Model.id,
+                                              JournalEntryLine.dr_cr == "Cr"))).count()
+            elif source_type in ("purchase_bill", "sale_bill"):
+                # a proforma is not a tax invoice: nothing to post
+                pending_count = not_posted.filter(
+                    ~db.func.lower(db.func.coalesce(Model.mode, "")).contains("proforma")).count()
             elif source_type == "grn":
                 # only purchase receipts with a received qty carry a cost — one
                 # SQL count (no per-GRN item loading)

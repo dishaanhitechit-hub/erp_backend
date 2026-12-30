@@ -49,6 +49,7 @@ from app.models.paymentRequest import PaymentRequestMaster
 from app.models.vendor import Vendor
 from app.models.user import User
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.utils.date_utils import parse_date
 
 SOURCE_TYPE = "advance_adjustment"
@@ -126,6 +127,17 @@ def adjusted_on_request(pr_id, exclude_id=None):
     if exclude_id:
         q = q.filter(AdvanceAdjustmentMaster.id != exclude_id)
     return _D(q.scalar())
+
+
+def vendor_open_advances(vendor_id, project_code=None):
+    """[(advance request, outstanding)] — paid to the vendor and not yet adjusted.
+    In the books these sit on Advance to Vendor (CAAV), not on the vendor's ledger."""
+    q = PaymentRequestMaster.query.filter(PaymentRequestMaster.vendor_id == vendor_id,
+                                          PaymentRequestMaster.source_type == "ADVANCE",
+                                          PaymentRequestMaster.workflow_status == "Approved")
+    if project_code:
+        q = q.filter(PaymentRequestMaster.project_code == project_code)
+    return [(pr, left) for pr in q.order_by(PaymentRequestMaster.id) if (left := available_advance(pr)) > 0]
 
 
 def available_advance(pr):
@@ -266,19 +278,15 @@ def _used_je_line_map(je_id):
 
 
 def bill_payment_totals(bill_ids):
-    """(approved, in progress) bill payments per purchase bill."""
-    if not bill_ids:
-        return {}, {}
-    base = db.session.query(
-        BillPaymentReceiptMaster.purchase_bill_id,
-        func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0),
-    ).filter(BillPaymentReceiptMaster.purchase_bill_id.in_(bill_ids),
-             BillPaymentReceiptMaster.payment_type != "advance")
-    paid = dict(base.filter(BillPaymentReceiptMaster.workflow_status == "Approved")
-                .group_by(BillPaymentReceiptMaster.purchase_bill_id).all())
-    inprog = dict(base.filter(BillPaymentReceiptMaster.workflow_status.notin_(("Approved",) + _DEAD))
-                  .group_by(BillPaymentReceiptMaster.purchase_bill_id).all())
-    return {k: float(v) for k, v in paid.items()}, {k: float(v) for k, v in inprog.items()}
+    """(approved, in progress) bill payments per purchase bill — from the bill's own
+    rows, so a payment over several bills counts on each (open_amounts)."""
+    from app.modules.finance.bill_payment.open_amounts import payments_on_bills
+    return payments_on_bills(bill_ids)
+
+
+def _bill_debit_notes(bills):
+    from app.modules.finance.bill_payment.open_amounts import debit_notes_on_bills
+    return debit_notes_on_bills(bills)
 
 
 def _order_no(bill):
@@ -317,17 +325,21 @@ def purchase_bill_rows(bill, exclude_id=None):
             "bookedAmount": round(booked, 2), "paidAmount": round(paid, 2), "adjustedAmount": round(adj, 2),
             "balanceAmount": round(max(booked - paid - adj, 0), 2), "amount": 0.0,
         })
+    from app.modules.finance.bill_payment.open_amounts import take_off_debit_notes
+    take_off_debit_notes(bill, [r for r in rows if r["lineType"] == "item"], [r for r in rows if r["lineType"] == "gst"])
     return rows
 
 
-def journal_rows(je, exclude_id=None):
-    """Dr CC lines of a journal: booked / paid (incl. in progress) / adjusted / balance."""
+def journal_rows(je, exclude_id=None, vendor_id=None):
+    """Dr CC lines of a journal: booked (the vendor's share) / paid (incl. in progress) / adjusted / balance."""
+    from app.modules.finance.bill_payment.open_amounts import journal_shares
+    shares = journal_shares(je, vendor_id)
     used = _used_je_line_map(je.id)
     _, _, adj_lines = adjusted_row_maps(je_ids=[je.id], exclude_id=exclude_id)
     rows = []
-    dr = [l for l in sorted(je.lines, key=lambda x: x.id) if l.dr_cr == "Dr" and l.account_type == "CC"]
+    dr = [l for l in sorted(je.lines, key=lambda x: x.id) if l.id in shares]
     for idx, l in enumerate(dr, start=1):
-        booked = float(l.debit_amount or 0)
+        booked = float(shares[l.id])
         paid = used.get(l.id, 0.0)
         adj = adj_lines.get(l.id, 0.0)
         rows.append({
@@ -357,11 +369,8 @@ def _journal_vendor_bill(je_id, vendor_id):
 
 
 def _journal_vendor_paid(je_id, vendor_id):
-    return _D(db.session.query(func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0)).filter(
-        BillPaymentReceiptMaster.journal_entry_id == je_id,
-        BillPaymentReceiptMaster.vendor_id == vendor_id,
-        BillPaymentReceiptMaster.payment_type == "voucher",
-        BillPaymentReceiptMaster.workflow_status.notin_(_DEAD)).scalar())
+    from app.modules.finance.bill_payment.open_amounts import payments_on_journal
+    return payments_on_journal(je_id, vendor_id)
 
 
 def _requested_left_brr(brr_id, exclude_adj_id=None):
@@ -386,10 +395,10 @@ def bill_caps(pr, link_type, bill=None, je=None, exclude_id=None):
             if adj and adj.purchase_bill_id == bill.id and adj.workflow_status == _ACTIVE:
                 adjusted -= float(adj.amount or 0)
         open_bal = _D(max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0)
-                          - inprog.get(bill.id, 0) - adjusted, 0))
+                          - inprog.get(bill.id, 0) - adjusted - _bill_debit_notes([bill]).get(bill.id, 0), 0))
         room = _requested_left_brr(bill.brr_id, exclude_id) if bill.brr_id else None
         return rows, open_bal, room
-    rows = journal_rows(je, exclude_id)
+    rows = journal_rows(je, exclude_id, pr.vendor_id)
     bill_amt = _journal_vendor_bill(je.id, pr.vendor_id)
     adjusted = adjusted_on_journal_vendor(je.id, pr.vendor_id)
     if exclude_id:
@@ -647,11 +656,15 @@ def get_adjustable_bills(data, user_id=None):
                              PurchaseBillMaster.vendor_id == pr.vendor_id,
                              PurchaseBillMaster.workflow_status == "Approved")
                      .order_by(PurchaseBillMaster.id.asc()).all())
+            from app.modules.finance.bill_payment.open_amounts import replaced_proformas
+            replaced = replaced_proformas(bills)
+            bills = [b for b in bills if b.id not in replaced]
             ids = [b.id for b in bills]
             paid, inprog = bill_payment_totals(ids)
             adj = adjusted_by_bill(ids)
+            notes = _bill_debit_notes(bills)
             for b in bills:
-                booked = float(b.total_invoice_amount or 0)
+                booked = float(b.total_invoice_amount or 0) - notes.get(b.id, 0)
                 bal = max(booked - paid.get(b.id, 0) - inprog.get(b.id, 0) - adj.get(b.id, 0), 0)
                 if bal <= 0:
                     continue
@@ -703,7 +716,8 @@ def get_bill_advances(data, user_id=None):
             project_code, vendor_id, kind = bill.project_code, bill.vendor_id, BRR
             paid, inprog = bill_payment_totals([bill.id])
             open_bal = max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0) - inprog.get(bill.id, 0)
-                           - adjusted_by_bill([bill.id]).get(bill.id, 0), 0)
+                           - adjusted_by_bill([bill.id]).get(bill.id, 0)
+                           - _bill_debit_notes([bill]).get(bill.id, 0), 0)
             adjusted_here = adjusted_by_bill([bill.id]).get(bill.id, 0)
             adj_q = AdvanceAdjustmentMaster.query.filter_by(purchase_bill_id=bill.id)
             approved = bill.workflow_status == "Approved"
@@ -888,8 +902,8 @@ def create_adjustment(data, user_id):
             return res(f"Advance {pr.pr_no} is already adjusted against {lock} bills — "
                        f"one type per advance", [], 400)
 
-        adj_date = parse_date(data.get("adjustmentDate"), "adjustmentDate") if data.get("adjustmentDate") \
-            else date.today()
+        adj_date = parse_entry_date(data.get("adjustmentDate"), "Adjustment date") if data.get("adjustmentDate") \
+            else today_ist()
         fy = _fy_locked(adj_date)
         if fy:
             return res(f"Financial year {fy.fy_code} is locked", [], 400)
@@ -1080,7 +1094,7 @@ def convert_legacy_links(user_id=None, apply=False):
                         lines.append(dict(r, amount=total))
                 if not lines:
                     continue
-                a = insert_adjustment(pr, link_type, bill, je, lines, date.today(), user_id,
+                a = insert_adjustment(pr, link_type, bill, je, lines, today_ist(), user_id,
                                       remarks="Converted from the old advance link")
                 left -= _D(a.amount)
                 item["adjustments"].append({"adjustmentNo": a.adjustment_no, "billNo": a.bill_no,

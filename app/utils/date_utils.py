@@ -43,6 +43,30 @@ def parse_date(value, field_name="date"):
     return parsed
 
 
+EARLIEST_DOC_YEAR = 2015
+MAX_DAYS_AHEAD = 366
+
+
+def today_ist():
+    """Today in India. The server clock runs on UTC, where it is still yesterday
+    until 5:30 in the morning."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
+
+
+def parse_entry_date(value, field_name="Date"):
+    """Date of an accounts / stock document: a real date from 2015 up to a year
+    ahead. A year typed as 0026 would fall outside every date filter."""
+    d = parse_date(value, field_name)
+    if d is None:
+        return None
+    if isinstance(d, datetime):
+        d = d.date()
+    if d.year < EARLIEST_DOC_YEAR or (d - today_ist()).days > MAX_DAYS_AHEAD:
+        raise ValueError(f"{field_name} {d.strftime('%d-%m-%Y')} is not possible — check the year")
+    return d
+
+
 def parse_datetime(value, field_name="datetime"):
     """Parse a date/datetime string from the frontend into a datetime object.
 

@@ -25,6 +25,7 @@ from datetime import datetime
 
 from app.extensions import db
 from app.models.delete_request import DeleteRequest
+from app.modules.asset_management.common import AssetError
 from app.models.indent_master import IndentMaster
 from app.models.indent_item import IndentItem
 from app.models.orderMaster import OrderMaster, OrderItem
@@ -408,6 +409,25 @@ def _accounting_route(module_code: str, record):
     return "delete"
 
 
+def _undo_stock(module_code, record, user_id, reason):
+    """
+    An approved GRN / GIN that has no accounting entry (e.g. a consumption GIN:
+    its cost was booked on receipt) still moved stock and the asset register.
+    Cancelling it puts both back, like cancelling a posted one does.
+    """
+    from app.modules.finance.accounting.reversal_service import key_for_dep, stock_gone_problem
+    from app.modules.finance.accounting.stock_ledger_service import reverse_stock_entry
+    from app.modules.workflow import unapprove as U
+    entry = U.UNAPPROVE_MODULES.get(key_for_dep(module_code)) or {}
+    if entry.get("stock"):
+        problem = stock_gone_problem(entry["stock"], record)
+        if problem:
+            raise ValueError(problem)
+        reverse_stock_entry(entry["stock"], record.id, user_id)
+    if entry.get("asset_undo"):
+        U._load(entry["asset_undo"])(record, user_id, f"Cancelled: {reason or ''}".strip())
+
+
 def _void_record(module_code: str, record_id: int, config: dict, user_id, reason=None):
     """
     Keep a not-posted document as "Cancelled" instead of deleting it, and
@@ -422,6 +442,8 @@ def _void_record(module_code: str, record_id: int, config: dict, user_id, reason
         return None
     now = datetime.utcnow()
     try:
+        if (getattr(record, "workflow_status", None) or "") == "Approved":
+            _undo_stock(module_code, record, user_id, reason)
         for ref_model, fk_col in config.get("release_first", []):
             ref_model.query.filter(getattr(ref_model, fk_col) == record_id) \
                 .update({fk_col: None}, synchronize_session=False)
@@ -539,7 +561,10 @@ def raise_delete_request(
 
     if not blocking and accounting == "void":
         # Past Draft, not posted → keep as Cancelled (visible in its list)
-        _void_record(module_code, record_id, config, requested_by, reason)
+        try:
+            _void_record(module_code, record_id, config, requested_by, reason)
+        except (ValueError, AssetError) as e:      # its stock / assets have moved on
+            return {"status": "error", "message": getattr(e, "msg", None) or str(e)}, 400
         if existing:
             existing.status       = "COMPLETED"
             existing.completed_at = datetime.utcnow()

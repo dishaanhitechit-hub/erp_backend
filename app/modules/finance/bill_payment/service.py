@@ -18,6 +18,11 @@ from app.models.journalEntry import JournalEntryMaster, JournalEntryLine
 from app.models.journalVoucher import PettyCashJournalVoucher
 from app.models.paymentRequest import PaymentRequestMaster
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
+from app.modules.finance.bill_payment.open_amounts import (
+    debit_notes_on_bills, first_creditor, is_single_entry, journal_payable, journal_shares,
+    payments_on_bills, replaced_proformas, take_off_debit_notes,
+)
 from app.modules.finance.fund_head.ledger import (
     FundHeadError, problem_for as fund_problem_for, apply_split as apply_fund_split,
     split_payload as fund_split_payload,
@@ -157,20 +162,8 @@ def _D(v):
 
 
 def _bill_paid_totals(bill_ids, exclude_id=None):
-    """(approved, in_progress) per purchase bill — same rule as the bill picker."""
-    if not bill_ids:
-        return {}, {}
-    base = db.session.query(
-        BillPaymentReceiptMaster.purchase_bill_id,
-        func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0),
-    ).filter(BillPaymentReceiptMaster.purchase_bill_id.in_(bill_ids))
-    if exclude_id:
-        base = base.filter(BillPaymentReceiptMaster.id != exclude_id)
-    paid = dict(base.filter(BillPaymentReceiptMaster.workflow_status == "Approved")
-                .group_by(BillPaymentReceiptMaster.purchase_bill_id).all())
-    inprog = dict(base.filter(BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected", "Cancelled"]))
-                  .group_by(BillPaymentReceiptMaster.purchase_bill_id).all())
-    return ({k: float(v) for k, v in paid.items()}, {k: float(v) for k, v in inprog.items()})
+    """(approved, in_progress) per purchase bill — see open_amounts.payments_on_bills."""
+    return payments_on_bills(bill_ids, exclude_id)
 
 
 def _gst_plain(gst_type):
@@ -218,17 +211,20 @@ def _apply_journal_advance(je, item_rows, exclude_id=None):
 
 
 def _bill_open_after_advance(bill, exclude_id=None):
-    """(advance adjusted, balance) for one purchase bill, excluding receipt exclude_id."""
+    """(advance adjusted, balance) for one purchase bill, excluding receipt exclude_id.
+    Balance is after payments, adjusted advance and approved debit notes."""
     paid, inprog = _bill_paid_totals([bill.id], exclude_id)
     adjusted = _advance_adjusted_for_bills([bill]).get(bill.id, 0.0)
-    balance = max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0) - inprog.get(bill.id, 0) - adjusted, 0)
+    notes = debit_notes_on_bills([bill]).get(bill.id, 0.0)
+    balance = max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0) - inprog.get(bill.id, 0)
+                  - adjusted - notes, 0)
     return adjusted, balance
 
 
 def _check_bill_advance_limit(bill_ids, items, gst_lines, exclude_id=None):
-    """Only for bills that carry an advance adjustment: what this payment puts
-    on a bill (and on each of its rows) can't go over what is left after the
-    advance. Bills without an adjustment are not checked here (unchanged)."""
+    """What this payment puts on a bill can't go over what is still open on it
+    (paid, in progress, advance adjusted and debit notes taken off), so a bill
+    is never paid twice. Rows are checked too when an advance sits on them."""
     from app.modules.finance.advance_adjustment.service import adjusted_row_maps
     bills = PurchaseBillMaster.query.filter(PurchaseBillMaster.id.in_(bill_ids)).all()
     if not bills:
@@ -242,8 +238,6 @@ def _check_bill_advance_limit(bill_ids, items, gst_lines, exclude_id=None):
     single = len(bill_ids) == 1
     for b in bills:
         adjusted, balance = _bill_open_after_advance(b, exclude_id)
-        if adjusted <= 0:
-            continue
         adj_items, adj_gst, _ = adjusted_row_maps(purchase_bill_ids=[b.id])
         paid_items = _paid_item_map(b.id, exclude_id)
         paid_gst = _paid_gst_map(b.id, exclude_id)
@@ -274,9 +268,10 @@ def _check_bill_advance_limit(bill_ids, items, gst_lines, exclude_id=None):
                 if round(cur, 2) > round(max(room, 0), 2):
                     return (f"Bill {b.purchase_bill_no} {key}: amount {cur:.2f} exceeds row balance "
                             f"{max(room, 0):.2f} (advance {adj_gst[(b.id, key)]:.2f} adjusted on it)")
-        if round(amount, 2) > round(balance, 2):
-            return (f"Bill {b.purchase_bill_no}: amount {amount:.2f} exceeds balance {balance:.2f} "
-                    f"(advance {adjusted:.2f} already adjusted)")
+        # up to ₹1 over is round off on the bill total
+        if round(amount, 2) > round(balance + 1, 2):
+            return (f"Bill {b.purchase_bill_no}: amount {amount:.2f} exceeds balance {balance:.2f}"
+                    + (f" (advance {adjusted:.2f} already adjusted)" if adjusted else ""))
     return None
 
 
@@ -285,22 +280,31 @@ def _journal_advance_adjusted(je_ids):
     return adjusted_by_journal(je_ids)
 
 
-def _check_journal_advance_limit(je_ids, items, exclude_id=None):
+def _check_journal_advance_limit(je_ids, items, exclude_id=None, vendor_id=None):
+    """A voucher payment can't settle more than the vendor's Cr in the journal,
+    less what is paid / in progress / adjusted from an advance."""
     from app.modules.finance.advance_adjustment.service import adjusted_row_maps
     adv = _journal_advance_adjusted(je_ids)
-    if not adv:
-        return None
     lines = {
         l.id: l
         for l in JournalEntryLine.query.filter(
             JournalEntryLine.id.in_([int(i.get("jeLineId")) for i in items if i.get("jeLineId")] or [0])
         ).all()
     }
-    for jid, adjusted in adv.items():
+    for jid in je_ids:
         je = JournalEntryMaster.query.get(jid)
-        paid_map = _paid_je_line_map(jid, exclude_id=exclude_id, include_active=True)
+        if not je:
+            continue
+        adjusted = adv.get(jid, 0)
+        single = is_single_entry(je)
+        payable = float(journal_payable(je, vendor_id))
+        if payable <= 0:
+            return f"Journal {je.voucher_no} has nothing payable to this vendor"
+        shares = journal_shares(je, vendor_id)
+        paid_map = _paid_je_line_map(jid, exclude_id=exclude_id, include_active=True,
+                                     vendor_id=None if single else vendor_id)
         _, _, adj_lines = adjusted_row_maps(je_ids=[jid])
-        balance = max(float(je.total_debit or 0) - sum(paid_map.values()) - adjusted, 0)
+        balance = max(payable - sum(paid_map.values()) - adjusted, 0)
         amount = 0.0
         for i in items:
             l = lines.get(int(i.get("jeLineId") or 0))
@@ -309,13 +313,13 @@ def _check_journal_advance_limit(je_ids, items, exclude_id=None):
             cur = float(i.get("currentAmount") or 0)
             amount += cur
             if adj_lines.get(l.id):
-                room = float(l.debit_amount or 0) - paid_map.get(l.id, 0) - adj_lines[l.id]
+                room = float(shares.get(l.id, 0)) - paid_map.get(l.id, 0) - adj_lines[l.id]
                 if round(cur, 2) > round(max(room, 0), 2):
                     return (f"Journal {je.voucher_no} line {l.id}: amount {cur:.2f} exceeds row balance "
                             f"{max(room, 0):.2f} (advance {adj_lines[l.id]:.2f} adjusted on it)")
         if round(amount, 2) > round(balance, 2):
-            return (f"Journal {je.voucher_no}: amount {amount:.2f} exceeds balance {balance:.2f} "
-                    f"(advance {adjusted:.2f} already adjusted)")
+            return (f"Journal {je.voucher_no}: amount {amount:.2f} exceeds balance {balance:.2f}"
+                    + (f" (advance {adjusted:.2f} already adjusted)" if adjusted else ""))
     return None
 
 
@@ -512,10 +516,13 @@ def _build_detail_payload(r):
         b = bills_by_id.get(bid) or (r.purchase_bill if r.purchase_bill_id == bid else None)
         if not b:
             continue
-        _apply_bill_advance(b, [i for i in items if i["purchaseBillId"] == bid],
-                            [g for g in gst_lines if g["purchaseBillId"] == bid], exclude_id=r.id)
+        b_items, b_gst = ([i for i in items if i["purchaseBillId"] == bid],
+                          [g for g in gst_lines if g["purchaseBillId"] == bid])
+        _apply_bill_advance(b, b_items, b_gst, exclude_id=r.id)
+        take_off_debit_notes(b, b_items, b_gst)
     for row in items + gst_lines:
         row.setdefault("advanceAmount", 0.0)
+        row.setdefault("debitNoteAmount", 0.0)
 
     # Per-bill summary (for multi-bill display)
     bills_summary = []
@@ -713,60 +720,27 @@ def get_approved_purchase_bills(data):
             query = query.filter(PurchaseBillMaster.vendor_id == int(data.get("vendorId")))
 
         rows = query.order_by(PurchaseBillMaster.id.desc()).all()
+        replaced = replaced_proformas(rows)      # its tax bill has come: pay that one
+        rows = [r for r in rows if r.id not in replaced]
 
-        # For each bill: sum paid from Approved receipts, check for active (non-rejected) receipt
+        # paid / in progress come from the bill's own payment rows (one payment may
+        # cover several bills); Rejected and Cancelled payments hold nothing
         bill_ids = [r.id for r in rows]
-        paid_map = {}
-        in_progress_map = {}
+        paid_map, in_progress_map = payments_on_bills(bill_ids)
+        note_map = debit_notes_on_bills(rows)
+
+        # A Draft / Reback / Pending payment locks every bill it is on
         locked_map = {}
         if bill_ids:
-            paid_q = (
-                db.session.query(
-                    BillPaymentReceiptMaster.purchase_bill_id,
-                    func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0).label("paid"),
-                )
-                .filter(
-                    BillPaymentReceiptMaster.purchase_bill_id.in_(bill_ids),
-                    BillPaymentReceiptMaster.workflow_status == "Approved",
-                )
-                .group_by(BillPaymentReceiptMaster.purchase_bill_id)
-                .all()
-            )
-            paid_map = {row.purchase_bill_id: float(row.paid) for row in paid_q}
-
-            # Sum Draft/Reback/Pending amounts only (not Approved/Rejected)
-            inprog_q = (
-                db.session.query(
-                    BillPaymentReceiptMaster.purchase_bill_id,
-                    func.coalesce(func.sum(BillPaymentReceiptMaster.total_invoice_amount), 0).label("inprog"),
-                )
-                .filter(
-                    BillPaymentReceiptMaster.purchase_bill_id.in_(bill_ids),
-                    BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
-                )
-                .group_by(BillPaymentReceiptMaster.purchase_bill_id)
-                .all()
-            )
-            in_progress_map = {row.purchase_bill_id: float(row.inprog) for row in inprog_q}
-            # Note: paid_map already covers Approved amounts, so balance = booked - paid - in_progress
-
-            # Only Draft/Reback/Pending lock the bill — Approved/Rejected are terminal
-            active_q = (
-                db.session.query(
-                    BillPaymentReceiptMaster.purchase_bill_id,
-                    BillPaymentReceiptMaster.workflow_status,
-                )
-                .filter(
-                    BillPaymentReceiptMaster.purchase_bill_id.in_(bill_ids),
-                    BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
-                )
-                .order_by(BillPaymentReceiptMaster.id.desc())
-                .all()
-            )
-            locked_map = {}
-            for row in active_q:
-                if row.purchase_bill_id not in locked_map:
-                    locked_map[row.purchase_bill_id] = row.workflow_status
+            M, I = BillPaymentReceiptMaster, BillPaymentReceiptItem
+            active = M.workflow_status.notin_(["Approved", *_DEAD])
+            own = (db.session.query(M.id, M.purchase_bill_id, M.workflow_status)
+                   .filter(M.purchase_bill_id.in_(bill_ids), active).all())
+            by_row = (db.session.query(M.id, PurchaseBillItem.purchase_bill_id, M.workflow_status)
+                      .join(I, I.receipt_id == M.id).join(PurchaseBillItem, PurchaseBillItem.id == I.pb_item_id)
+                      .filter(PurchaseBillItem.purchase_bill_id.in_(bill_ids), active).distinct().all())
+            for _rid, bid, status in sorted(own + by_row, key=lambda x: -x[0]):
+                locked_map.setdefault(bid, status)
 
         # Linked advances (approved advance payments) reduce the bill balance
         adv_map = _advance_adjusted_for_bills(rows, paid_map, in_progress_map)
@@ -777,8 +751,9 @@ def get_approved_purchase_bills(data):
             paid       = paid_map.get(r.id, 0)
             in_prog    = in_progress_map.get(r.id, 0)
             adv_adj    = adv_map.get(r.id, 0)
-            # True balance = booked - approved - in-progress drafts - linked advance
-            balance    = max(booked - paid - in_prog - adv_adj, 0)
+            notes      = note_map.get(r.id, 0)
+            # True balance = booked - approved - in-progress - linked advance - debit notes
+            balance    = round(max(booked - paid - in_prog - adv_adj - notes, 0), 2)
             is_locked  = r.id in locked_map
             result.append({
                 "id":            r.id,
@@ -797,6 +772,7 @@ def get_approved_purchase_bills(data):
                 "approvedPaidAmount": paid,
                 "inProgressAmount":   in_prog,
                 "advanceAdjusted":    adv_adj,
+                "debitNoteAmount":    notes,
                 "balanceAmount":      balance,
                 "isLocked":           is_locked,
                 "paymentStatus":      locked_map.get(r.id),
@@ -885,6 +861,7 @@ def get_purchase_bill_payment_items(bill_id):
                 last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["paidAmount"])))
 
         _apply_bill_advance(bill, items, gst_lines)
+        take_off_debit_notes(bill, items, gst_lines)
 
         return res("Purchase bill payment items fetched", {
             "purchaseBillId":      bill.id,
@@ -1024,6 +1001,7 @@ def get_purchase_bills_payment_items_multi(bill_ids):
             })
             bill_items, bill_gst = all_items[item_start:], all_gst[gst_start:]
             _apply_bill_advance(bill, bill_items, bill_gst)
+            take_off_debit_notes(bill, bill_items, bill_gst)
 
         return res("Multi-bill payment items fetched", {
             "bills":    bills_meta,
@@ -1039,11 +1017,12 @@ def get_purchase_bills_payment_items_multi(bill_ids):
 # VOUCHER PAYMENT HELPERS
 # ══════════════════════════════════════════════════════════════════
 
-def _paid_je_line_map(je_id, exclude_id=None, include_active=False):
+def _paid_je_line_map(je_id, exclude_id=None, include_active=False, vendor_id=None):
     """Sum current_amount per je_line_id from Approved (and optionally active) receipts.
 
     include_active=True also counts Draft/Pending/Reback amounts so the picker shows
     true remaining balance when a receipt is already in-flight for this JE.
+    vendor_id counts one vendor's payments (a journal may credit several).
     """
     line_ids = [
         row.id for row in
@@ -1053,9 +1032,8 @@ def _paid_je_line_map(je_id, exclude_id=None, include_active=False):
     if not line_ids:
         return {}
 
-    terminal_statuses = ["Rejected"]
     if include_active:
-        status_filter = ~BillPaymentReceiptMaster.workflow_status.in_(terminal_statuses)
+        status_filter = BillPaymentReceiptMaster.workflow_status.notin_(_DEAD)
     else:
         status_filter = BillPaymentReceiptMaster.workflow_status == "Approved"
 
@@ -1073,6 +1051,8 @@ def _paid_je_line_map(je_id, exclude_id=None, include_active=False):
     )
     if exclude_id:
         q = q.filter(BillPaymentReceiptMaster.id != exclude_id)
+    if vendor_id:
+        q = q.filter(BillPaymentReceiptMaster.vendor_id == int(vendor_id))
     return {r.je_line_id: float(r.paid) for r in q.group_by(BillPaymentReceiptItem.je_line_id).all()}
 
 
@@ -1115,8 +1095,12 @@ def get_approved_journal_vouchers(data):
         result = []
         for je in rows:
             # include_active so balance reflects amounts locked in Draft/Pending receipts too
-            paid_map = _paid_je_line_map(je.id, include_active=True)
-            total_booked  = float(je.total_debit or 0)
+            single = is_single_entry(je)
+            paid_map = _paid_je_line_map(je.id, include_active=True, vendor_id=None if single else vendor_id)
+            # what this vendor is owed — not the total debit (TDS and other Cr lines are not paid here)
+            total_booked  = float(journal_payable(je, vendor_id))
+            if total_booked <= 0:
+                continue
             total_paid    = sum(paid_map.values())
             adv_adj       = min(je_adv.get(je.id, 0), max(total_booked - total_paid, 0))
             total_balance = max(total_booked - total_paid - adv_adj, 0)
@@ -1130,7 +1114,7 @@ def get_approved_journal_vouchers(data):
                 BillPaymentReceiptMaster.query
                 .filter(
                     BillPaymentReceiptMaster.journal_entry_id == je.id,
-                    BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
+                    BillPaymentReceiptMaster.workflow_status.notin_(["Approved", *_DEAD]),
                 )
                 .first()
             )
@@ -1148,7 +1132,7 @@ def get_approved_journal_vouchers(data):
                         BillPaymentReceiptMaster.query
                         .filter(
                             BillPaymentReceiptMaster.id.in_(active_receipt_id_sq),
-                            BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
+                            BillPaymentReceiptMaster.workflow_status.notin_(["Approved", *_DEAD]),
                         )
                         .first()
                     )
@@ -1158,6 +1142,7 @@ def get_approved_journal_vouchers(data):
                 "voucherNo":     je.voucher_no,
                 "entryDate":     _fmt_date(je.entry_date),
                 "entryMode":     je.entry_mode,
+                "singleEntry":   single,
                 "totalDebit":    total_booked,
                 "totalPaid":     total_paid,
                 "advanceAdjusted": adv_adj,
@@ -1184,8 +1169,9 @@ def _docket_desc_map(je_id):
     return desc_map
 
 
-def get_journal_voucher_payment_items(je_id):
-    """Return DR CC lines of a journal entry with paid/balance for voucher payment."""
+def get_journal_voucher_payment_items(je_id, vendor_id=None):
+    """Return DR CC lines of a journal entry with paid/balance for voucher payment
+    (booked = the vendor's share of the line, see open_amounts.journal_shares)."""
     try:
         je = JournalEntryMaster.query.get(je_id)
         if not je:
@@ -1195,13 +1181,16 @@ def get_journal_voucher_payment_items(je_id):
         if je.entry_mode not in ("new_voucher", "bulk_docket"):
             return res("Only new_voucher and bulk_docket entries can be paid as vouchers", [], 400)
 
-        paid_map = _paid_je_line_map(je.id)
+        creditor = first_creditor(je)
+        vendor_id = int(vendor_id) if vendor_id else (creditor.vendor_id if creditor else None)
+        shares   = journal_shares(je, vendor_id)
+        paid_map = _paid_je_line_map(je.id, vendor_id=None if is_single_entry(je) else vendor_id)
         desc_map = _docket_desc_map(je.id) if je.entry_mode == "bulk_docket" else {}
 
-        dr_lines = [l for l in je.lines if l.dr_cr == "Dr" and l.account_type == "CC"]
+        dr_lines = [l for l in je.lines if l.id in shares]
         items = []
         for idx, line in enumerate(dr_lines, start=1):
-            booked  = float(line.debit_amount or 0)
+            booked  = float(shares[line.id])
             paid    = paid_map.get(line.id, 0)
             balance = max(booked - paid, 0)
             cc      = line.cc
@@ -1219,11 +1208,10 @@ def get_journal_voucher_payment_items(je_id):
             })
         _apply_journal_advance(je, items)
 
-        # Cr line info (vendor or customer)
-        cr_lines = [l for l in je.lines if l.dr_cr == "Cr"]
-        cr_vendor_id   = cr_lines[0].vendor_id    if cr_lines else None
-        cr_vendor_name = cr_lines[0].vendor.ledger_name if (cr_lines and cr_lines[0].vendor) else None
-        cr_customer    = cr_lines[0].customer_ref  if cr_lines else None
+        # vendor to pay (none on a single entry)
+        payee          = next((l for l in je.lines if l.dr_cr == "Cr" and l.vendor_id and l.vendor_id == vendor_id), creditor)
+        cr_vendor_id   = payee.vendor_id if payee else None
+        cr_vendor_name = payee.vendor.ledger_name if (payee and payee.vendor) else None
 
         return res("Journal voucher payment items fetched", {
             "journalEntryId": je.id,
@@ -1232,8 +1220,8 @@ def get_journal_voucher_payment_items(je_id):
             "entryMode":      je.entry_mode,
             "vendorId":       cr_vendor_id,
             "vendorName":     cr_vendor_name,
-            "customerRef":    cr_customer,
-            "totalDebit":     float(je.total_debit or 0),
+            "singleEntry":    is_single_entry(je),
+            "totalDebit":     float(journal_payable(je, vendor_id)),
             "items":          items,
         }, 200)
 
@@ -1241,7 +1229,7 @@ def get_journal_voucher_payment_items(je_id):
         return res(str(e), [], 500)
 
 
-def get_journal_vouchers_payment_items_multi(je_ids):
+def get_journal_vouchers_payment_items_multi(je_ids, vendor_id=None):
     """Return combined DR CC lines for multiple journal entries."""
     try:
         if not je_ids:
@@ -1266,13 +1254,16 @@ def get_journal_vouchers_payment_items_multi(je_ids):
         entries_meta = []
 
         for je in entries:
-            paid_map = _paid_je_line_map(je.id)
+            creditor = first_creditor(je)
+            payee_id = int(vendor_id) if vendor_id else (creditor.vendor_id if creditor else None)
+            shares   = journal_shares(je, payee_id)
+            paid_map = _paid_je_line_map(je.id, vendor_id=None if is_single_entry(je) else payee_id)
             desc_map = _docket_desc_map(je.id) if je.entry_mode == "bulk_docket" else {}
-            dr_lines = [l for l in je.lines if l.dr_cr == "Dr" and l.account_type == "CC"]
+            dr_lines = [l for l in je.lines if l.id in shares]
             je_start = len(all_items)
 
             for idx, line in enumerate(dr_lines, start=1):
-                booked  = float(line.debit_amount or 0)
+                booked  = float(shares[line.id])
                 paid    = paid_map.get(line.id, 0)
                 balance = max(booked - paid, 0)
                 cc      = line.cc
@@ -1293,13 +1284,14 @@ def get_journal_vouchers_payment_items_multi(je_ids):
                 })
 
             _apply_journal_advance(je, all_items[je_start:])
-            cr_lines = [l for l in je.lines if l.dr_cr == "Cr"]
+            payee = next((l for l in je.lines if l.dr_cr == "Cr" and l.vendor_id and l.vendor_id == payee_id), creditor)
             entries_meta.append({
                 "id":          je.id,
                 "voucherNo":   je.voucher_no,
                 "entryDate":   _fmt_date(je.entry_date),
-                "vendorId":    cr_lines[0].vendor_id    if cr_lines else None,
-                "vendorName":  cr_lines[0].vendor.ledger_name if (cr_lines and cr_lines[0].vendor) else None,
+                "vendorId":    payee.vendor_id if payee else None,
+                "vendorName":  payee.vendor.ledger_name if (payee and payee.vendor) else None,
+                "singleEntry": is_single_entry(je),
             })
 
         return res("Multi-voucher payment items fetched", {
@@ -1345,7 +1337,7 @@ def _create_voucher_payment(data, user_id, project_code):
         # Guard: reject if this JE already has an active (non-terminal) payment receipt
         active_primary = BillPaymentReceiptMaster.query.filter(
             BillPaymentReceiptMaster.journal_entry_id == je.id,
-            BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
+            BillPaymentReceiptMaster.workflow_status.notin_(["Approved", *_DEAD]),
         ).first()
         if not active_primary:
             dr_line_ids = [l.id for l in je.lines if l.dr_cr == "Dr" and l.account_type == "CC"]
@@ -1357,7 +1349,7 @@ def _create_voucher_payment(data, user_id, project_code):
                             db.session.query(BillPaymentReceiptItem.receipt_id)
                             .filter(BillPaymentReceiptItem.je_line_id.in_(dr_line_ids))
                         ),
-                        BillPaymentReceiptMaster.workflow_status.notin_(["Approved", "Rejected"]),
+                        BillPaymentReceiptMaster.workflow_status.notin_(["Approved", *_DEAD]),
                     )
                     .first()
                 )
@@ -1373,7 +1365,7 @@ def _create_voucher_payment(data, user_id, project_code):
     if not items:
         return res("At least one item required", [], 400)
 
-    limit_err = _check_journal_advance_limit(je_ids, items)
+    limit_err = _check_journal_advance_limit(je_ids, items, vendor_id=data.get("vendorId"))
     if limit_err:
         return res(limit_err, [], 400)
 
@@ -1387,7 +1379,7 @@ def _create_voucher_payment(data, user_id, project_code):
             receipt_no       = _generate_receipt_no(),
             receipt_uuid     = str(_uuid.uuid4()),
             payment_type     = "voucher",
-            payment_date     = _parse_date(data.get("paymentDate")) or date.today(),
+            payment_date     = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
             purchase_bill_id = None,
             journal_entry_id = je_ids[0],
             project_code     = project_code,
@@ -1471,7 +1463,7 @@ def _create_advance_payment(data, user_id, project_code):
             receipt_no         = _generate_receipt_no(),
             receipt_uuid       = str(_uuid.uuid4()),
             payment_type       = "advance",
-            payment_date       = _parse_date(data.get("paymentDate")) or date.today(),
+            payment_date       = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
             payment_request_id = pr.id,
             project_code       = project_code,
             vendor_id          = pr.vendor_id,
@@ -1597,7 +1589,7 @@ def create_bill_payment_receipt(data, user_id):
             receipt_no       = _generate_receipt_no(),
             receipt_uuid     = str(_uuid.uuid4()),
             payment_type     = "bill",
-            payment_date     = _parse_date(data.get("paymentDate")) or date.today(),
+            payment_date     = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
             purchase_bill_id = primary_bill_id,
             bvs_date         = bill.processing_date,
             vendor_bill_no   = bill.vendor_bill_no,
@@ -1811,7 +1803,7 @@ def edit_bill_payment_receipt(receipt_id, data, user_id):
             ("paymentRemarks", "payment_remarks"),
         ]:
             if data.get(key) is not None:
-                val = _parse_date(data[key]) if attr == "payment_date" else (data[key] or None)
+                val = parse_entry_date(data[key], "Payment date") if attr == "payment_date" else (data[key] or None)
                 setattr(r, attr, val)
 
         is_voucher = (r.payment_type or "bill") == "voucher"
@@ -1819,7 +1811,7 @@ def edit_bill_payment_receipt(receipt_id, data, user_id):
             je_ids = sorted({l.journal_id for l in JournalEntryLine.query.filter(
                 JournalEntryLine.id.in_([int(i.get("jeLineId")) for i in items if i.get("jeLineId")] or [0])
             ).all()} | ({r.journal_entry_id} if r.journal_entry_id else set()))
-            limit_err = _check_journal_advance_limit(je_ids, items, exclude_id=r.id)
+            limit_err = _check_journal_advance_limit(je_ids, items, exclude_id=r.id, vendor_id=r.vendor_id)
         else:
             bill_ids = sorted({p.purchase_bill_id for p in PurchaseBillItem.query.filter(
                 PurchaseBillItem.id.in_([int(i.get("pbItemId")) for i in items if i.get("pbItemId")] or [0])
@@ -1938,7 +1930,7 @@ def _edit_advance_payment(r, data, user_id):
         _validate_advance_payment(pr, r.project_code, amount, exclude_id=r.id)
 
         if data.get("paymentDate"):
-            r.payment_date = _parse_date(data["paymentDate"]) or r.payment_date
+            r.payment_date = parse_entry_date(data["paymentDate"], "Payment date") or r.payment_date
         r.payment_mode = payment_mode
         r.bank_ac_id   = bank_ac if payment_mode == "Bank" else None
         r.cash_ac_id   = cash_ac if payment_mode == "Cash" else None
@@ -2029,12 +2021,11 @@ def submit_bill_payment(receipt_id, user_id):
         if r.workflow_status == "Approved":       # no approvers → final at once
             _reconcile_bank_line(r, user_id, "Payment approved (no approvers)")
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("bill_payment", r.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for BillPayment {r.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("bill_payment", r.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
         db.session.commit()
 
         try:
@@ -2120,12 +2111,11 @@ def approve_bill_payment(receipt_id, approved_by, comments=None):
 
         if r.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("bill_payment", r.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for BPR {r.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("bill_payment", r.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
             _reconcile_bank_line(r, approved_by, "Payment final approved")
 
         db.session.commit()
@@ -2427,7 +2417,7 @@ def _receipt_amount_on_bills(r, bill_ids):
     item_ids = {p.id for p in PurchaseBillItem.query.filter(PurchaseBillItem.purchase_bill_id.in_(bill_ids)).all()}
     on_items = [i for i in r.items if i.pb_item_id]
     if on_items and all(i.pb_item_id in item_ids for i in on_items):
-        return float(r.total_invoice_amount or 0)       # whole receipt is on these bills
+        return float((r.basic_amount or 0) + (r.gst_amount or 0))   # whole receipt is on these bills
     amt = sum(float(i.current_amount or 0) for i in on_items if i.pb_item_id in item_ids)
     for g in r.gst_lines:
         if not g.is_selected:
@@ -2510,7 +2500,7 @@ def get_bill_payments_on_bill(data):
             title = f"Journal {je.voucher_no}"
             vendor_id = int(data["vendorId"]) if data.get("vendorId") else None
             line_ids = [l.id for l in je.lines]
-            bill_amount = float(je.total_debit or 0)
+            bill_amount = float(journal_payable(je, vendor_id))
             item_receipts = db.session.query(BillPaymentReceiptItem.receipt_id).filter(
                 BillPaymentReceiptItem.je_line_id.in_(line_ids or [0]))
             receipts = (

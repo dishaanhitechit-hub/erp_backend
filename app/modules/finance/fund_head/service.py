@@ -36,6 +36,7 @@ from app.modules.work_flow import (
     get_my_approval_status, get_next_approver, is_creator, is_current_approver,
 )
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.utils.date_utils import created_ts
 
 from .ledger import (
@@ -269,7 +270,7 @@ def create_head(data, user_id):
         if opening > 0:
             db.session.flush()
             db.session.add(FundHeadAdjustment(
-                adjustment_no=_next_adjustment_no(), adjustment_date=date.today(), head_id=h.id,
+                adjustment_no=_next_adjustment_no(), adjustment_date=today_ist(), head_id=h.id,
                 bank_cash_id=account_for([h], data.get("openingBankCashId") or (None if h.root().is_shared else bank_cash_id)),
                 project_code=project_code, direction="IN", amount=opening, is_opening=True,
                 reason=(data.get("openingReason") or "Opening balance").strip() or "Opening balance",
@@ -617,7 +618,7 @@ def _apply_transfer_fields(t, data):
     if "reason" in data:
         t.reason = data.get("reason")
     if "transferDate" in data:
-        t.transfer_date = _parse_date(data.get("transferDate")) or t.transfer_date or date.today()
+        t.transfer_date = parse_entry_date(data.get("transferDate"), "Transfer date") or t.transfer_date or today_ist()
     # relationships may be stale after id changes
     t.from_head = FundHead.query.get(t.from_head_id) if t.from_head_id else None
     t.to_head = FundHead.query.get(t.to_head_id) if t.to_head_id else None
@@ -641,7 +642,7 @@ def create_transfer(data, user_id):
         if not (data.get("reason") or "").strip():
             return res("reason required", [], 400)
         t = FundHeadTransfer(transfer_no=next_transfer_no(), transfer_uuid=str(_uuid.uuid4()),
-                             transfer_date=date.today(), project_code=project_code,
+                             transfer_date=today_ist(), project_code=project_code,
                              workflow_status="Draft", current_level=0, locked=False, status="Active",
                              created_by=user_id, updated_by=user_id)
         with db.session.no_autoflush:
@@ -1191,7 +1192,7 @@ def create_adjustment(data, user_id):
                 return res("Amount must be more than zero", [], 400)
 
         a = FundHeadAdjustment(adjustment_no=_next_adjustment_no(),
-                               adjustment_date=_parse_date(data.get("adjustmentDate")) or date.today(),
+                               adjustment_date=parse_entry_date(data.get("adjustmentDate"), "Adjustment date") or today_ist(),
                                head_id=head.id, project_code=project_code, bank_cash_id=bank_id,
                                direction=direction, amount=amount,
                                reason=reason, status="Active", created_by=user_id, updated_by=user_id)

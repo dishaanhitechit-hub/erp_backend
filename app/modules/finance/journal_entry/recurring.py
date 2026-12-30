@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
 
+from app.utils.date_utils import today_ist
 from app.extensions import db
 from app.models.journalEntry import JournalEntryLine, JournalEntryMaster
 from app.response import res
@@ -65,7 +66,7 @@ def parse_recurring_fields(data, entry_mode, entry_date):
         raise ValueError("Recurring is only available for New Voucher mode")
     day = data.get("recurringDay")
     if day in (None, ""):
-        day = (entry_date or date.today()).day
+        day = (entry_date or today_ist()).day
     try:
         day = int(day)
     except (TypeError, ValueError):
