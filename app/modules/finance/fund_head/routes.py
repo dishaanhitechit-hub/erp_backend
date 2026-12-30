@@ -19,7 +19,7 @@ def _body():
 @fund_head_bp.route("/tree", methods=["GET"])
 @login_required
 def api_tree():
-    """?projectCode= (that project's balances; none = all projects)&bankCashId=&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
+    """?projectCode= (that project's balances; none = all projects)&bankCashId= (that account's money; none = all accounts)&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
     return S.get_head_tree(request.args.to_dict())
 
 
@@ -70,7 +70,7 @@ def api_loans():
 @fund_head_bp.route("/lenders", methods=["GET"])
 @login_required
 def api_lenders():
-    """?projectCode&headId (the borrowing head) — heads with money, own project first, then other projects"""
+    """?projectCode&headId (the borrowing head)&bankCashId — heads with money, own project first, then other projects"""
     return S.get_lenders(request.args.to_dict())
 
 
@@ -167,7 +167,7 @@ def api_transfer_my_status(transfer_id):
 @fund_head_bp.route("/adjustment/create", methods=["POST"])
 @login_required
 def api_adjustment_create():
-    """{ projectCode, headId, direction IN|OUT, amount, reason } or { projectCode, headId, setAvailable, reason }"""
+    """{ projectCode, headId, direction IN|OUT, amount, reason } or { projectCode, headId, setAvailable, reason }; + bankCashId for a shared head"""
     return S.create_adjustment(_body(), _uid())
 
 

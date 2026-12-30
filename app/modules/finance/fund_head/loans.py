@@ -9,8 +9,8 @@ A Sale Receipt of project P into bank / cash account B is divided like this:
   2. The rest goes to the heads the user chose, else by the project's saved
      percentages for that account (FundHeadPercent).
 
-A loan can only be repaid by an account both heads may use: a receipt in another
-bank does not put any money where the loan has to be paid from.
+A loan lives in one account and is repaid there: a receipt in another bank does
+not put any money where the loan has to be paid from.
 
 Editing a receipt re-plans its repayments only when its amount or account
 changes; deleting it cancels them first (cancel_repayments), so the loan is owed
@@ -33,7 +33,7 @@ from .ledger import (
 ZERO = Decimal("0.00")
 HUNDRED = Decimal("100")
 
-# borrower / lender = (head_id, project_code)
+# borrower / lender = (head_id, project_code, bank_cash_id); the account is the same on both sides
 Repayment = namedtuple("Repayment", "borrower lender amount")
 OpenLoan = namedtuple("OpenLoan", "transfer borrower lender outstanding")
 
@@ -58,27 +58,30 @@ def open_loans(borrower_project, exclude_receipt_id=None):
                                T.to_project_code == borrower_project).order_by(T.transfer_date, T.id).all()
         if not loans:
             return []
-        q = db.session.query(T.from_head_id, T.to_head_id, T.to_project_code, func.sum(T.amount)).filter(
+        q = db.session.query(T.from_head_id, T.to_head_id, T.to_project_code, T.bank_cash_id, func.sum(T.amount)).filter(
             T.workflow_status == "Approved", T.transfer_type == "REPAYMENT", T.project_code == borrower_project)
         if exclude_receipt_id:
             q = q.filter(db.or_(T.auto_receipt_id.is_(None), T.auto_receipt_id != exclude_receipt_id))
         repaid = defaultdict(lambda: ZERO)
-        for f, to, to_proj, amt in q.group_by(T.from_head_id, T.to_head_id, T.to_project_code).all():
-            repaid[(f, to, to_proj)] = money(amt)
+        for f, to, to_proj, bank, amt in q.group_by(T.from_head_id, T.to_head_id, T.to_project_code,
+                                                    T.bank_cash_id).all():
+            repaid[(f, to, to_proj, bank)] = money(amt)
     out = []
     for t in loans:
-        key = (t.to_head_id, t.from_head_id, t.project_code)
+        key = (t.to_head_id, t.from_head_id, t.project_code, t.bank_cash_id)
         amt = money(t.amount)
         settled = min(amt, repaid[key])
         repaid[key] -= settled
         if amt > settled:
-            out.append(OpenLoan(t, (t.to_head_id, t.to_project_code), (t.from_head_id, t.project_code), amt - settled))
+            out.append(OpenLoan(t, (t.to_head_id, t.to_project_code, t.bank_cash_id),
+                                (t.from_head_id, t.project_code, t.bank_cash_id), amt - settled))
     return out
 
 
 def _payable_from(loan, bank_cash_id):
-    return all((h.status or "Active") == "Active" and h.usable_from(bank_cash_id)
-               for h in (loan.transfer.from_head, loan.transfer.to_head))
+    return loan.transfer.bank_cash_id == int(bank_cash_id) and all(
+        (h.status or "Active") == "Active" and h.usable_from(bank_cash_id)
+        for h in (loan.transfer.from_head, loan.transfer.to_head))
 
 
 def plan_repayments(project_code, bank_cash_id, amount, receipt=None, lock=False):
@@ -113,7 +116,7 @@ def plan_repayments(project_code, bank_cash_id, amount, receipt=None, lock=False
 
 def _made_by(receipt):
     """{(borrower, lender): transfer} already made by this receipt."""
-    return {((t.from_head_id, t.project_code), (t.to_head_id, t.to_project_code)): t
+    return {((t.from_head_id, t.project_code, t.bank_cash_id), (t.to_head_id, t.to_project_code, t.bank_cash_id)): t
             for t in active_auto_repayments(receipt.id)} if receipt.id else {}
 
 
@@ -155,7 +158,7 @@ def post_repayments(receipt, repayments, user_id):
             transfer_no=next_transfer_no(), transfer_uuid=str(_uuid.uuid4()),
             transfer_date=receipt.entry_date or date.today(), transfer_type="REPAYMENT",
             project_code=p.borrower[1], from_head_id=p.borrower[0],
-            to_project_code=p.lender[1], to_head_id=p.lender[0], amount=p.amount,
+            to_project_code=p.lender[1], to_head_id=p.lender[0], bank_cash_id=p.borrower[2], amount=p.amount,
             reason=f"Automatic loan repayment from Sale Receipt {receipt.receipt_no}",
             auto_receipt_id=receipt.id, workflow_status="Approved", current_level=0, locked=True, status="Active",
             submitted_by=user_id, submitted_at=now, approved_by=user_id, final_approved_at=now,

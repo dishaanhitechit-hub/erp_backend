@@ -26,7 +26,9 @@ after approval, delete manager — keeps the heads right without each service
 remembering to call it. Services call `problem_for` first to give the user a
 clean 400 instead of a failed commit.
 
-Every balance is per (head, project): a project only spends its own money.
+Every balance is per (head, project, bank / cash account): a project only spends
+its own money, and only from the account that money is in. A head shared by
+several accounts therefore has one separate balance per account.
 
 Rule that blocks: a change may not leave a head with less than zero available
 money (posted − reserved), unless the head was already that low and the change
@@ -40,6 +42,7 @@ from flask import current_app, has_app_context
 from sqlalchemy import case, event, func
 
 from app.extensions import db
+from app.models.bankCash import BankCash
 from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadTransfer
 
 ACTIVE_STATES = ("RESERVED", "POSTED")
@@ -59,6 +62,36 @@ def money(v):
 
 def fmt_inr(v):
     return f"₹{money(v):,.2f}"
+
+
+def bank_label(bc):
+    if not bc:
+        return None
+    return f"{bc.bank_code} - {bc.bank_name or bc.bank_holder_name or ''}".strip(" -")
+
+
+def account_for(heads, given=None):
+    """
+    The account a manual adjustment / transfer on these heads belongs to: the one given, or the only
+    one they can all be used from. Raises FundHeadError when it has to be chosen.
+    """
+    if given not in (None, ""):
+        bank = db.session.get(BankCash, int(given))
+        if not bank:
+            raise FundHeadError("Bank / cash account not found")
+        for h in heads:
+            if not h.usable_from(bank.id):
+                raise FundHeadError(f"Fund head '{h.path()}' is not used in {bank_label(bank)}")
+        return bank.id
+    common = None
+    for h in heads:
+        ids = h.bank_ids()
+        if ids is not None:
+            common = ids if common is None else common & ids
+    if common is not None and len(common) == 1:
+        return next(iter(common))
+    raise FundHeadError("This head is shared by several bank / cash accounts and has separate money in each — "
+                        "choose the account")
 
 
 def fund_head_required():
@@ -145,7 +178,7 @@ def wants_for(obj, deleted=False):
         if amt <= 0 or (obj.status or "Active") != "Active":
             return []
         head = obj.head or db.session.get(FundHead, obj.head_id)
-        return [Want(obj.head_id, head.bank_cash_id if head else None, obj.direction, amt, "POSTED",
+        return [Want(obj.head_id, obj.bank_cash_id or (head.bank_cash_id if head else None), obj.direction, amt, "POSTED",
                      obj.adjustment_date or date.today(), obj.project_code, obj.adjustment_no)]
 
     # fund_head_transfer
@@ -155,18 +188,20 @@ def wants_for(obj, deleted=False):
     status = obj.workflow_status or "Draft"
     from_head = obj.from_head or FundHead.query.get(obj.from_head_id)
     to_head = obj.to_head or FundHead.query.get(obj.to_head_id)
+    from_bank = obj.bank_cash_id or (from_head.bank_cash_id if from_head else None)
+    to_bank = obj.bank_cash_id or (to_head.bank_cash_id if to_head else None)
     d = obj.transfer_date or date.today()
     if status == "Approved":
         return [
-            Want(obj.from_head_id, from_head.bank_cash_id if from_head else None, "OUT", amt, "POSTED",
+            Want(obj.from_head_id, from_bank, "OUT", amt, "POSTED",
                  d, obj.project_code, obj.transfer_no),
-            Want(obj.to_head_id, to_head.bank_cash_id if to_head else None, "IN", amt, "POSTED",
+            Want(obj.to_head_id, to_bank, "IN", amt, "POSTED",
                  d, obj.to_project_code or obj.project_code, obj.transfer_no),
         ]
     if _is_open(status):
         if obj.is_inter_project:
             return []        # another project's money is not held just because someone asked for it
-        return [Want(obj.from_head_id, from_head.bank_cash_id if from_head else None, "OUT", amt, "RESERVED",
+        return [Want(obj.from_head_id, from_bank, "OUT", amt, "RESERVED",
                      d, obj.project_code, obj.transfer_no)]
     return []
 
@@ -175,10 +210,10 @@ def wants_for(obj, deleted=False):
 # BALANCES
 # ══════════════════════════════════════════════════════════════════
 
-def _sums_query(head_ids=None, exclude=None, only=None, project_code=None):
+def _sums_query(head_ids=None, exclude=None, only=None, project_code=None, bank_cash_id=None):
     E = FundHeadEntry
     q = db.session.query(
-        E.head_id, E.project_code,
+        E.head_id, E.project_code, E.bank_cash_id,
         func.coalesce(func.sum(case(((E.state == "POSTED") & (E.direction == "IN"), E.amount), else_=0)), 0),
         func.coalesce(func.sum(case(((E.state == "POSTED") & (E.direction == "OUT"), E.amount), else_=0)), 0),
         func.coalesce(func.sum(case(((E.state == "RESERVED") & (E.direction == "OUT"), E.amount), else_=0)), 0),
@@ -187,64 +222,40 @@ def _sums_query(head_ids=None, exclude=None, only=None, project_code=None):
         q = q.filter(E.head_id.in_(list(head_ids) or [-1]))
     if project_code:
         q = q.filter(E.project_code == project_code)
+    if bank_cash_id:
+        q = q.filter(E.bank_cash_id == int(bank_cash_id))
     if exclude:
         st, sid = exclude
         q = q.filter(~((E.source_type == st) & (E.source_id == sid)))
     if only:
         st, sid = only
         q = q.filter(E.source_type == st, E.source_id == sid)
-    return q.group_by(E.head_id, E.project_code)
+    return q.group_by(E.head_id, E.project_code, E.bank_cash_id)
 
 
 def zero_balance():
     return {k: Decimal("0.00") for k in ("in", "out", "posted", "reserved", "available")}
 
 
-def project_balances(head_ids=None, exclude=None, only=None, project_code=None):
-    """{(head_id, project_code): {"in", "out", "posted", "reserved", "available"}} — own money only."""
+def account_balances(head_ids=None, exclude=None, only=None, project_code=None, bank_cash_id=None):
+    """{(head_id, project_code, bank_cash_id): {"in", "out", "posted", "reserved", "available"}} — own money only."""
     out = {}
     with db.session.no_autoflush:
-        rows = _sums_query(head_ids, exclude, only, project_code).all()
-    for hid, proj, pin, pout, reserved in rows:
+        rows = _sums_query(head_ids, exclude, only, project_code, bank_cash_id).all()
+    for hid, proj, bank, pin, pout, reserved in rows:
         pin, pout, reserved = money(pin), money(pout), money(reserved)
-        out[(hid, proj)] = {"in": pin, "out": pout, "posted": pin - pout, "reserved": reserved,
+        out[(hid, proj, bank)] = {"in": pin, "out": pout, "posted": pin - pout, "reserved": reserved,
                             "available": pin - pout - reserved}
     return out
 
 
-def head_balances(head_ids=None, project_code=None):
-    """{head_id: balance} of one project, or of all projects together (project_code None; display only)."""
+def head_balances(head_ids=None, project_code=None, bank_cash_id=None):
+    """{head_id: balance} — of one project and one account; None = all of them together (display only)."""
     out = {hid: zero_balance() for hid in (head_ids or [])}
-    for (hid, _proj), b in project_balances(head_ids, project_code=project_code).items():
+    for (hid, *_), b in account_balances(head_ids, project_code=project_code, bank_cash_id=bank_cash_id).items():
         total = out.setdefault(hid, zero_balance())
         for k in total:
             total[k] += b[k]
-    return out
-
-
-def account_balances(project_code=None):
-    """
-    {(head_id, bank_cash_id, project_code): balance} — which account the money of each head came
-    in and went out of. Display only: spending is checked per head and project, so one account of a
-    shared head can be below zero while the head itself is not.
-    """
-    E = FundHeadEntry
-    q = db.session.query(E.head_id, E.bank_cash_id, E.project_code, E.state, E.direction, func.sum(E.amount)).filter(
-        E.state.in_(ACTIVE_STATES))
-    if project_code:
-        q = q.filter(E.project_code == project_code)
-    out = {}
-    for hid, bank, proj, state, direction, amt in q.group_by(
-            E.head_id, E.bank_cash_id, E.project_code, E.state, E.direction).all():
-        b = out.setdefault((hid, bank, proj), zero_balance())
-        amt = money(amt)
-        if state == "POSTED":
-            b["in" if direction == "IN" else "out"] += amt
-        elif direction == "OUT":
-            b["reserved"] += amt
-    for b in out.values():
-        b["posted"] = b["in"] - b["out"]
-        b["available"] = b["posted"] - b["reserved"]
     return out
 
 
@@ -254,7 +265,7 @@ def _contrib(wants):
         sign = Decimal(1) if w.direction == "IN" else Decimal(-1)
         if w.direction == "IN" and w.state != "POSTED":
             continue  # a reserved IN adds nothing yet (not used today)
-        key = (w.head_id, w.project_code)
+        key = (w.head_id, w.project_code, w.bank_cash_id)
         c[key] = c.get(key, Decimal("0")) + sign * w.amount
     return c
 
@@ -284,21 +295,21 @@ def _check_heads(obj, wants):
 
 
 def _check_balance(st, sid, wants, heads, lock=False, skip=()):
-    """`skip` = (head, project) keys that need no check (money that came in for exactly this purpose)."""
+    """`skip` = (head, project, account) keys that need no check (money that came in for exactly this purpose)."""
     old = {}
     if sid is not None:
-        for key, b in project_balances(only=(st, sid)).items():
+        for key, b in account_balances(only=(st, sid)).items():
             old[key] = b["available"]
     new = _contrib(wants)
-    touched = sorted((set(old) | set(new)) - set(skip), key=lambda k: (k[0], k[1] or ""))
+    touched = sorted((set(old) | set(new)) - set(skip), key=lambda k: (k[0], k[1] or "", k[2] or 0))
     if not touched:
         return
-    head_ids = sorted({hid for hid, _ in touched})
+    head_ids = sorted({k[0] for k in touched})
     if lock:
         db.session.query(FundHead.id).filter(FundHead.id.in_(head_ids)).order_by(FundHead.id).with_for_update().all()
-    others = project_balances(head_ids, exclude=(st, sid) if sid is not None else None)
+    others = account_balances(head_ids, exclude=(st, sid) if sid is not None else None)
     for key in touched:
-        hid, proj = key
+        hid, proj, bank = key
         o = others[key]["available"] if key in others else Decimal("0")
         n = new.get(key, Decimal("0"))
         before = o + old.get(key, Decimal("0"))
@@ -306,12 +317,13 @@ def _check_balance(st, sid, wants, heads, lock=False, skip=()):
         if after < 0 and after < before:
             h = heads.get(hid) or FundHead.query.get(hid)
             name = h.path() if h else f"#{hid}"
+            where = bank_label(db.session.get(BankCash, bank)) if bank else "no account"
             if n < 0:
                 raise FundHeadError(
-                    f"Fund head '{name}' has only {fmt_inr(o)} available in project {proj} — need {fmt_inr(-n)}. "
+                    f"Fund head '{name}' has only {fmt_inr(o)} available in {where} for project {proj} — need {fmt_inr(-n)}. "
                     "Pick another head or take a loan from another head or project (Fund Head Transfer).")
             raise FundHeadError(
-                f"Fund head '{name}' (project {proj}): {fmt_inr(-after)} of this money is already spent or reserved — "
+                f"Fund head '{name}' ({where}, project {proj}): {fmt_inr(-after)} of this money is already spent or reserved — "
                 "it cannot be reduced or removed.")
 
 
@@ -354,7 +366,7 @@ def problem_for(obj, require_head=None):
 
 def loan_outstanding(lender, borrower, exclude_transfer_id=None):
     """
-    What borrower still owes lender, each a (head_id, project_code):
+    What borrower still owes lender, each a (head_id, project_code, bank_cash_id) of the same account:
     approved LOANs lender→borrower minus approved REPAYMENTs borrower→lender.
     """
     T = FundHeadTransfer
@@ -363,7 +375,8 @@ def loan_outstanding(lender, borrower, exclude_transfer_id=None):
         q = db.session.query(func.coalesce(func.sum(T.amount), 0)).filter(
             T.workflow_status == "Approved", T.transfer_type == kind,
             T.from_head_id == src[0], T.project_code == src[1],
-            T.to_head_id == dst[0], T.to_project_code == dst[1])
+            T.to_head_id == dst[0], T.to_project_code == dst[1],
+            T.bank_cash_id.is_not_distinct_from(src[2]))
         if exclude_transfer_id:
             q = q.filter(T.id != exclude_transfer_id)
         return money(q.scalar())
@@ -394,14 +407,20 @@ def _transfer_problem(t):
     if fb is not None and tb is not None and not (fb & tb):
         return ("These heads belong to different bank / cash accounts — "
                 "move money between accounts with a Contra Entry first")
+    if not t.bank_cash_id:
+        return "Choose the bank / cash account the money is in"
+    for h in (f, to):
+        if not h.usable_from(t.bank_cash_id):
+            return f"Fund head '{h.path()}' is not used in the chosen bank / cash account"
     if t.is_inter_project and t.transfer_type == "LOAN":
         # nothing is held for an inter-project loan, so tell the borrower now if it cannot work
-        have = project_balances([f.id], project_code=t.project_code).get((f.id, t.project_code), zero_balance())
+        have = head_balances([f.id], t.project_code, t.bank_cash_id)[f.id]
         if money(t.amount) > have["available"]:
             return (f"Project {t.project_code} has only {fmt_inr(have['available'])} available in "
-                    f"'{f.path()}' — it cannot lend {fmt_inr(t.amount)}")
+                    f"'{f.path()}' ({bank_label(t.bank_cash)}) — it cannot lend {fmt_inr(t.amount)}")
     if t.transfer_type == "REPAYMENT":
-        owed = loan_outstanding(lender=(to.id, t.to_project_code), borrower=(f.id, t.project_code),
+        owed = loan_outstanding(lender=(to.id, t.to_project_code, t.bank_cash_id),
+                                borrower=(f.id, t.project_code, t.bank_cash_id),
                                 exclude_transfer_id=t.id)
         if money(t.amount) > owed:
             return (f"'{f.path()}' owes '{to.path()}' only {fmt_inr(owed)} — "
@@ -439,7 +458,7 @@ def sync(obj, deleted=False, source_id=None, user_id=None):
         # an automatic repayment spends exactly what its receipt has just put on the borrowing head
         auto = st == "fund_head_transfer" and obj.auto_receipt_id
         _check_balance(st, sid, wants, heads, lock=True,
-                       skip={(obj.from_head_id, obj.project_code)} if auto else ())
+                       skip={(obj.from_head_id, obj.project_code, obj.bank_cash_id)} if auto else ())
 
         remaining = list(current)
         to_create = []

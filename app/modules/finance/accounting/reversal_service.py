@@ -219,6 +219,7 @@ def write_cancel_history(project_code, module_code, record_id, level_no, user_id
     the cancellation itself.
     """
     from app.modules.work_flow import create_history
+    db.session.flush()      # fund-head entries of the cancellation must not sit inside the savepoint
     sp = db.session.begin_nested()
     try:
         create_history(project_code=project_code, module_code=module_code, record_id=record_id,

@@ -13,8 +13,9 @@ Permissions (project_guard RULES):
                                 A loan between projects is raised by the BORROWING
                                 project and approved by the LENDING project.
 
-Balances are per project: pass projectCode to see (and spend) one project's
-money; without it the figures are all projects together, for display only.
+Balances are per project and per bank / cash account (a shared head has separate
+money in each account): pass projectCode + bankCashId to see what can be spent;
+without one of them the figures are added together, for display only.
 """
 import uuid as _uuid
 from datetime import date, datetime
@@ -38,8 +39,8 @@ from app.response import res
 from app.utils.date_utils import created_ts
 
 from .ledger import (
-    FundHeadError, account_balances, apply_split, fmt_inr, head_balances, loan_outstanding, money, problem_for, project_balances,
-    split_payload,
+    FundHeadError, account_balances, account_for, apply_split, bank_label, fmt_inr, head_balances, loan_outstanding, money,
+    problem_for, split_payload,
 )
 from .loans import (
     HUNDRED, apply_receipt_parts, default_parts, existing_repayments, next_transfer_no, percent_rows,
@@ -77,12 +78,6 @@ def _bal_json(b):
             "reserved": _f(b["reserved"]), "available": _f(b["available"])}
 
 
-def _bank_label(bc):
-    if not bc:
-        return None
-    return f"{bc.bank_code} - {bc.bank_name or bc.bank_holder_name or ''}".strip(" -")
-
-
 # ══════════════════════════════════════════════════════════════════
 # 1. TREE (pop-up + master page)
 # ══════════════════════════════════════════════════════════════════
@@ -102,16 +97,12 @@ def _heads_for(bank_cash_id=None, include_shared=True, include_inactive=False):
     return [h for h in heads if h.root().bank_cash_id == bid]
 
 
-def _head_ids_usable_from(bank_cash_id):
-    return [h.id for h in _heads_for(bank_cash_id, include_shared=True, include_inactive=True)]
-
-
 def _order_key(h):
     return (h.sort_order or 0, h.head_name.lower(), h.id)
 
 
-def build_tree(heads, amount=None, project_code=None):
-    bal = head_balances([h.id for h in heads], project_code)
+def build_tree(heads, amount=None, project_code=None, bank_cash_id=None):
+    bal = head_balances([h.id for h in heads], project_code, bank_cash_id)
     by_parent = {}
     ids = {h.id for h in heads}
     for h in heads:
@@ -132,10 +123,10 @@ def build_tree(heads, amount=None, project_code=None):
             "path": h.path(),
             "parentId": h.parent_id,
             "bankCashId": h.bank_cash_id,
-            "bankCash": _bank_label(h.bank_cash),
+            "bankCash": bank_label(h.bank_cash),
             "isShared": bool(h.is_shared),
             # root only: extra accounts it is shared with (sub-heads follow their root)
-            "sharedWith": [{"id": x.bank_cash_id, "label": _bank_label(x.bank_cash),
+            "sharedWith": [{"id": x.bank_cash_id, "label": bank_label(x.bank_cash),
                             "type": x.bank_cash.type if x.bank_cash else None}
                            for x in sorted(h.shares, key=lambda x: x.bank_cash_id)] if h.parent_id is None else [],
             "sortOrder": h.sort_order or 0,
@@ -146,7 +137,7 @@ def build_tree(heads, amount=None, project_code=None):
             "children": kids,
         }
         if need is not None:
-            # a payment can only use the head's OWN available money
+            # a payment can only use the head's OWN available money, in this account
             n["canUse"] = h.status == "Active" and own["available"] >= need
         return n
 
@@ -162,7 +153,7 @@ def get_head_tree(args):
             return res("Bank / cash account not found", [], 404)
         heads = _heads_for(bank_cash_id, include_shared, include_inactive)
         project_code = (args.get("projectCode") or "").strip() or None
-        tree = build_tree(heads, args.get("amount"), project_code)
+        tree = build_tree(heads, args.get("amount"), project_code, bank_cash_id)
         grand = {"balance": sum(n["total"]["balance"] for n in tree),
                  "reserved": sum(n["total"]["reserved"] for n in tree),
                  "available": sum(n["total"]["available"] for n in tree)}
@@ -253,6 +244,7 @@ def create_head(data, user_id):
             db.session.flush()
             db.session.add(FundHeadAdjustment(
                 adjustment_no=_next_adjustment_no(), adjustment_date=date.today(), head_id=h.id,
+                bank_cash_id=account_for([h], data.get("openingBankCashId") or (None if h.root().is_shared else bank_cash_id)),
                 project_code=project_code, direction="IN", amount=opening, is_opening=True,
                 reason=(data.get("openingReason") or "Opening balance").strip() or "Opening balance",
                 status="Active", created_by=user_id, updated_by=user_id))
@@ -297,7 +289,7 @@ def edit_head(head_id, data, user_id):
                 h.is_shared = share_all
                 for c in _descendants(h):
                     c.is_shared, c.bank_cash_id = h.is_shared, h.bank_cash_id
-            err = _set_shares(h, [] if h.is_shared else data.get("sharedWith") or [], user_id)
+            err = _set_shares(h, [] if h.is_shared else data.get("sharedWith") or [], user_id) or _money_left_outside(h)
             if err:
                 db.session.rollback()
                 return res(err, [], 400)
@@ -306,10 +298,10 @@ def edit_head(head_id, data, user_id):
             if status not in ("Active", "Inactive"):
                 return res("status must be Active or Inactive", [], 400)
             if status == "Inactive" and h.status == "Active":
-                for (_, proj), b in project_balances([h.id]).items():
+                for (_, proj, bank), b in account_balances([h.id]).items():
                     if b["posted"] != 0 or b["reserved"] != 0:
                         return res(f"Head still holds {fmt_inr(b['posted'])} ({fmt_inr(b['reserved'])} reserved) "
-                                   f"in project {proj} — move it to another head first", [], 400)
+                                   f"in project {proj}{_in_bank(bank)} — move it to another head first", [], 400)
                 if any(p["lent"] != p["repaid"] for p in _loan_pairs(h.id).values()):
                     return res("Head still has an unpaid loan — repay it first", [], 400)
                 used = _percent_projects(h.id)
@@ -331,6 +323,31 @@ def edit_head(head_id, data, user_id):
 def _percent_projects(head_id):
     rows = db.session.query(FundHeadPercent.project_code).filter_by(head_id=head_id).distinct().all()
     return ", ".join(sorted(p for p, in rows))
+
+
+def _in_bank(bank_cash_id):
+    return f", {bank_label(db.session.get(BankCash, bank_cash_id))}" if bank_cash_id else ""
+
+
+def _money_left_outside(root):
+    """A head cannot stop being used in an account while it (or a sub-head) still has money there."""
+    allowed = root.bank_ids()
+    if allowed is None:
+        return None
+    heads = {x.id: x for x in [root] + _descendants(root)}
+    with db.session.no_autoflush:
+        for (hid, proj, bank), b in account_balances(list(heads)).items():
+            if bank and bank not in allowed and (b["posted"] != 0 or b["reserved"] != 0):
+                return (f"'{heads[hid].path()}' still has {fmt_inr(b['posted'])} ({fmt_inr(b['reserved'])} reserved) "
+                        f"in project {proj}{_in_bank(bank)} — bring it to zero before removing that account")
+        loan = next((t for t in FundHeadTransfer.query.filter(
+            FundHeadTransfer.transfer_type == "LOAN", FundHeadTransfer.workflow_status == "Approved",
+            db.or_(FundHeadTransfer.from_head_id.in_(list(heads)), FundHeadTransfer.to_head_id.in_(list(heads))))
+            if t.bank_cash_id and t.bank_cash_id not in allowed and loan_outstanding(
+                (t.from_head_id, t.project_code, t.bank_cash_id), (t.to_head_id, t.to_project_code, t.bank_cash_id)) > 0), None)
+    if loan:
+        return f"Loan {loan.transfer_no} is still unpaid{_in_bank(loan.bank_cash_id)} — repay it before removing that account"
+    return None
 
 
 def _descendants(h):
@@ -474,9 +491,11 @@ def get_head_statement(head_id, args):
         include_released = str(args.get("includeReleased", "false")).lower() in ("1", "true", "yes")
 
         project_code = (args.get("projectCode") or "").strip() or None
+        bank = BankCash.query.get(int(args["bankCashId"])) if args.get("bankCashId") else None
 
         E = FundHeadEntry
-        mine = [E.head_id == h.id] + ([E.project_code == project_code] if project_code else [])
+        mine = [E.head_id == h.id] + ([E.project_code == project_code] if project_code else []) \
+            + ([E.bank_cash_id == bank.id] if bank else [])
         opening = Decimal("0")
         if from_date:
             rows = db.session.query(E.direction, func.sum(E.amount)).filter(
@@ -501,16 +520,17 @@ def get_head_statement(head_id, args):
                 "id": e.id, "date": _fmt_date(e.entry_date), "sourceType": e.source_type,
                 "sourceLabel": SOURCE_LABELS.get(e.source_type, e.source_type), "sourceId": e.source_id,
                 "sourceNo": e.source_no, "projectCode": e.project_code, "state": e.state,
+                "bankCash": bank_label(e.bank_cash),
                 "isReversal": e.reverses_entry_id is not None, "isReversed": bool(e.is_reversed),
                 "in": _f(amt) if e.direction == "IN" else 0.0,
                 "out": _f(amt) if e.direction == "OUT" else 0.0,
                 "balance": _f(running), "remarks": e.remarks, "createdTs": created_ts(e.created_at),
             })
-        b = head_balances([h.id], project_code)[h.id]
+        b = head_balances([h.id], project_code, bank.id if bank else None)[h.id]
         return res("Fund head statement fetched", {
-            "projectCode": project_code,
+            "projectCode": project_code, "bankCashId": bank.id if bank else None, "bankCash": bank_label(bank),
             "head": {"id": h.id, "headName": h.head_name, "path": h.path(), "isShared": bool(h.is_shared),
-                     "bankCash": _bank_label(h.bank_cash), "status": h.status},
+                     "bankCash": bank_label(h.bank_cash), "status": h.status},
             "openingBalance": _f(opening), "closingBalance": _f(running),
             "current": _bal_json(b), "entries": entries,
         }, 200)
@@ -524,7 +544,8 @@ def get_head_statement(head_id, args):
 
 def _transfer_json(t):
     owed = None
-    src, dst = (t.from_head_id, t.project_code), (t.to_head_id, t.to_project_code)
+    src = (t.from_head_id, t.project_code, t.bank_cash_id)
+    dst = (t.to_head_id, t.to_project_code, t.bank_cash_id)
     if t.transfer_type == "LOAN":
         owed = _f(loan_outstanding(lender=src, borrower=dst))
     elif t.transfer_type == "REPAYMENT":
@@ -537,6 +558,7 @@ def _transfer_json(t):
         "transferType": t.transfer_type, "amount": _f(t.amount), "reason": t.reason,
         "fromHeadId": t.from_head_id, "fromHead": t.from_head.path() if t.from_head else None,
         "toHeadId": t.to_head_id, "toHead": t.to_head.path() if t.to_head else None,
+        "bankCashId": t.bank_cash_id, "bankCash": bank_label(t.bank_cash),
         "outstandingBetweenHeads": owed,
         "workflowStatus": t.workflow_status, "currentLevel": t.current_level, "locked": bool(t.locked),
         "createdBy": t.creator.username if t.creator else None,
@@ -546,6 +568,7 @@ def _transfer_json(t):
 
 def _apply_transfer_fields(t, data):
     """
+    bankCashId = the account whose money moves (needed when both heads are used in several accounts).
     projectCode = the project raising it. otherProjectCode (optional) = the other project:
     the lender of a LOAN, or who is paid back by a REPAYMENT. Default: the same project.
     """
@@ -572,6 +595,14 @@ def _apply_transfer_fields(t, data):
     # relationships may be stale after id changes
     t.from_head = FundHead.query.get(t.from_head_id) if t.from_head_id else None
     t.to_head = FundHead.query.get(t.to_head_id) if t.to_head_id else None
+    if t.from_head and t.to_head:
+        given = data.get("bankCashId")
+        if not given and t.bank_cash_id and t.from_head.usable_from(t.bank_cash_id) and t.to_head.usable_from(t.bank_cash_id):
+            given = t.bank_cash_id
+        a, b = t.from_head.bank_ids(), t.to_head.bank_ids()
+        if a is None or b is None or a & b:       # else problem_for says the heads belong to different accounts
+            t.bank_cash_id = account_for([t.from_head, t.to_head], given)
+        t.bank_cash = db.session.get(BankCash, t.bank_cash_id) if t.bank_cash_id else None
 
 
 def create_transfer(data, user_id):
@@ -824,7 +855,7 @@ def transfer_my_approval_status(transfer_id, user_id):
 # ══════════════════════════════════════════════════════════════════
 
 def _loan_pairs(head_id=None, project_code=None):
-    """{(lender, borrower): {"lent", "repaid"}}, lender / borrower = (head_id, project_code). Approved only."""
+    """{(lender, borrower): {"lent", "repaid"}}, lender / borrower = (head_id, project_code, bank_cash_id). Approved only."""
     T = FundHeadTransfer
     q = T.query.filter(T.workflow_status == "Approved", T.transfer_type.in_(("LOAN", "REPAYMENT")))
     if head_id:
@@ -833,7 +864,8 @@ def _loan_pairs(head_id=None, project_code=None):
         q = q.filter(db.or_(T.project_code == project_code, T.to_project_code == project_code))
     pairs = {}
     for t in q.all():
-        src, dst = (t.from_head_id, t.project_code), (t.to_head_id, t.to_project_code)
+        src = (t.from_head_id, t.project_code, t.bank_cash_id)
+        dst = (t.to_head_id, t.to_project_code, t.bank_cash_id)
         loan = t.transfer_type == "LOAN"
         p = pairs.setdefault((src, dst) if loan else (dst, src), {"lent": Decimal("0"), "repaid": Decimal("0")})
         p["lent" if loan else "repaid"] += money(t.amount)
@@ -846,6 +878,7 @@ def get_loans(args):
         pairs = _loan_pairs(int(args["headId"]) if args.get("headId") else None, args.get("projectCode") or None)
         heads = {h.id: h for h in FundHead.query.filter(
             FundHead.id.in_({side[0] for k in pairs for side in k} or {-1})).all()}
+        banks = {b.id: bank_label(b) for b in BankCash.query.filter(BankCash.id.in_({k[0][2] for k in pairs} - {None} or {-1}))}
         rows = []
         for (lender, borrower), p in pairs.items():
             out = p["lent"] - p["repaid"]
@@ -853,6 +886,7 @@ def get_loans(args):
                 continue
             rows.append({"lenderHeadId": lender[0], "lenderHead": heads[lender[0]].path() if lender[0] in heads else None,
                          "lenderProjectCode": lender[1],
+                         "bankCashId": lender[2], "bankCash": banks.get(lender[2]),
                          "borrowerHeadId": borrower[0],
                          "borrowerHead": heads[borrower[0]].path() if borrower[0] in heads else None,
                          "borrowerProjectCode": borrower[1], "isInterProject": lender[1] != borrower[1],
@@ -869,24 +903,24 @@ def get_breakdown(args):
     ?projectCode (blank = all projects)
 
       heads  tree order, depth for indenting; bankIds = accounts it can be used from (None = every one)
-      cells  own money of head × account × project. bankId None = put on a head that belongs to
-             no single account (shared with all): opening balances, loans, transfers
-      loans  still owed, with both sides; a loan sits on the account of its head, like its ledger entry
+      cells  own money of head × account × project (bankId None = old entries without an account)
+      loans  still owed, with both sides and the account it was made in
     """
     try:
         project = (args.get("projectCode") or "").strip() or None
         heads = {h.id: h for h in FundHead.query.all()}
         cells = [{"headId": hid, "bankId": bid, "projectCode": proj, "balance": _f(b["posted"]),
                   "reserved": _f(b["reserved"]), "available": _f(b["available"])}
-                 for (hid, bid, proj), b in account_balances(project).items() if b["posted"] or b["reserved"]]
+                 for (hid, proj, bid), b in account_balances(project_code=project).items() if b["posted"] or b["reserved"]]
 
+        labels = {b.id: bank_label(b) for b in BankCash.query.all()}
         loans = []
         for (lender, borrower), p in _loan_pairs(project_code=project).items():
             out = p["lent"] - p["repaid"]
             if out == 0:
                 continue
             side = lambda x: {"headId": x[0], "head": heads[x[0]].path(), "projectCode": x[1],
-                              "bankId": heads[x[0]].bank_cash_id, "bank": _bank_label(heads[x[0]].bank_cash)}
+                              "bankId": x[2], "bank": labels.get(x[2])}
             loans.append({"lender": side(lender), "borrower": side(borrower), "lent": _f(p["lent"]),
                           "repaid": _f(p["repaid"]), "outstanding": _f(out)})
         loans.sort(key=lambda r: -r["outstanding"])
@@ -901,7 +935,7 @@ def get_breakdown(args):
                 Project, Project.id == BankCashProject.project_id).filter(
                 Project.project_code == project, BankCash.status == "Active")}
         banks = BankCash.query.filter(BankCash.id.in_(bank_ids or {-1})).all()
-        banks.sort(key=lambda b: (b.type == "CASH", (_bank_label(b) or "").lower()))
+        banks.sort(key=lambda b: (b.type == "CASH", (bank_label(b) or "").lower()))
 
         # rows: active heads usable from those accounts, and any head with money or a loan, with their parents
         used = {c["headId"] for c in cells} | {r[s]["headId"] for r in loans for s in ("lender", "borrower")
@@ -928,7 +962,7 @@ def get_breakdown(args):
 
         return res("Fund head breakdown fetched", {
             "projectCode": project, "heads": rows, "cells": cells, "loans": loans,
-            "banks": [{"id": b.id, "label": _bank_label(b), "type": b.type} for b in banks],
+            "banks": [{"id": b.id, "label": bank_label(b), "type": b.type} for b in banks],
             "projects": sorted({c["projectCode"] for c in cells if c["projectCode"]}
                                | {r["lender"]["projectCode"] for r in loans}
                                | {r["borrower"]["projectCode"] for r in loans}) if not project else [project],
@@ -939,25 +973,31 @@ def get_breakdown(args):
 
 def get_lenders(args):
     """
-    Who could lend: heads with money that share an account with the borrowing head
-    (?projectCode&headId), the project's own heads first, then other projects.
+    Who could lend to a head: heads with money in the same account
+    (?projectCode&headId&bankCashId — without bankCashId every account the head is used in),
+    the project's own heads first, then other projects.
     """
     try:
         project_code = (args.get("projectCode") or "").strip()
         borrower = FundHead.query.get(int(args.get("headId") or 0))
         if not project_code or not borrower:
             return res("projectCode and headId required", [], 400)
-        accounts = borrower.bank_ids()
+        accounts = {int(args["bankCashId"])} if args.get("bankCashId") else borrower.bank_ids()
+        if args.get("bankCashId") and not borrower.usable_from(args["bankCashId"]):
+            return res("Lenders fetched", [], 200)
         heads = {}
         for h in FundHead.query.filter(FundHead.status == "Active").all():
             ids = h.bank_ids()
             if accounts is None or ids is None or (accounts & ids):
                 heads[h.id] = h
+        labels = {b.id: bank_label(b) for b in BankCash.query.all()}
         names = dict(db.session.query(Project.project_code, Project.project_name).all())
         rows = [{"projectCode": proj, "projectName": names.get(proj), "headId": hid, "path": heads[hid].path(),
-                 "available": _f(b["available"]), "isOwnProject": proj == project_code}
-                for (hid, proj), b in project_balances(list(heads)).items()
-                if b["available"] > 0 and proj and (hid, proj) != (borrower.id, project_code)]
+                 "available": _f(b["available"]), "isOwnProject": proj == project_code,
+                 "bankCashId": bank, "bankCash": labels.get(bank)}
+                for (hid, proj, bank), b in account_balances(list(heads)).items()
+                if b["available"] > 0 and proj and bank and (accounts is None or bank in accounts)
+                and heads[hid].usable_from(bank) and (hid, proj) != (borrower.id, project_code)]
         rows.sort(key=lambda r: (not r["isOwnProject"], r["projectCode"], -r["available"]))
         return res("Lenders fetched", rows, 200)
     except Exception as e:
@@ -1079,6 +1119,7 @@ def _adjustment_json(a):
     return {
         "id": a.id, "adjustmentNo": a.adjustment_no, "adjustmentDate": _fmt_date(a.adjustment_date),
         "headId": a.head_id, "head": a.head.path() if a.head else None, "projectCode": a.project_code,
+        "bankCashId": a.bank_cash_id, "bankCash": bank_label(a.bank_cash),
         "direction": a.direction, "amount": _f(a.amount), "reason": a.reason, "isOpening": bool(a.is_opening),
         "status": a.status, "reversalReason": a.reversal_reason, "reversedAt": _fmt_date(a.reversed_at),
         "createdBy": a.creator.username if a.creator else None, "createdTs": created_ts(a.created_at),
@@ -1090,6 +1131,7 @@ def create_adjustment(data, user_id):
     { projectCode, headId, direction IN|OUT, amount, reason }  — or
     { projectCode, headId, setAvailable, reason }  sets the head's available
     money to that figure (the difference is posted as IN or OUT).
+    bankCashId = the account; needed when the head is used in several accounts.
     """
     try:
         project_code = (data.get("projectCode") or "").strip()
@@ -1103,15 +1145,16 @@ def create_adjustment(data, user_id):
             return res("Fund head not found", [], 404)
         if head.status != "Active":
             return res(f"Fund head '{head.path()}' is inactive", [], 400)
+        bank_id = account_for([head], data.get("bankCashId"))
 
         if data.get("setAvailable") not in (None, ""):
             target = money(data.get("setAvailable"))
             if target < 0:
                 return res("Available balance cannot be negative", [], 400)
-            now = head_balances([head.id], project_code)[head.id]["available"]
+            now = head_balances([head.id], project_code, bank_id)[head.id]["available"]
             diff = target - now
             if diff == 0:
-                return res(f"'{head.path()}' already has {fmt_inr(target)} available in this project — nothing to adjust", [], 400)
+                return res(f"'{head.path()}' already has {fmt_inr(target)} available here — nothing to adjust", [], 400)
             direction, amount = ("IN", diff) if diff > 0 else ("OUT", -diff)
         else:
             direction = (data.get("direction") or "").upper()
@@ -1123,7 +1166,8 @@ def create_adjustment(data, user_id):
 
         a = FundHeadAdjustment(adjustment_no=_next_adjustment_no(),
                                adjustment_date=_parse_date(data.get("adjustmentDate")) or date.today(),
-                               head_id=head.id, project_code=project_code, direction=direction, amount=amount,
+                               head_id=head.id, project_code=project_code, bank_cash_id=bank_id,
+                               direction=direction, amount=amount,
                                reason=reason, status="Active", created_by=user_id, updated_by=user_id)
         a.head = head
         problem = problem_for(a)
@@ -1146,8 +1190,7 @@ def list_adjustments(args):
         if args.get("headId"):
             q = q.filter(FundHeadAdjustment.head_id == int(args["headId"]))
         if args.get("bankCashId"):
-            bid = int(args["bankCashId"])
-            q = q.filter(FundHeadAdjustment.head_id.in_(_head_ids_usable_from(bid) or [0]))
+            q = q.filter(FundHeadAdjustment.bank_cash_id == int(args["bankCashId"]))
         if args.get("projectCode"):
             q = q.filter(FundHeadAdjustment.project_code == args["projectCode"])
         if args.get("status"):

@@ -16,17 +16,19 @@ Fund Heads — how the money in each Bank / Cash account is earmarked.
   FundHeadTransfer  Loan / Repayment / Transfer of balance between two heads,
                     with the usual level-wise (L1/L2…) approval.
 
-The head list is common, but the MONEY is per project: every entry carries a
-project_code and each project has its own balance in every head. A project can
-only spend its own balance; when a head is short it can borrow from another
-head or from another PROJECT (FundHeadTransfer with two projects).
+The head list is common, but the MONEY is per project AND per bank / cash
+account: every entry carries a project_code and a bank_cash_id, and a head
+shared by several accounts has a separate balance in each of them. A payment
+only spends its own project's money of the account it is paid from; when that
+is short the project can borrow from another head or from another PROJECT
+(FundHeadTransfer with two projects), always inside one account.
 
   FundHeadPercent   how a project divides the receipts of one bank / cash
                     account into heads (default split; editable per receipt).
   Loans come first: a receipt repays the project's open loans before anything
   is divided (automatic, already-approved REPAYMENT transfers — loans.py).
 
-Balance of a head (its own money, children not included), per project:
+Balance of a head (its own money, children not included), per project and account:
     posted    = POSTED IN − POSTED OUT
     reserved  = RESERVED OUT
     available = posted − reserved
@@ -143,6 +145,8 @@ class FundHeadEntry(db.Model):
         db.Index("ix_fund_entry_head_project", "head_id", "project_code"),
     )
 
+    bank_cash = db.relationship("BankCash", foreign_keys=[bank_cash_id])
+
 
 class FundHeadTransfer(db.Model):
     __tablename__ = "fund_head_transfers"
@@ -164,6 +168,8 @@ class FundHeadTransfer(db.Model):
     transfer_type = db.Column(db.String(12), nullable=False, default="LOAN")
     from_head_id  = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False)
     to_head_id    = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False)
+    # the account whose money moves (both sides: money changes account with a Contra Entry only)
+    bank_cash_id  = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)
     amount        = db.Column(db.Numeric(14, 2), nullable=False)
     reason        = db.Column(db.Text, nullable=True)
 
@@ -186,6 +192,7 @@ class FundHeadTransfer(db.Model):
 
     from_head = db.relationship("FundHead", foreign_keys=[from_head_id])
     to_head   = db.relationship("FundHead", foreign_keys=[to_head_id])
+    bank_cash = db.relationship("BankCash", foreign_keys=[bank_cash_id])
     creator   = db.relationship("User", foreign_keys=[created_by])
 
     __table_args__ = (
@@ -220,6 +227,7 @@ class FundHeadAdjustment(db.Model):
     adjustment_date = db.Column(db.Date, nullable=False)
     head_id         = db.Column(db.Integer, db.ForeignKey("fund_heads.id"), nullable=False, index=True)
     project_code    = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
+    bank_cash_id    = db.Column(db.Integer, db.ForeignKey("bank_cash.id"), nullable=True)   # account it belongs to
     direction       = db.Column(db.String(3), nullable=False)          # IN / OUT
     amount          = db.Column(db.Numeric(14, 2), nullable=False)
     reason          = db.Column(db.Text, nullable=False)
@@ -236,6 +244,7 @@ class FundHeadAdjustment(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     head    = db.relationship("FundHead", foreign_keys=[head_id])
+    bank_cash = db.relationship("BankCash", foreign_keys=[bank_cash_id])
     creator = db.relationship("User", foreign_keys=[created_by])
 
     __table_args__ = (
