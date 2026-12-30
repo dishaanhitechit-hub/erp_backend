@@ -19,7 +19,8 @@ def _body():
 @fund_head_bp.route("/tree", methods=["GET"])
 @login_required
 def api_tree():
-    """?projectCode= (that project's balances; none = all projects)&bankCashId= (that account's money; none = all accounts)&includeShared=true&includeInactive=false&amount= (amount → canUse per head)."""
+    """?projectCode= (that project's balances; none = all projects)&bankCashId= (that account's money; none = all accounts)&includeShared=true&includeInactive=false&amount= (amount → canUse per head)
+    &sourceType=sale_receipt|bill_payment&sourceId= (saved document → `before` = available without it)."""
     return S.get_head_tree(request.args.to_dict())
 
 

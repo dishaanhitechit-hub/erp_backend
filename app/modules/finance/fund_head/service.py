@@ -101,8 +101,30 @@ def _order_key(h):
     return (h.sort_order or 0, h.head_name.lower(), h.id)
 
 
-def build_tree(heads, amount=None, project_code=None, bank_cash_id=None):
+def _own_effect(source_type, source_id, project_code, bank_cash_id):
+    """
+    {head_id: what this saved receipt / payment itself added to (+) or took from (-) the head's available money}.
+    The part of a receipt that repaid a loan is left out: it moved on to the lender at once.
+    """
+    if source_type not in ("sale_receipt", "bill_payment") or not source_id:
+        return {}
+    source_id, out = int(source_id), {}
+    for (hid, *_), b in account_balances(only=(source_type, source_id), project_code=project_code,
+                                         bank_cash_id=bank_cash_id).items():
+        out[hid] = out.get(hid, Decimal("0")) + b["available"]
+    if source_type == "sale_receipt" and out:
+        from app.models.saleReceipt import SaleReceiptMaster
+        receipt = db.session.get(SaleReceiptMaster, source_id)
+        for a in (receipt.fund_splits if receipt else []):
+            if a.is_loan_repayment and a.head_id in out:
+                out[a.head_id] -= money(a.amount)
+    return out
+
+
+def build_tree(heads, amount=None, project_code=None, bank_cash_id=None, own_effect=None):
+    """`own_effect` (see _own_effect): the document being looked at, so `before` = available without it."""
     bal = head_balances([h.id for h in heads], project_code, bank_cash_id)
+    own_effect = own_effect or {}
     by_parent = {}
     ids = {h.id for h in heads}
     for h in heads:
@@ -112,6 +134,7 @@ def build_tree(heads, amount=None, project_code=None, bank_cash_id=None):
     def node(h):
         kids = [node(c) for c in sorted(by_parent.get(h.id, []), key=_order_key)]
         own = bal[h.id]
+        before = own["available"] - own_effect.get(h.id, Decimal("0"))
         total = {k: own[k] for k in own}
         for k in kids:
             for key, val in (("in", "in"), ("out", "out"), ("posted", "balance"),
@@ -133,12 +156,13 @@ def build_tree(heads, amount=None, project_code=None, bank_cash_id=None):
             "status": h.status,
             "remarks": h.remarks,
             "own": _bal_json(own),
+            "before": _f(before),
             "total": _bal_json(total),
             "children": kids,
         }
         if need is not None:
             # a payment can only use the head's OWN available money, in this account
-            n["canUse"] = h.status == "Active" and own["available"] >= need
+            n["canUse"] = h.status == "Active" and before >= need
         return n
 
     return [node(h) for h in sorted(by_parent.get(None, []), key=_order_key)]
@@ -153,10 +177,12 @@ def get_head_tree(args):
             return res("Bank / cash account not found", [], 404)
         heads = _heads_for(bank_cash_id, include_shared, include_inactive)
         project_code = (args.get("projectCode") or "").strip() or None
-        tree = build_tree(heads, args.get("amount"), project_code, bank_cash_id)
+        effect = _own_effect(args.get("sourceType"), args.get("sourceId"), project_code, bank_cash_id)
+        tree = build_tree(heads, args.get("amount"), project_code, bank_cash_id, effect)
         grand = {"balance": sum(n["total"]["balance"] for n in tree),
                  "reserved": sum(n["total"]["reserved"] for n in tree),
                  "available": sum(n["total"]["available"] for n in tree)}
+        grand["before"] = _f(money(grand["available"]) - sum((effect.get(h.id, Decimal("0")) for h in heads), Decimal("0")))
         return res("Fund heads fetched", {"tree": tree, "totals": grand, "projectCode": project_code,
                                           "amount": float(args["amount"]) if args.get("amount") else None}, 200)
     except Exception as e:
