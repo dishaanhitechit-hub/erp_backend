@@ -1227,6 +1227,115 @@ def get_billing_list(data):
 
 
 # ══════════════════════════════════════════════════════════════════
+# 3b. MONTH-WISE DASHBOARD (Sale Claim Bill page)
+# ══════════════════════════════════════════════════════════════════
+
+def _can_view_claims(project_code, user):
+    """Same right as the Sale Claim Bill page: view, edit or approver in this project."""
+    user = user or {}
+    if user.get("role") in ("admin", "super_admin"):
+        return True
+    from app.models.project import Project
+    from app.modules.setting.permission_service import get_user_permissions
+    project = Project.query.filter_by(project_code=project_code).first()
+    if not project:
+        return False
+    perms = get_user_permissions(project.id, user.get("id")) or {}
+    return any(perms.get(f"sale_claim_bill.{a}") for a in ("VIEW", "EDIT", "APPROVER"))
+
+
+def get_monthly_summary(data, user):
+    """
+    One row per month, first bill → this month (a month with no bill is kept,
+    so its running total carries forward). Amounts before GST.
+      saleClaim    Approved claim bills dated in the month. The page calls this
+                   "Work Done" (user's wording); the P&L's "Work Done" is certified.
+      certified    Approved certified bills dated in the month
+      uncertified  saleClaim − certified. Minus in a month that certifies more
+                   than it claims (an older claim got certified).
+    Draft / pending / reback bills are only reported under `waiting`;
+    rejected and cancelled ones nowhere.
+    """
+    try:
+        project_code = (data.get("projectCode") or "").strip()
+        if not project_code:
+            return res("projectCode required", [], 400)
+        if not _can_view_claims(project_code, user):
+            return res(f"You do not have Sale Claim Bill access in project {project_code}", [], 403)
+
+        keys = {"sale_claim_bill": "saleClaim", "sale_certified_bill": "certified"}
+        rows = (
+            db.session.query(
+                BillingMaster.id, BillingMaster.mode, BillingMaster.billing_no,
+                BillingMaster.erp_no, BillingMaster.billing_date,
+                BillingMaster.og_sale_order_erp_no, BillingMaster.this_bill_claim,
+                BillingMaster.workflow_status,
+            )
+            .filter(
+                BillingMaster.project_code == project_code,
+                BillingMaster.mode.in_(list(keys)),
+                BillingMaster.workflow_status.notin_(_INACTIVE_BILL),
+            )
+            .order_by(BillingMaster.billing_date, BillingMaster.id)
+            .all()
+        )
+
+        zero = Decimal("0")
+        months = {}                                       # (year, month) → figures
+        waiting = {k: {"count": 0, "amount": zero} for k in keys.values()}
+        for r in rows:
+            key, amount = keys[r.mode], Decimal(str(r.this_bill_claim or 0))
+            if r.workflow_status != "Approved":
+                waiting[key]["count"] += 1
+                waiting[key]["amount"] += amount
+                continue
+            m = months.setdefault((r.billing_date.year, r.billing_date.month),
+                                  {"saleClaim": zero, "certified": zero, "bills": []})
+            m[key] += amount
+            m["bills"].append({
+                "id": r.id, "type": key, "billNo": r.billing_no, "erpNo": r.erp_no,
+                "date": _fmt_date(r.billing_date), "orderNo": r.og_sale_order_erp_no,
+                "amount": float(amount),
+            })
+
+        order = sorted(months)
+        if order:
+            now = datetime.now()
+            first = order[0][0] * 12 + order[0][1] - 1
+            last = max(order[-1][0] * 12 + order[-1][1] - 1, now.year * 12 + now.month - 1)
+            if last - first < 240:         # a mistyped year must not make thousands of empty rows
+                order = [(n // 12, n % 12 + 1) for n in range(first, last + 1)]
+
+        out, claim, cert = [], zero, zero
+        for ym in order:
+            m = months.get(ym) or {"saleClaim": zero, "certified": zero, "bills": []}
+            claim += m["saleClaim"]
+            cert += m["certified"]
+            out.append({
+                "month": f"{ym[0]:04d}-{ym[1]:02d}",
+                "certified": float(m["certified"]),
+                "saleClaim": float(m["saleClaim"]),
+                "uncertified": float(m["saleClaim"] - m["certified"]),
+                "cumCertified": float(cert),
+                "cumSaleClaim": float(claim),
+                "cumUncertified": float(claim - cert),
+                "bills": m["bills"],
+            })
+
+        return res("Month-wise sale claim fetched", {
+            "projectCode": project_code,
+            "months": out,
+            "totals": {"certified": float(cert), "saleClaim": float(claim),
+                       "uncertified": float(claim - cert)},
+            "waiting": {k: {"count": w["count"], "amount": float(w["amount"])}
+                        for k, w in waiting.items()},
+        }, 200)
+
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
 # 4. DETAILS
 # ══════════════════════════════════════════════════════════════════
 

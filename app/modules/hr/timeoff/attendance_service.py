@@ -28,6 +28,7 @@ from .leave_service import _approvers_for, comp_off_type_id
 
 PAGE = "hr_attendance"
 LINK = "/hr-management/admin/attendance"
+WORKED = ("Present", "Half Day")
 RULE_KEY = {"Sunday": "sunday", "National": "national", "Holiday": "holiday"}
 
 
@@ -97,11 +98,12 @@ def _apply_hours(a, settings):
     on_time, leave = timing.mark(a, settings)
     a.work_hours = _hours(a)
     att = settings["attendance"]
-    if a.work_hours is not None and a.status in (None, "Present", "Half Day"):
+    # the hours decide the status only for a day the employee marked; what HR chose stays
+    if a.work_hours is not None and a.source != "HR" and a.status in (None, "Present", "Half Day"):
         # in and out on time (within the allowed minutes) is a full day, even when it is a few minutes short
         a.status = "Present" if on_time or a.work_hours >= float(att["full_day_hours"]) else "Half Day"
-        # too short for half a day; never over HR's own entry, and not when the rest of the day is on leave
-        if (a.lunch_minutes is not None and a.day_type == "Working" and a.source != "HR" and not leave
+        # too short for half a day; not when the rest of the day is on leave
+        if (a.lunch_minutes is not None and a.day_type == "Working" and not leave
                 and a.work_hours < float(att["half_day_hours"])):
             a.status = "Absent"
     if a.day_type == "Working" or a.work_hours is None or a.comp_off_status in ("Approved", "Rejected"):
@@ -171,6 +173,10 @@ def _day_code(a, dt, lv, today):
             return "A"
         if a.status == "On Leave":
             return lv or "L"
+        if a.status == "Week Off":
+            return "WO"
+        if a.status == "Holiday":
+            return "H"
     # a weekly off / holiday inside a leave is not a leave day (leave_days() skips it too)
     if dt == "Sunday":
         return "WO"
@@ -394,7 +400,7 @@ def register(args):
             code = _day_code(a, x["day_type"], lv, today)
             if not code and x["day_type"] == "Working" and track <= dd < today and (not e.date_of_joining or dd >= e.date_of_joining):
                 code = "A"
-            if a and x["day_type"] != "Working" and a.check_in_at:
+            if a and x["day_type"] != "Working" and a.check_in_at and a.status in WORKED:
                 code = "OT"
                 tot["OT"] += 1
             elif code in tot:
@@ -404,7 +410,7 @@ def register(args):
             if a:
                 tot["late"] += bool(a.late_minutes)
                 tot["early"] += bool(a.early_minutes)
-            cells[x["date"]] = {"code": code, "id": a.id if a else None,
+            cells[x["date"]] = {"code": code, "id": a.id if a else None, "status": a.status if a else None,
                                 "in": a.check_in_at.strftime("%H:%M") if a and a.check_in_at else None,
                                 "out": a.check_out_at.strftime("%H:%M") if a and a.check_out_at else None,
                                 "hours": float(a.work_hours) if a and a.work_hours is not None else None,
@@ -472,7 +478,7 @@ def save_record(data):
     if not a:
         a = HrAttendance(employee_id=emp.id, att_date=d)
         db.session.add(a)
-    if a.comp_off_status == "Approved" and (cin != a.check_in_at or cout != a.check_out_at):
+    if a.comp_off_status == "Approved" and (cin != a.check_in_at or cout != a.check_out_at or status not in WORKED):
         return res("Comp-off for this day is already credited. Reverse it from the Leave balance first.", [], 409)
     a.day_type = day_type(d, s)
     a.status, a.check_in_at, a.check_out_at = status, cin, cout
@@ -480,8 +486,14 @@ def save_record(data):
     if a.site_warning == "Open":
         _settle(a, remarks)                      # HR looked at the day and wrote why
     db.session.flush()
-    timing.clear(a)
-    credit = _apply_hours(a, s) if status in ("Present", "Half Day") else None
+    if a.comp_off_status == "Pending":           # claimed again below when the day still counts as worked
+        a.comp_off_status, a.comp_off_days = None, None
+    credit = None
+    if status in WORKED:
+        credit = _apply_hours(a, s)
+    else:
+        timing.mark(a, s)                        # takes the lunch off; a day not worked is neither late nor early
+        a.work_hours, a.late_minutes, a.early_minutes = _hours(a), None, None
     db.session.commit()
     if credit and a.comp_off_status == "Pending":
         _ask_comp_off(a)

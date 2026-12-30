@@ -6,6 +6,7 @@ from app.modules.project_mgmt.custom_billing.billing.service import (
     get_cert_bills_for_claim_bill,
     create_billing,
     get_billing_list,
+    get_monthly_summary,
     get_billing_details,
     edit_billing,
     submit_billing,
@@ -80,6 +81,14 @@ def api_create_billing():
 @login_required
 def api_billing_list():
     return get_billing_list(request.args.to_dict())
+
+
+# ── 3b. MONTH-WISE DASHBOARD ─────────────────────────────────────
+@billing_bp.route("/monthly-summary", methods=["GET"])
+@login_required
+def api_billing_monthly_summary():
+    return get_monthly_summary(request.args.to_dict(),
+                               g.current_user if hasattr(g, "current_user") else {})
 
 
 # ── 4. DETAILS ───────────────────────────────────────────────────
