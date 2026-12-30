@@ -33,7 +33,6 @@ _REQUIRED_CCS = {
     "DCLR": "Docket clearing (petty cash awaiting reimbursement)",
     "DSCR": "Discount received", "DSCA": "Discount allowed",
     "ROFE": "Round-off expense", "ROFI": "Round-off income",
-    "CASD": "Customer (journal) — sundry debtors",
 }
 # Balance-sheet natured accounts that must NOT be P&L-linked
 _CONTRACT_ASSET_CCS = ("UWIP", "SAMD", "SNBQ", "SUSW", "SFWN")
@@ -370,10 +369,9 @@ def get_posting_audit(params):
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
                if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]
-    core_missing = [m for m in missing if m["cc"] != "CASD"]   # CASD: only journal 'Customer' lines
     checks.append(_check("required_ccs", "System accounts used by the posting rules exist",
-                         "error" if core_missing else ("warn" if missing else "ok"), len(missing), missing,
-                         "A journal line of type 'Customer' cannot post until CASD exists."))
+                         "error" if missing else "ok", len(missing), missing,
+                         "Create these in CC Code master: documents that need them cannot be approved."))
 
     cost_on_bs = _rows(f"""
         SELECT c.cc_code, c.cc_name, g.group_name, a.source_type,

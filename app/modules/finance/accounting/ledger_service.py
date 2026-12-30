@@ -2133,8 +2133,9 @@ def get_project_summary(params):
     ).group_by("is_debtor", AccountingLedgerLine.dr_cr)
 
     for is_debtor, dr_cr, total in vq.all():
-        prefix = "debtor" if is_debtor else "creditor"
-        summary[f"{prefix}_{dr_cr}"] = float(total or 0)
+        # an empty flag comes as a row of its own (see get_group_ledger): add up
+        key = f"{'debtor' if is_debtor else 'creditor'}_{dr_cr}"
+        summary[key] = round(summary.get(key, 0) + float(total or 0), 2)
 
     return {
         "message": "OK",
@@ -2254,10 +2255,13 @@ def get_group_ledger(params):
     ).filter(AccountingLedgerLine.account_type == "Vendor", _not_cancelled(), *date_filters
     ).group_by("is_debtor")
 
+    # Postgres groups by the column itself, so vendors with the flag empty and
+    # vendors with it off come as two rows: both are creditors, add them up
     vendor_rows = {}  # "creditor"/"debtor" -> {dr, cr}
     for is_debtor, dr, cr in vendor_q.all():
-        key = "debtor" if is_debtor else "creditor"
-        vendor_rows[key] = {"dr": _d(dr), "cr": _d(cr)}
+        t = vendor_rows.setdefault("debtor" if is_debtor else "creditor", {"dr": Decimal("0"), "cr": Decimal("0")})
+        t["dr"] += _d(dr)
+        t["cr"] += _d(cr)
 
     # --- Build result rows ---
     rows = []
