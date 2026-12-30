@@ -148,3 +148,18 @@ class SaleBillGst(db.Model):
     is_selected = db.Column(db.Boolean,        default=False)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class Gstr1Entry(db.Model):
+    """A sale invoice picked for the GSTR-1 of a month. One invoice goes in one month only."""
+
+    __tablename__ = "gstr1_entries"
+
+    id           = db.Column(db.Integer, primary_key=True)
+    sale_bill_id = db.Column(db.Integer, db.ForeignKey("sale_bill_master.id", ondelete="CASCADE"),
+                             nullable=False, unique=True)
+    month        = db.Column(db.String(7), nullable=False, index=True)   # "YYYY-MM"
+    added_by     = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    added_at     = db.Column(db.DateTime, default=datetime.utcnow)
+
+    sale_bill = db.relationship("SaleBillMaster", backref=db.backref("gstr1_entry", uselist=False, passive_deletes=True))

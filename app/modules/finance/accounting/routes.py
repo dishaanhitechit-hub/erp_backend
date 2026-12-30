@@ -19,6 +19,9 @@ from .ledger_service import (
     get_outstanding_receivables,
     get_gst_summary,
     get_gst_reconciliation,
+    get_gstr1,
+    add_to_gstr1,
+    remove_from_gstr1,
     get_project_summary,
     get_group_ledger,
     list_financial_years,
@@ -150,6 +153,26 @@ def gst_summary():
 @jwt_required()
 def gst_reconciliation():
     return get_gst_reconciliation(request.args)
+
+
+# ── GSTR-1 ────────────────────────────────────────────────────────────────
+
+@accounting_bp.route("/gstr1", methods=["GET"])
+@login_required
+def gstr1():
+    return get_gstr1(request.args, int(get_jwt_identity()))
+
+
+@accounting_bp.route("/gstr1/add", methods=["POST"])
+@login_required
+def gstr1_add():
+    return add_to_gstr1(request.get_json(silent=True) or {}, int(get_jwt_identity()))
+
+
+@accounting_bp.route("/gstr1/remove", methods=["POST"])
+@login_required
+def gstr1_remove():
+    return remove_from_gstr1(request.get_json(silent=True) or {}, int(get_jwt_identity()))
 
 
 # ── Project Financial Summary ─────────────────────────────────────────────

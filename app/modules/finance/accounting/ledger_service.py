@@ -9,6 +9,8 @@ from datetime import datetime, date as date_type
 from decimal import Decimal
 
 from sqlalchemy import func, case, and_, or_, literal_column
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.models.accounting import AccountingLedger, AccountingLedgerLine, FinancialYear
@@ -16,6 +18,8 @@ from app.models.cc_code import CCCode
 from app.models.category_group import GroupMaster, SubGroupMaster
 from app.models.vendor import Vendor
 from app.models.bankCash import BankCash
+from app.models.ogSaleOrder import OgSaleOrderMaster
+from app.models.saleBill import Gstr1Entry, SaleBillMaster, SaleBillSource
 from .perpetual_inventory_config import SIH_CC_CODE as SIH_CC
 
 
@@ -2378,3 +2382,180 @@ def set_financial_year_lock(fy_id, data):
     db.session.commit()
     return {"message": f"Financial Year {fy.fy_code} {'locked' if fy.is_locked else 'unlocked'}",
             "data": {"id": fy.id, "isLocked": fy.is_locked}}, 200
+
+
+# ── GSTR-1 ─────────────────────────────────────────────────────────────────
+# Approved sale invoices that carry GST are picked into the return of a month.
+# An invoice picked once is in that month only and is not offered again.
+
+GSTR1_PAGE = "gstr_1"
+_GSTR1_SUMS = ("totalInvoice", "taxableValue", "igst", "cgst", "sgst", "totalGst")
+
+
+def _gstr1_projects(user_id, action):
+    """Project codes where the user holds the page right; None = every project (admins)."""
+    from app.middleware.role_middleware import role_of
+    from app.models.project import Project
+    from app.models.project_role import ProjectUserRole
+    from app.modules.setting.permission_service import get_user_permissions
+
+    if role_of(user_id) in ("admin", "super_admin"):
+        return None
+    wanted = ("EDIT",) if action == "EDIT" else ("VIEW", "EDIT")
+    mine = (db.session.query(Project.id, Project.project_code)
+            .join(ProjectUserRole, ProjectUserRole.project_id == Project.id)
+            .filter(ProjectUserRole.user_id == user_id).distinct().all())
+    out = set()
+    for pid, code in mine:
+        perms = get_user_permissions(pid, user_id) or {}
+        if any(perms.get(f"{GSTR1_PAGE}.{a}") for a in wanted):
+            out.add(code)
+    return out
+
+
+def _month_end(month):
+    """Last day of 'YYYY-MM', or None when it is not a month."""
+    import calendar
+    try:
+        first = datetime.strptime(str(month or ""), "%Y-%m").date()
+    except ValueError:
+        return None
+    if first.strftime("%Y-%m") != month:
+        return None
+    return first.replace(day=calendar.monthrange(first.year, first.month)[1])
+
+
+def _gstr1_eligible():
+    """SQL filters: an approved tax invoice (not a proforma) with GST."""
+    return (
+        SaleBillMaster.workflow_status == "Approved",
+        func.coalesce(SaleBillMaster.status, "Active") == "Active",
+        ~SaleBillMaster.mode.ilike("%proforma%"),
+        SaleBillMaster.gst_amount > 0,
+    )
+
+
+def _gstr1_row(bill, include):
+    orders = [bill.og_so] + [s.og_so for s in bill.sources]
+    debtor = next((o.debtor for o in orders if o and o.debtor), None)
+    gstin = ((debtor.gstin if debtor else None) or "").strip()
+    tax = {"IGST": Decimal("0"), "CGST": Decimal("0"), "SGST": Decimal("0")}
+    for line in bill.gst_lines:
+        if line.is_selected and line.gst_type in tax:
+            tax[line.gst_type] += _d(line.gst_amount)
+    return {
+        "id": bill.id,
+        "siteCode": bill.project_code,
+        "buyerGstin": "" if gstin.upper() in ("NA", "N/A", "NIL", "NONE", "-") else gstin,
+        "buyerName": (debtor.ledger_name if debtor else None) or (bill.project.client_name if bill.project else "") or "",
+        "invoiceDate": _fmt_date(bill.invoice_date),
+        "invoiceNo": bill.sale_bill_no,
+        "gstType": " + ".join(k for k, v in tax.items() if v),
+        "totalInvoice": float(bill.total_invoice_amount or 0),
+        "taxableValue": float(bill.basic_amount or 0),
+        "igst": float(tax["IGST"]),
+        "cgst": float(tax["CGST"]),
+        "sgst": float(tax["SGST"]),
+        "totalGst": float(bill.gst_amount or 0),
+        # picked earlier, then rebacked / cancelled: shown, but left out of the total
+        "counted": include,
+        "workflowStatus": bill.workflow_status,
+    }
+
+
+def _gstr1_totals(rows):
+    return {k: float(sum((_d(r[k]) for r in rows if r["counted"]), Decimal("0"))) for k in _GSTR1_SUMS}
+
+
+def get_gstr1(params, user_id):
+    """?month=YYYY-MM&project_code= -> invoices in that month's return, and those still to be picked."""
+    month = params.get("month")
+    end = _month_end(month)
+    if not end:
+        return {"message": "month is required as YYYY-MM", "data": []}, 400
+    allowed = _gstr1_projects(user_id, "VIEW")
+    if allowed is not None and not allowed:
+        return {"message": "You do not have access to GSTR-1", "data": []}, 403
+    editable = _gstr1_projects(user_id, "EDIT")
+
+    q = SaleBillMaster.query.options(
+        selectinload(SaleBillMaster.gst_lines),
+        selectinload(SaleBillMaster.project),
+        selectinload(SaleBillMaster.og_so).selectinload(OgSaleOrderMaster.debtor),
+        selectinload(SaleBillMaster.sources).selectinload(SaleBillSource.og_so).selectinload(OgSaleOrderMaster.debtor),
+    )
+    if allowed is not None:
+        q = q.filter(SaleBillMaster.project_code.in_(allowed))
+    if params.get("project_code"):
+        q = q.filter(SaleBillMaster.project_code == params.get("project_code"))
+    q = q.order_by(SaleBillMaster.invoice_date, SaleBillMaster.sale_bill_no)
+
+    picked = q.join(Gstr1Entry, Gstr1Entry.sale_bill_id == SaleBillMaster.id).filter(Gstr1Entry.month == month).all()
+    good = {i for (i,) in db.session.query(SaleBillMaster.id)
+            .filter(SaleBillMaster.id.in_([b.id for b in picked]), *_gstr1_eligible())} if picked else set()
+    pending = (q.outerjoin(Gstr1Entry, Gstr1Entry.sale_bill_id == SaleBillMaster.id)
+               .filter(Gstr1Entry.id.is_(None), SaleBillMaster.invoice_date <= end, *_gstr1_eligible()).all())
+
+    rows = [_gstr1_row(b, b.id in good) for b in picked]
+    waiting = [_gstr1_row(b, True) for b in pending]
+    for r in rows + waiting:
+        r["canEdit"] = editable is None or r["siteCode"] in editable
+    return {"message": "OK", "data": {
+        "month": month, "rows": rows, "totals": _gstr1_totals(rows), "pending": waiting,
+    }}, 200
+
+
+def _gstr1_ids(data):
+    ids = data.get("saleBillIds")
+    if not isinstance(ids, list) or not ids or not all(type(i) is int for i in ids):
+        return None
+    return sorted(set(ids))
+
+
+def _gstr1_may_edit(bills, user_id):
+    editable = _gstr1_projects(user_id, "EDIT")
+    return editable is None or all(b.project_code in editable for b in bills)
+
+
+def add_to_gstr1(data, user_id):
+    """{month, saleBillIds: []} -> all of them go in the month's return, or none."""
+    month, ids = data.get("month"), _gstr1_ids(data)
+    end = _month_end(month)
+    if not end or not ids:
+        return {"message": "month and saleBillIds are required", "data": []}, 400
+    bills = SaleBillMaster.query.filter(SaleBillMaster.id.in_(ids)).all()
+    if not _gstr1_may_edit(bills, user_id):
+        return {"message": "You need GSTR-1 edit permission in the site of every selected invoice", "data": []}, 403
+
+    ready = {i for (i,) in db.session.query(SaleBillMaster.id)
+             .filter(SaleBillMaster.id.in_(ids), SaleBillMaster.invoice_date <= end, *_gstr1_eligible())}
+    if len(ready) != len(ids):
+        bad = [b.sale_bill_no for b in bills if b.id not in ready]
+        return {"message": "Only approved GST invoices dated up to the end of the month can be added"
+                           + (f": check {', '.join(bad)}" if bad else ""), "data": []}, 400
+    taken = "Some of these invoices are already in a GSTR-1 month. Refresh the page."
+    if Gstr1Entry.query.filter(Gstr1Entry.sale_bill_id.in_(ids)).first():
+        return {"message": taken, "data": []}, 409
+    try:
+        db.session.add_all([Gstr1Entry(sale_bill_id=i, month=month, added_by=user_id) for i in ids])
+        db.session.commit()
+    except IntegrityError:      # someone else picked one at the same moment
+        db.session.rollback()
+        return {"message": taken, "data": []}, 409
+    return {"message": f"{len(ids)} invoice{'s' if len(ids) > 1 else ''} added to GSTR-1", "data": []}, 200
+
+
+def remove_from_gstr1(data, user_id):
+    """{month, saleBillIds: []} -> back to the list of invoices to pick."""
+    month, ids = data.get("month"), _gstr1_ids(data)
+    if not _month_end(month) or not ids:
+        return {"message": "month and saleBillIds are required", "data": []}, 400
+    entries = Gstr1Entry.query.filter(Gstr1Entry.month == month, Gstr1Entry.sale_bill_id.in_(ids)).all()
+    if not entries:
+        return {"message": "These invoices are not in this month", "data": []}, 404
+    if not _gstr1_may_edit([e.sale_bill for e in entries], user_id):
+        return {"message": "You need GSTR-1 edit permission in the site of every selected invoice", "data": []}, 403
+    for e in entries:
+        db.session.delete(e)
+    db.session.commit()
+    return {"message": f"{len(entries)} invoice{'s' if len(entries) > 1 else ''} removed from GSTR-1", "data": []}, 200
