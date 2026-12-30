@@ -26,6 +26,7 @@ from datetime import datetime
 from app.extensions import db
 from app.models.delete_request import DeleteRequest
 from app.modules.asset_management.common import AssetError
+from app.modules.finance.accounting.stock_ledger_service import StockLedgerError
 from app.models.indent_master import IndentMaster
 from app.models.indent_item import IndentItem
 from app.models.orderMaster import OrderMaster, OrderItem
@@ -563,7 +564,7 @@ def raise_delete_request(
         # Past Draft, not posted → keep as Cancelled (visible in its list)
         try:
             _void_record(module_code, record_id, config, requested_by, reason)
-        except (ValueError, AssetError) as e:      # its stock / assets have moved on
+        except (ValueError, AssetError, StockLedgerError) as e:      # its stock / assets have moved on
             return {"status": "error", "message": getattr(e, "msg", None) or str(e)}, 400
         if existing:
             existing.status       = "COMPLETED"

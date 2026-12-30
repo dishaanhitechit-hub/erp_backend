@@ -907,8 +907,8 @@ def post_gin_stock(gin_id, user_id=None):
     for line, qty, key, item_code in lines:
         rate = Decimal("0")
         if line.order_item_id not in free:
-            # average cost on the issue date; an issue dated before the receipt
-            # has none yet, so it takes today's average instead of zero
+            # for stock without batches: the average on the issue date; an issue
+            # dated before the receipt has none yet, so today's instead of zero
             at = dict(item_id=key, project_code=gin.project_code, location_id=line.stock_location)
             rate = get_gin_item_rate(**at, as_of=gin.gin_date) or get_gin_item_rate(**at)
 
@@ -924,13 +924,13 @@ def post_gin_stock(gin_id, user_id=None):
             quantity=-qty,
             rate=rate,
             user_id=user_id,
-            batch_id=item.stock_batch_id,
-            order_item_id=item.order_item_id if gin.issue_category in GIN_VENDOR_RETURN_CATEGORIES else None,
+            batch_id=line.stock_batch_id,
+            order_item_id=line.order_item_id if gin.issue_category in GIN_VENDOR_RETURN_CATEGORIES else None,
             at_batch_rate=True,
         )
         if entry:
             # the line shows what its batches really cost
-            item.rate, item.amount = entry.rate, -_d(entry.amount)
+            line.rate, line.amount = entry.rate, -_d(entry.amount)
             entries.append(entry)
 
     return entries
