@@ -90,3 +90,54 @@ class StockLedger(db.Model):
 
 # Look-ups for the history suggestions (/suggestions) — migration f3a1c9d7e2b4
 db.Index("ix_stock_item_code_date", StockLedger.item_code, StockLedger.transaction_date)
+
+
+class StockBatch(db.Model):
+    """
+    One receipt of an Item master item into a store, kept apart with its own
+    purchase rate. Made by post_stock_entry() for every stock-in row. What is
+    left = qty_received − Σ its live StockBatchIssue rows. Stock received before
+    batches began has none: it is the position's balance not covered by batches
+    ("old stock", stock_ledger_service.stock_layers).
+    """
+    __tablename__ = "stock_batches"
+
+    id = db.Column(db.Integer, primary_key=True)
+    batch_no = db.Column(db.String(30), nullable=False, unique=True)
+    # the stock-in row; sending a GRN back deletes that row and so its batch
+    stock_entry_id = db.Column(db.Integer, db.ForeignKey("stock_ledger.id", ondelete="CASCADE"),
+                               nullable=False, unique=True)
+    item_id = db.Column(db.Integer, nullable=False)
+    item_code = db.Column(db.String(100), nullable=True)
+    project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=True)
+    location_id = db.Column(db.String(150), nullable=True)
+    receipt_date = db.Column(db.Date, nullable=False)
+    supplier_batch_no = db.Column(db.String(60), nullable=True)      # vendor's batch / lot no.
+    order_item_id = db.Column(db.Integer, nullable=True)
+    grn_id = db.Column(db.Integer, nullable=True)
+    grn_item_id = db.Column(db.Integer, nullable=True)
+    qty_received = db.Column(db.Numeric(14, 3), nullable=False)
+    rate = db.Column(db.Numeric(14, 2), nullable=False)
+    amount = db.Column(db.Numeric(14, 2), nullable=False)
+    is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index("ix_stock_batch_position", "project_code", "item_id", "location_id"),
+        db.Index("ix_stock_batch_grn_item", "grn_item_id"),
+    )
+
+
+class StockBatchIssue(db.Model):
+    """What one stock-out row took from one batch, at that batch's cost."""
+    __tablename__ = "stock_batch_issues"
+
+    id = db.Column(db.Integer, primary_key=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey("stock_batches.id"), nullable=False, index=True)
+    stock_entry_id = db.Column(db.Integer, db.ForeignKey("stock_ledger.id", ondelete="CASCADE"),
+                               nullable=False, index=True)
+    qty = db.Column(db.Numeric(14, 3), nullable=False)
+    amount = db.Column(db.Numeric(14, 2), nullable=False)
+    is_reversed = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+
+    __table_args__ = (db.CheckConstraint("qty > 0", name="ck_stock_batch_issue_qty"),)

@@ -231,6 +231,9 @@ class GinItem(db.Model):
         nullable=True
     )
 
+    # stock item line: the batch chosen to issue from (None = oldest first)
+    stock_batch_id = db.Column(db.Integer, db.ForeignKey("stock_batches.id", ondelete="SET NULL"), nullable=True)
+
     ginl = db.Column(
         db.String(50),
         nullable=True

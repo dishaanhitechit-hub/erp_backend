@@ -319,7 +319,7 @@ def cancel_document(key, record_id, user_id, reason, check_permission=True):
     except Exception as e:
         db.session.rollback()
         msg = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
-        code = 400 if type(e).__name__ == "LinkError" else 500   # bank line already reconciled etc.
+        code = {"LinkError": 400, "StockLedgerError": 409}.get(type(e).__name__, 500)   # bank line already reconciled etc.
         return {"status": "error", "message": f"Cancellation failed: {msg}"}, code
 
     return {

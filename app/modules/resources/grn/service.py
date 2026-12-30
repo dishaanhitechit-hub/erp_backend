@@ -33,6 +33,8 @@ from app.modules.work_flow import (
 )
 import json
 from app.models.user import User
+from app.modules.asset_management.common import AssetError
+from app.modules.asset_management.registration import asset_tracking, grn_line_tracking, grn_tracking_out
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date, parse_datetime as _parse_datetime, parse_entry_date, today_ist
 
@@ -269,6 +271,7 @@ def get_order_items_for_grn(order_id):
                     oi.item.unit.unit_name if oi.item and oi.item.unit else None
                 ),
                 "isAsset": oi.is_asset,
+                **(asset_tracking(oi.asset) if oi.is_asset else {}),
                 "note": oi.custom_note,
 
                 # qty columns
@@ -391,6 +394,7 @@ def create_grn(data, user_id, files=None):
         _item_ids = [row.get("orderItemId") for row in items if row.get("orderItemId")]
         pre_qty_map = _pre_received_qty_bulk(_item_ids)
 
+        used_serials = set()          # asset serials of the whole GRN
         for line_no, row in enumerate(items, start=1):
 
             order_item_id = row.get("orderItemId")
@@ -453,6 +457,8 @@ def create_grn(data, user_id, files=None):
                 current_received_qty=current_received_qty,
                 use_location=row.get("useLocation"),
                 store_location=row.get("storeLocation"),
+                **grn_line_tracking(grn.received_category, order_item, row,
+                                    current_received_qty, used_serials),
             )
 
             db.session.add(grn_item)
@@ -465,6 +471,9 @@ def create_grn(data, user_id, files=None):
             201
         )
 
+    except AssetError as e:
+        db.session.rollback()
+        return res(e.msg, [], e.code)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)
@@ -556,6 +565,7 @@ def get_grn_details(grn_id):
         # Bulk-fetch pre-received quantities for all GRN items in one query
         pre_qty_map = _pre_received_qty_bulk([gi.order_item_id for gi in grn.items])
 
+        tracking = grn_tracking_out(grn)      # asset lines: batch / serial numbers
         items = []
         for gi in grn.items:
 
@@ -593,6 +603,7 @@ def get_grn_details(grn_id):
 
                 "useLocation": gi.use_location,
                 "storeLocation": gi.store_location,
+                **tracking.get(gi.id, {}),
             })
 
         data = {
@@ -1181,6 +1192,7 @@ def edit_grn(grn_id, data, user_id, files=None):
         _item_ids = [row.get("orderItemId") for row in items if row.get("orderItemId")]
         pre_qty_map = _pre_received_qty_bulk(_item_ids)
 
+        used_serials = set()          # asset serials of the whole GRN
         for line_no, row in enumerate(items, start=1):
 
             order_item_id = row.get("orderItemId")
@@ -1243,6 +1255,8 @@ def edit_grn(grn_id, data, user_id, files=None):
                 current_received_qty=current_received_qty,
                 use_location=row.get("useLocation"),
                 store_location=row.get("storeLocation"),
+                **grn_line_tracking(grn.received_category, order_item, row,
+                                    current_received_qty, used_serials),
             ))
 
         # ── clear reback timestamp if editing after reback ─────
@@ -1260,6 +1274,9 @@ def edit_grn(grn_id, data, user_id, files=None):
             200
         )
 
+    except AssetError as e:
+        db.session.rollback()
+        return res(e.msg, [], e.code)
     except ValueError as e:
         db.session.rollback()
         return res(str(e), [], 400)
@@ -1387,6 +1404,7 @@ def get_grn_by_uuid(grn_uuid):
         def _uname(rel): return rel.username if rel else None
 
         # ── items + GST breakup ───────────────────────────────────
+        tracking = grn_tracking_out(grn)      # asset lines: batch / serial numbers
         items = []
         gst_slabs = defaultdict(lambda: {"qty": Decimal('0'), "basicAmount": Decimal('0'), "gstAmount": Decimal('0'), "totalAmount": Decimal('0'), "hsnSacCodes": set()})
         total_basic    = Decimal('0')
@@ -1456,6 +1474,7 @@ def get_grn_by_uuid(grn_uuid):
                 "useLocation":        gi.use_location,
                 "storeLocation":      gi.store_location,
                 "note":               gi.note,
+                **tracking.get(gi.id, {}),
             })
 
         gst_breakup = []

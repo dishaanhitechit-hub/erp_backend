@@ -335,7 +335,7 @@ def available(args):
                                           bucket="AVAILABLE", is_active=True).order_by(AssetUnit.id).all()
         out.append({
             "batchId": b.id, "batchNo": b.batch_no, "receiptDate": iso(b.receipt_date), "unitCost": f(b.unit_cost),
-            "free": f(pos.qty), "sourceType": b.source_type,
+            "free": f(pos.qty), "sourceType": b.source_type, "supplierBatchNo": b.supplier_batch_no,
             "units": [{"id": u.id, "unitTag": u.unit_tag, "serialNo": u.serial_no} for u in units if u.unit_tag],
             "untagged": sum(1 for u in units if not u.unit_tag),
         })

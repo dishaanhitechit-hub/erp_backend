@@ -81,11 +81,14 @@ def need_stock(ll, project, location, qty, what):
 def reverse_stock(source_type, source_id, checks, user_id):
     """Undo stock rows of a document. checks = [(ll, project, location, qty_in)]:
     a reversed stock-in must still be in stock (not consumed since)."""
-    from app.modules.finance.accounting.stock_ledger_service import reverse_stock_entry
+    from app.modules.finance.accounting.stock_ledger_service import StockLedgerError, reverse_stock_entry
     for ll, project, location, qty in checks:
         if qty > 0:
             need_stock(ll, project, location, qty, "this reversal")
-    reverse_stock_entry(source_type, source_id, user_id=user_id)
+    try:
+        reverse_stock_entry(source_type, source_id, user_id=user_id)
+    except StockLedgerError as e:
+        raise AssetError(str(e), 409)
 
 
 def reverse_post(source_type, source_id, user_id, remark):
