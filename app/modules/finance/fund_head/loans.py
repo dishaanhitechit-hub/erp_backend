@@ -23,6 +23,7 @@ from decimal import ROUND_DOWN, Decimal
 
 from sqlalchemy import func
 
+from app.utils.date_utils import today_ist
 from app.extensions import db
 from app.models.fundHead import FundHead, FundHeadAllocation, FundHeadPercent, FundHeadTransfer
 
@@ -156,7 +157,7 @@ def post_repayments(receipt, repayments, user_id):
         now = datetime.utcnow()
         db.session.add(FundHeadTransfer(
             transfer_no=next_transfer_no(), transfer_uuid=str(_uuid.uuid4()),
-            transfer_date=receipt.entry_date or date.today(), transfer_type="REPAYMENT",
+            transfer_date=receipt.entry_date or today_ist(), transfer_type="REPAYMENT",
             project_code=p.borrower[1], from_head_id=p.borrower[0],
             to_project_code=p.lender[1], to_head_id=p.lender[0], bank_cash_id=p.borrower[2], amount=p.amount,
             reason=f"Automatic loan repayment from Sale Receipt {receipt.receipt_no}",

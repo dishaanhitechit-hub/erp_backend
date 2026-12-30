@@ -33,7 +33,6 @@ _REQUIRED_CCS = {
     "DCLR": "Docket clearing (petty cash awaiting reimbursement)",
     "DSCR": "Discount received", "DSCA": "Discount allowed",
     "ROFE": "Round-off expense", "ROFI": "Round-off income",
-    "CASD": "Customer (journal) — sundry debtors",
 }
 # Balance-sheet natured accounts that must NOT be P&L-linked
 _CONTRACT_ASSET_CCS = ("UWIP", "SAMD", "SNBQ", "SUSW", "SFWN")
@@ -149,6 +148,7 @@ def get_posting_audit(params):
                    JOIN brb_master bm ON bm.id=bi.brb_id AND bm.workflow_status='Approved'
                    JOIN brr_master br ON br.id=bm.brr_id
                    JOIN purchase_bill_master pb ON pb.brr_id=br.id AND pb.workflow_status='Approved'
+                        AND pb.mode NOT ILIKE '%proforma%'
                    GROUP BY bi.grn_item_id) b ON b.grn_item_id=gi.id
         WHERE REPLACE(COALESCE(g.received_category,''),' ','_') IN ('Purchases_Order','With_Out_Purchases_Order'){_proj('g', project_code)}
         GROUP BY g.id HAVING SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)) > 0.5
@@ -369,10 +369,9 @@ def get_posting_audit(params):
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
                if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]
-    core_missing = [m for m in missing if m["cc"] != "CASD"]   # CASD: only journal 'Customer' lines
     checks.append(_check("required_ccs", "System accounts used by the posting rules exist",
-                         "error" if core_missing else ("warn" if missing else "ok"), len(missing), missing,
-                         "A journal line of type 'Customer' cannot post until CASD exists."))
+                         "error" if missing else "ok", len(missing), missing,
+                         "Create these in CC Code master: documents that need them cannot be approved."))
 
     cost_on_bs = _rows(f"""
         SELECT c.cc_code, c.cc_name, g.group_name, a.source_type,
@@ -430,10 +429,21 @@ def get_posting_audit(params):
         JOIN sale_bill_master m ON m.id=i.sale_bill_id AND m.workflow_status='Approved'
         LEFT JOIN cc_codes c ON c.cc_code=i.cc_code
         LEFT JOIN group_master pg ON pg.id=c.pl_group_id
-        WHERE c.id IS NULL OR NOT COALESCE(c.pl_linked,false) OR COALESCE(pg.pl_section,'') <> 'Income'{_proj('m', project_code)}""",
+        WHERE (c.id IS NULL OR NOT COALESCE(c.pl_linked,false) OR COALESCE(pg.pl_section,'') <> 'Income'){_proj('m', project_code)}""",
                     **p)
     checks.append(_check("revenue_ccs", "Sale invoice rows use income accounts",
                          "error" if rev_cc else "ok", len(rev_cc), rev_cc))
+
+    neg_stock = _rows(f"""
+        SELECT s.project_code project, MAX(s.item_code) item, COALESCE(s.location_id,'(no location)') location,
+               SUM(s.quantity) qty, ROUND(SUM(s.amount),2) value
+        FROM stock_ledger s WHERE 1=1{_proj('s', project_code)}
+        GROUP BY s.project_code, s.item_id, s.location_id
+        HAVING SUM(s.quantity) < 0 ORDER BY 1, 2""", **p)
+    checks.append(_check("negative_stock", "No item is below zero at any store location",
+                         "warn" if neg_stock else "ok", len(neg_stock), neg_stock,
+                         "Material was issued from a location that did not hold it, so the closing stock of the "
+                         "other location is too high. Cancel that GIN and issue it from the right location."))
 
     # ── 5. Pipelines (memo — what has happened commercially vs in the books)
     sales = _rows(f"""

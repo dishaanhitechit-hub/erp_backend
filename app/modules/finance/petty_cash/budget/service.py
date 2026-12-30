@@ -14,6 +14,7 @@ from app.models.pettyCashBudget import (
 )
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -147,7 +148,7 @@ def create_petty_cash_budget(data, user_id, files=None):
         budget = PettyCashBudget(
             budget_uuid         = str(_uuid.uuid4()),
             budget_no           = _generate_budget_no(),
-            budget_date         = _parse_date(data.get("budgetDate")) or date.today(),
+            budget_date         = parse_entry_date(data.get("budgetDate"), "Budget date") or today_ist(),
             budget_frequency    = data.get("budgetFrequency"),
             from_date           = _parse_date(data.get("fromDate")),
             to_date             = _parse_date(data.get("toDate")),
@@ -182,7 +183,7 @@ def create_petty_cash_budget(data, user_id, files=None):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -232,7 +233,7 @@ def get_petty_cash_budget_list(data):
         return res("Petty cash budget list fetched", {"list": result}, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -246,7 +247,7 @@ def get_petty_cash_budget_details(budget_id):
             return res("Petty cash budget not found", [], 404)
         return res("Petty cash budget fetched", _build_payload(budget), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -260,7 +261,7 @@ def get_petty_cash_budget_by_uuid(budget_uuid):
             return res("Petty cash budget not found", [], 404)
         return res("Petty cash budget fetched", _build_payload(budget), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -285,7 +286,7 @@ def edit_petty_cash_budget(budget_id, data, user_id, files=None):
             return res("At least one budget detail row required", [], 400)
 
         if data.get("budgetDate") is not None:
-            budget.budget_date = _parse_date(data["budgetDate"]) or budget.budget_date
+            budget.budget_date = parse_entry_date(data["budgetDate"], "Budget date") or budget.budget_date
         if data.get("budgetFrequency") is not None:
             budget.budget_frequency = data["budgetFrequency"]
         if data.get("fromDate") is not None:
@@ -336,7 +337,7 @@ def edit_petty_cash_budget(budget_id, data, user_id, files=None):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -389,10 +390,10 @@ def submit_petty_cash_budget(budget_id, user_id):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -444,10 +445,10 @@ def approve_petty_cash_budget(budget_id, approved_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -485,10 +486,10 @@ def reback_petty_cash_budget(budget_id, reback_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -528,10 +529,10 @@ def reject_petty_cash_budget(budget_id, rejected_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -568,7 +569,7 @@ def get_petty_cash_budget_history(budget_id):
         }, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -583,7 +584,7 @@ def get_petty_cash_budget_my_approval_status(budget_id, user_id):
         data = get_my_approval_status(budget.project_code, _MODULE, budget, user_id)
         return res("Approval status", data, 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -644,10 +645,10 @@ def revise_petty_cash_budget(budget_id, data, user_id):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -684,7 +685,7 @@ def get_petty_cash_budget_revision_history(budget_id):
         return res("Revision history fetched", {"revisions": result}, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 def delete_petty_cash_budget(budget_id):
@@ -703,7 +704,7 @@ def delete_petty_cash_budget(budget_id):
         return res("Petty Cash Budget deleted successfully", [], 200)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)

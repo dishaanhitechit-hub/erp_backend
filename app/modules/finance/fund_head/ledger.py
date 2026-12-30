@@ -41,6 +41,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from flask import current_app, has_app_context
 from sqlalchemy import case, event, func
 
+from app.utils.date_utils import today_ist
 from app.extensions import db
 from app.models.bankCash import BankCash
 from app.models.fundHead import FundHead, FundHeadAdjustment, FundHeadAllocation, FundHeadEntry, FundHeadTransfer
@@ -156,7 +157,7 @@ def wants_for(obj, deleted=False):
         if doc_amount(obj) <= 0:
             return []
         return [Want(hid, _receipt_bank(obj), "IN", amt, "POSTED",
-                     obj.entry_date or date.today(), obj.project_code, obj.receipt_no)
+                     obj.entry_date or today_ist(), obj.project_code, obj.receipt_no)
                 for hid, amt in doc_parts(obj) if amt > 0]
 
     if st == "bill_payment":
@@ -170,7 +171,7 @@ def wants_for(obj, deleted=False):
         else:
             return []
         return [Want(hid, _receipt_bank(obj), "OUT", amt, state,
-                     obj.payment_date or date.today(), obj.project_code, obj.receipt_no)
+                     obj.payment_date or today_ist(), obj.project_code, obj.receipt_no)
                 for hid, amt in doc_parts(obj) if amt > 0]
 
     if st == "fund_head_adjustment":
@@ -179,7 +180,7 @@ def wants_for(obj, deleted=False):
             return []
         head = obj.head or db.session.get(FundHead, obj.head_id)
         return [Want(obj.head_id, obj.bank_cash_id or (head.bank_cash_id if head else None), obj.direction, amt, "POSTED",
-                     obj.adjustment_date or date.today(), obj.project_code, obj.adjustment_no)]
+                     obj.adjustment_date or today_ist(), obj.project_code, obj.adjustment_no)]
 
     # fund_head_transfer
     amt = money(obj.amount)
@@ -190,7 +191,7 @@ def wants_for(obj, deleted=False):
     to_head = obj.to_head or FundHead.query.get(obj.to_head_id)
     from_bank = obj.bank_cash_id or (from_head.bank_cash_id if from_head else None)
     to_bank = obj.bank_cash_id or (to_head.bank_cash_id if to_head else None)
-    d = obj.transfer_date or date.today()
+    d = obj.transfer_date or today_ist()
     if status == "Approved":
         return [
             Want(obj.from_head_id, from_bank, "OUT", amt, "POSTED",
@@ -483,7 +484,7 @@ def sync(obj, deleted=False, source_id=None, user_id=None):
             else:
                 c.is_reversed = True
                 db.session.add(FundHeadEntry(
-                    head_id=c.head_id, bank_cash_id=c.bank_cash_id, entry_date=date.today(),
+                    head_id=c.head_id, bank_cash_id=c.bank_cash_id, entry_date=today_ist(),
                     direction="OUT" if c.direction == "IN" else "IN", amount=c.amount, state="POSTED",
                     source_type=st, source_id=sid, source_no=c.source_no, project_code=c.project_code,
                     reverses_entry_id=c.id, remarks="Reversal (document changed, cancelled or deleted)",

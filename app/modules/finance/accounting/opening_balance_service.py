@@ -8,6 +8,16 @@ CC code (OBE).
 
 This allows opening balances to flow naturally through the General Ledger,
 Trial Balance, P&L and Balance Sheet without special handling.
+
+TO DO BEFORE THE FIRST OPENING BALANCE (not done yet, left for later on purpose,
+decided 30 Dec 2026):
+  1. Create CC code OBE once: group Equity, "Also in Profit & Loss" OFF.
+     The code never creates it by itself; saving is refused until it exists.
+  2. Enter the old balances (bank, cash, vendors, clients, stock, loans, capital)
+     from the last audited Balance Sheet, once per account and project.
+  3. When all are entered, OBE must come to zero. If not, a balance is missing.
+OBE is used only here. Nothing else posts to it, so everything else works
+without it; only bank, cash and old dues are incomplete until then.
 """
 
 from decimal import Decimal
@@ -53,6 +63,23 @@ def _account_name(account_type, account_id):
 def _resolve_obe_cc_id():
     cc = CCCode.query.filter(CCCode.cc_code == "OBE").first()
     return cc.id if cc else None
+
+
+def _obe_problem():
+    """The other side of every opening balance is OBE. Without it (or with it
+    linked to Profit & Loss) an opening balance would show up as profit / loss."""
+    cc = CCCode.query.filter(CCCode.cc_code == "OBE").first()
+    if cc is None:
+        return ("CC code OBE (Opening Balance Equity) does not exist. Create it in CC Code master under the "
+                "Equity group, with 'Also in Profit & Loss' off, then enter the opening balance.")
+    if cc.pl_linked:
+        return "CC code OBE is linked to Profit & Loss. Turn 'Also in Profit & Loss' off for it in CC Code master."
+    return None
+
+
+def _account_exists(account_type, account_id):
+    model = {"CC": CCCode, "Vendor": Vendor, "BankCash": BankCash}.get(account_type)
+    return bool(model and db.session.get(model, int(account_id)))
 
 
 def list_opening_balances(params):
@@ -126,7 +153,15 @@ def save_opening_balance(payload, user_id):
     if dr_cr not in ("Dr", "Cr"):
         return {"message": "dr_cr must be 'Dr' or 'Cr'"}, 400
 
-    amount = Decimal(str(amount_raw))
+    problem = _obe_problem()
+    if problem:
+        return {"message": problem}, 400
+    try:
+        if not _account_exists(account_type, account_id):
+            return {"message": "Account not found"}, 404
+        amount = Decimal(str(amount_raw)).quantize(Decimal("0.01"))
+    except (ValueError, ArithmeticError):
+        return {"message": "Account and amount must be numbers"}, 400
     if amount <= 0:
         return {"message": "Amount must be positive"}, 400
 
@@ -141,10 +176,11 @@ def save_opening_balance(payload, user_id):
 
     posting_date = fy.start_date
 
+    # One opening balance per account and project, whichever year: balances carry
+    # forward from year to year, so a second one would count the money twice.
     existing = AccountingLedger.query.filter_by(
         source_type="opening_balance",
         is_reversal=False,
-        financial_year_id=int(fy_id),
     ).filter(
         ~AccountingLedger.id.in_(
             db.session.query(AccountingLedger.reversed_posting_id).filter(
@@ -164,12 +200,14 @@ def save_opening_balance(payload, user_id):
     elif account_type == "BankCash":
         existing = existing.filter(AccountingLedgerLine.bank_cash_id == int(account_id))
 
-    if project_code:
-        existing = existing.filter(AccountingLedger.project_code == project_code)
+    existing = existing.filter(AccountingLedger.project_code == project_code if project_code
+                               else AccountingLedger.project_code.is_(None))
 
-    if existing.first():
+    old = existing.first()
+    if old:
         return {
-            "message": "Opening balance already exists for this account/FY/project. Delete the existing one first."
+            "message": (f"This account already has an opening balance ({old.voucher_no}). It carries forward to "
+                        "later years by itself. Delete that one first if it must change.")
         }, 409
 
     obe_cc_id = _resolve_obe_cc_id()
@@ -182,7 +220,8 @@ def save_opening_balance(payload, user_id):
         posting_date=posting_date,
         financial_year_id=int(fy_id),
         source_type="opening_balance",
-        source_id=0,
+        source_id=(db.session.query(db.func.max(AccountingLedger.source_id))
+                   .filter(AccountingLedger.source_type == "opening_balance").scalar() or 0) + 1,
         voucher_no=voucher_no,
         project_code=project_code or None,
         remarks=narration or f"Opening balance: {account_type} {account_id}",

@@ -22,7 +22,8 @@ Both modes are CATEGORY-AWARE — non-purchase GRN/GIN categories get correct
 GL treatment regardless of the perpetual flag.
 
 Stock ledger entries (post_grn_stock, post_gin_stock) are category-aware:
-  - Customer_Supply_Order GRNs enter stock at zero cost
+  - Customer_Supply_Order and Returnable_Inventory GRNs enter stock at zero
+    cost (the material is not ours), and leave at zero cost
   - Site_Transfer_Order GINs tag entries as transfers (no P&L)
 """
 
@@ -41,6 +42,7 @@ from .perpetual_inventory_config import (
     GRN_PURCHASE_CATEGORIES,
     GRN_TRANSFER_CATEGORIES,
     GRN_CUSTOMER_SUPPLY_CATEGORIES,
+    GRN_NOT_OUR_COST_CATEGORIES,
 )
 
 
@@ -565,7 +567,8 @@ def _gin_return_before_billing(gin):
                   .join(BrbMaster, BrbMaster.id == BrbItem.brb_id)
                   .join(PurchaseBillMaster, PurchaseBillMaster.brr_id == BrbMaster.brr_id)
                   .filter(GrnItem.order_item_id.in_(oi_ids), BrbMaster.workflow_status == "Approved",
-                          PurchaseBillMaster.workflow_status == "Approved")
+                          PurchaseBillMaster.workflow_status == "Approved",
+                          ~PurchaseBillMaster.mode.ilike("%proforma%"))
                   .group_by(GrnItem.order_item_id).all())
     earlier = dict(db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty))
                    .join(GinMaster, GinMaster.id == GinItem.gin_id)
@@ -648,6 +651,28 @@ def _gin_site_transfer_out(gin):
     return _header(gin.gin_date, gin.gin_no, gin.project_code), lines
 
 
+def _transfer_rates(oi_ids):
+    """{order item: Σ issued value ÷ Σ issued qty} of the approved sending GINs."""
+    from app.extensions import db
+    from sqlalchemy import func
+    from app.models.ginMaster import GinMaster, GinItem
+    from app.models.stockLedger import StockLedger
+    if not oi_ids:
+        return {}
+    rows = (db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty),
+                             func.sum(func.abs(StockLedger.amount)))
+            .join(GinMaster, GinMaster.id == GinItem.gin_id)
+            .outerjoin(StockLedger, (StockLedger.source_type == "gin")
+                       & (StockLedger.source_id == GinMaster.id)
+                       & (StockLedger.source_line_id == GinItem.id)
+                       & (StockLedger.is_reversal.is_(False)))
+            .filter(GinItem.order_item_id.in_(oi_ids),
+                    GinMaster.issue_category.in_(list(GIN_STOCK_TRANSFER_CATEGORIES)),
+                    GinMaster.workflow_status == "Approved")
+            .group_by(GinItem.order_item_id).all())
+    return {oid: _d(val) / _d(qty) for oid, qty, val in rows if _d(qty) > 0 and _d(val) > 0}
+
+
 def _grn_site_transfer_in(grn):
     """
     Site transfer, RECEIVING project (the GRN's project): the material's cost
@@ -655,32 +680,12 @@ def _grn_site_transfer_in(grn):
     (actual issued value per order item ÷ issued qty), else the order rate,
     so ITRC nets to zero once both sides are posted.
     """
-    from app.extensions import db
-    from sqlalchemy import func
-    from app.models.ginMaster import GinMaster, GinItem
-    from app.models.stockLedger import StockLedger
     itrc_id, itrc_code = _cc(ITRC_CC_CODE)
     if itrc_id is None:
         return None, []
     oi_ids = [i.order_item_id for i in grn.items if i.order_item_id]
     oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
-    # transfer rate per order item = Σ issued value ÷ Σ issued qty (sending GINs)
-    rates = {}
-    if oi_ids:
-        rows = (db.session.query(GinItem.order_item_id, func.sum(GinItem.issue_qty),
-                                 func.sum(func.abs(StockLedger.amount)))
-                .join(GinMaster, GinMaster.id == GinItem.gin_id)
-                .outerjoin(StockLedger, (StockLedger.source_type == "gin")
-                           & (StockLedger.source_id == GinMaster.id)
-                           & (StockLedger.source_line_id == GinItem.id)
-                           & (StockLedger.is_reversal.is_(False)))
-                .filter(GinItem.order_item_id.in_(oi_ids),
-                        GinMaster.issue_category.in_(list(GIN_STOCK_TRANSFER_CATEGORIES)),
-                        GinMaster.workflow_status == "Approved")
-                .group_by(GinItem.order_item_id).all())
-        for oid, qty, val in rows:
-            if _d(qty) > 0 and _d(val) > 0:
-                rates[oid] = _d(val) / _d(qty)
+    rates = _transfer_rates(oi_ids)
     cc_map = _build_item_cc_map({(i.item_code or (oi_map[i.order_item_id].item_code
                                   if i.order_item_id in oi_map else None)) for i in grn.items},
                                 {_asset_code_of(i, oi_map.get(i.order_item_id)) for i in grn.items})
@@ -715,28 +720,32 @@ def post_grn_stock(grn_id, user_id=None):
     """
     Create stock-in entries for each GRN item — category-aware.
 
-    Purchases_Order / With_Out_Purchases_Order / Returnable / Loan_Return:
+    Purchases_Order / With_Out_Purchases_Order / Loan_Return:
       +qty at PO rate (normal stock-in)
     Site_Transfer_Order:
-      +qty at PO rate, tagged as transfer
-    Customer_Supply_Order:
-      +qty at ZERO rate (customer-provided material, no cost)
+      +qty at the value the sending project issued it at (same as the
+      accounts, see _grn_site_transfer_in), else the order rate
+    Customer_Supply_Order / Returnable_Inventory:
+      +qty at ZERO rate — the customer's or a lender's material. No cost was
+      booked for it, so a value here would show stock and profit we don't have.
     """
     from app.models.grnMaster import GrnMaster
     from .stock_ledger_service import post_stock_entry
+    from .perpetual_inventory_config import normalise_category
 
     grn = GrnMaster.query.get(grn_id)
     if not grn:
         return []
 
-    category = (grn.received_category or "").strip()
-    is_customer_supply = category in GRN_CUSTOMER_SUPPLY_CATEGORIES
+    category = normalise_category(grn.received_category)
+    not_our_cost = category in GRN_NOT_OUR_COST_CATEGORIES
 
     oi_ids = [item.order_item_id for item in grn.items if item.order_item_id]
     oi_map = {}
     if oi_ids:
         for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
             oi_map[oi.id] = oi
+    transfer_rates = _transfer_rates(oi_ids) if category in GRN_TRANSFER_CATEGORIES else {}
 
     from app.models.item import Item
     # every line's item master (stock is kept per item, not per PO line)
@@ -762,7 +771,8 @@ def post_grn_stock(grn_id, user_id=None):
             if not item_code:
                 item_code = oi.item_code
 
-        if is_customer_supply:
+        rate = transfer_rates.get(item.order_item_id) or rate
+        if not_our_cost:
             rate = Decimal("0")
 
         master_item = (oi.item if oi is not None and getattr(oi, "item", None) is not None
@@ -792,6 +802,88 @@ def post_grn_stock(grn_id, user_id=None):
     return entries
 
 
+def _free_order_items(oi_ids):
+    """PO lines whose receipts entered stock at zero value (customer's or
+    borrowed material): they also leave stock at zero, so sending them back
+    never takes away the value of our own stock of the same item."""
+    from app.extensions import db
+    from sqlalchemy import func
+    from app.models.grnMaster import GrnItem
+    from app.models.stockLedger import StockLedger
+    if not oi_ids:
+        return set()
+    rows = (db.session.query(GrnItem.order_item_id, func.sum(StockLedger.quantity), func.sum(StockLedger.amount))
+            .join(StockLedger, (StockLedger.source_type == "grn") & (StockLedger.source_id == GrnItem.grn_id)
+                  & (StockLedger.source_line_id == GrnItem.id))
+            .filter(GrnItem.order_item_id.in_(list(oi_ids)))
+            .group_by(GrnItem.order_item_id).all())
+    return {oid for oid, qty, val in rows if _d(qty) > 0 and _d(val) == 0}
+
+
+def _gin_stock_lines(gin):
+    """[(GinItem, qty, stock item id, item code)] — the lines of a GIN that move
+    the stock ledger. A line without an item master (an Asset Code line) is not
+    in it: the GRN skipped it too, its quantity lives in the asset register."""
+    from app.models.item import Item
+    from .stock_ledger_service import stock_ledger_key, stock_ledger_item_code
+    oi_ids = [i.order_item_id for i in gin.items if i.order_item_id]
+    oi_map = {o.id: o for o in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all()} if oi_ids else {}
+    direct = [i.item_id for i in gin.items if i.item_id and not i.order_item_id]
+    item_map = {i.id: i for i in Item.query.filter(Item.id.in_(direct)).all()} if direct else {}
+    out = []
+    for line in gin.items:
+        qty = _d(line.issue_qty)
+        if qty <= 0 or not (line.order_item_id or line.item_id):
+            continue
+        if line.order_item_id:
+            oi = oi_map.get(line.order_item_id)
+            code = oi.item_code if oi else None
+            key = (oi.item.id if oi is not None and getattr(oi, "item", None) is not None
+                   else line.item_id or stock_ledger_key(line.order_item_id, None))
+        else:
+            key = line.item_id
+            it = item_map.get(key)
+            code = (it.item_code if it else None) or stock_ledger_item_code(key, gin.project_code)
+        if key:
+            out.append((line, qty, key, code))
+    return out
+
+
+def gin_stock_problem(gin):
+    """
+    Why the stores can't give what this GIN issues, or None.
+    Checked per item and store location: material received at one location does
+    not make another location's stock available (it would go below zero there).
+    Lines already taken out of stock (an approved GIN) are not counted again.
+    """
+    from sqlalchemy import func
+    from app.extensions import db
+    from app.models.stockLedger import StockLedger
+    done = {r[0] for r in db.session.query(StockLedger.source_line_id).filter_by(
+        source_type="gin", source_id=gin.id, is_reversal=False)}
+    need = {}
+    for line, qty, key, code in _gin_stock_lines(gin):
+        if line.id in done or getattr(line, "is_asset", False):
+            continue
+        n = need.setdefault((key, line.stock_location or None), [Decimal("0"), code])
+        n[0] += qty
+    if not need:
+        return None
+    have = {}
+    for item_id, loc, qty in (db.session.query(StockLedger.item_id, StockLedger.location_id, func.sum(StockLedger.quantity))
+                              .filter(StockLedger.project_code == gin.project_code,
+                                      StockLedger.item_id.in_({k[0] for k in need}))
+                              .group_by(StockLedger.item_id, StockLedger.location_id)):
+        have[(item_id, loc or None)] = have.get((item_id, loc or None), Decimal("0")) + _d(qty)
+    for (key, loc), (qty, code) in need.items():
+        here = have.get((key, loc), Decimal("0"))
+        if qty > here:
+            others = [f"{o or 'no location'}: {q:f}" for (i, o), q in have.items() if i == key and o != loc and q > 0]
+            return (f"Only {max(here, Decimal('0')):f} qty of item {code} in stock at {loc or 'no location'}, "
+                    f"{qty:f} needed" + (f". In stock at {', '.join(others)}" if others else ""))
+    return None
+
+
 def post_gin_stock(gin_id, user_id=None):
     """
     Create stock-out entries for each GIN item — category-aware.
@@ -803,77 +895,42 @@ def post_gin_stock(gin_id, user_id=None):
     for reporting, but the stock movement itself is the same.
     """
     from app.models.ginMaster import GinMaster
-    from .stock_ledger_service import (
-        post_stock_entry, get_gin_item_rate, stock_ledger_key, stock_ledger_item_code,
-    )
+    from .stock_ledger_service import post_stock_entry, get_gin_item_rate
 
     gin = GinMaster.query.get(gin_id)
     if not gin:
         return []
 
-    oi_ids = [item.order_item_id for item in gin.items if item.order_item_id]
-    oi_map = {}
-    if oi_ids:
-        for oi in OrderItem.query.filter(OrderItem.id.in_(oi_ids)).all():
-            oi_map[oi.id] = oi
-
-    from app.models.item import Item
-    direct_item_ids = [item.item_id for item in gin.items if item.item_id and not item.order_item_id]
-    item_map = {}
-    if direct_item_ids:
-        for it in Item.query.filter(Item.id.in_(direct_item_ids)).all():
-            item_map[it.id] = it
-
+    lines = _gin_stock_lines(gin)
+    free = _free_order_items({l.order_item_id for l, *_ in lines if l.order_item_id})
     entries = []
-    for item in gin.items:
-        qty = _d(item.issue_qty)
-        if qty <= 0:
-            continue
-
-        if not (item.order_item_id or item.item_id):
-            continue
-        # Stock position = the item master (see stock_ledger_key)
-        if item.order_item_id:
-            oi = oi_map.get(item.order_item_id)
-            item_code = oi.item_code if oi else None
-            resolved_item_id = (oi.item.id if oi is not None and getattr(oi, "item", None) is not None
-                                else item.item_id or stock_ledger_key(item.order_item_id, None))
-        else:
-            resolved_item_id = item.item_id
-            it_obj = item_map.get(item.item_id)
-            item_code = (it_obj.item_code if it_obj else None) or stock_ledger_item_code(resolved_item_id, gin.project_code)
-
-        # no item master (an Asset Code line): never in stock_ledger — the GRN
-        # skipped it too; its quantity lives in the asset register
-        if not resolved_item_id:
-            continue
-
-        rate = get_gin_item_rate(
-            item_id=resolved_item_id,
-            project_code=gin.project_code,
-            location_id=item.stock_location,
-            as_of=gin.gin_date,        # average cost on the issue date
-        )
+    for line, qty, key, item_code in lines:
+        rate = Decimal("0")
+        if line.order_item_id not in free:
+            # for stock without batches: the average on the issue date; an issue
+            # dated before the receipt has none yet, so today's instead of zero
+            at = dict(item_id=key, project_code=gin.project_code, location_id=line.stock_location)
+            rate = get_gin_item_rate(**at, as_of=gin.gin_date) or get_gin_item_rate(**at)
 
         entry = post_stock_entry(
             source_type="gin",
             source_id=gin.id,
-            source_line_id=item.id,
+            source_line_id=line.id,
             transaction_date=gin.gin_date,
-            item_id=resolved_item_id,
+            item_id=key,
             item_code=item_code,
             project_code=gin.project_code,
-            location_id=item.stock_location,
+            location_id=line.stock_location,
             quantity=-qty,
             rate=rate,
             user_id=user_id,
-            batch_id=item.stock_batch_id,
-            order_item_id=item.order_item_id if gin.issue_category in GIN_VENDOR_RETURN_CATEGORIES else None,
+            batch_id=line.stock_batch_id,
+            order_item_id=line.order_item_id if gin.issue_category in GIN_VENDOR_RETURN_CATEGORIES else None,
             at_batch_rate=True,
         )
         if entry:
             # the line shows what its batches really cost
-            item.rate, item.amount = entry.rate, -_d(entry.amount)
+            line.rate, line.amount = entry.rate, -_d(entry.amount)
             entries.append(entry)
 
     return entries

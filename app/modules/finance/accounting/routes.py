@@ -23,6 +23,7 @@ from .ledger_service import (
     get_group_ledger,
     list_financial_years,
     create_financial_year,
+    set_financial_year_lock,
 )
 from .breakdown_service import get_group_breakdown
 from .historical_posting import run_historical_posting, get_posting_status
@@ -187,6 +188,12 @@ def financial_years():
 @jwt_required()
 def create_fy():
     return create_financial_year(request.json, int(get_jwt_identity()))
+
+
+@accounting_bp.route("/financial-year/<int:fy_id>/lock", methods=["PUT"])
+@jwt_required()
+def lock_fy(fy_id):
+    return set_financial_year_lock(fy_id, request.get_json(silent=True) or {})
 
 
 # ── Historical Posting ────────────────────────────────────────────────────

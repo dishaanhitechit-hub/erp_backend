@@ -1,5 +1,5 @@
 from app.utils.pagination import set_pagination
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
 from collections import defaultdict
 from sqlalchemy import func
@@ -447,29 +447,10 @@ def _stock_in_hand(project_code, as_of_date):
     return stock_items(as_of_date, project_code, include_zero_value=True)
 
 
-def _batches_in_stock(project_code):
-    """{(item code, location): [batch with quantity left]}, oldest first, for a whole project."""
-    from app.models.stockLedger import StockBatch
-    from app.modules.finance.accounting.stock_ledger_service import batch_balances, batch_out
-    rows = (StockBatch.query.filter_by(project_code=project_code, is_reversed=False)
-            .order_by(StockBatch.receipt_date, StockBatch.id).all())
-    left = batch_balances(rows)
-    out = defaultdict(list)
-    for b in rows:
-        qty, value = left[b.id]
-        if qty > 0:
-            out[(b.item_code, b.location_id)].append(batch_out(b, qty, value))
-    return out
-
-
 def get_stock_ledger_summary(project_code, as_of_date=None):
     items = _stock_in_hand(project_code, as_of_date)
     if not items:
         return res("Stock ledger summary fetched", [], 200)
-
-    # batches are known as they are now, so a past date is shown without them
-    today = not as_of_date or str(as_of_date)[:10] >= date.today().isoformat()
-    in_stock = _batches_in_stock(project_code) if today else {}
 
     groups = {}
     for r in items:
@@ -477,13 +458,7 @@ def get_stock_ledger_summary(project_code, as_of_date=None):
         g = groups.setdefault(r["ccCode"], {"ccCode": r["ccCode"], "ccName": r["ccName"],
                                             "totalValue": Decimal("0"), "items": []})
         g["totalValue"] += rv
-        batches = list(in_stock.get((r["itemCode"], r["locationId"]), []))
-        old = float(rq) - sum(b["qty"] for b in batches)
-        if today and old > 0.0005:                    # received before batches began
-            batches.insert(0, {"batchId": None, "batchNo": "Old stock", "supplierBatchNo": None,
-                               "qty": round(old, 3), "isStock": True})
         g["items"].append({
-            "batches": batches,
             "itemId": r["itemId"],
             "itemCode": r["itemCode"],
             "itemName": r["itemName"],

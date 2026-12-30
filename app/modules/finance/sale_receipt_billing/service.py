@@ -15,6 +15,8 @@ from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.item import Item
 from app.models.cc_code import CCCode
 from app.response import res
+from app.utils.date_utils import parse_entry_date
+from app.modules.finance.sale_receipt_billing.open_amounts import open_invoices, save_problem, take_off_rows
 from app.utils.date_utils import parse_date
 from app.modules.work_flow import (
     is_creator,
@@ -243,28 +245,9 @@ def get_available_invoices(params):
         if not project_code:
             return res("projectCode required", [], 400)
 
-        bills = (
-            SaleBillMaster.query
-            .filter_by(project_code=project_code, workflow_status="Approved")
-            .order_by(SaleBillMaster.id.desc())
-            .all()
-        )
-
-        # Total received per invoice = basic items + GST across all non-Rejected SRBs
-        def received_by_invoice(Line):
-            return dict(
-                db.session.query(SaleReceiptBillingMaster.invoice_no, func.sum(Line.current_amount))
-                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == Line.receipt_id)
-                .filter(
-                    SaleReceiptBillingMaster.project_code == project_code,
-                    SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
-                )
-                .group_by(SaleReceiptBillingMaster.invoice_no)
-                .all()
-            )
-
-        basic_received = received_by_invoice(SaleReceiptItem)
-        gst_received   = received_by_invoice(SaleReceiptGst)
+        # received / credit notes / still due per invoice — see open_amounts.py
+        rows  = sorted(open_invoices(project_code), key=lambda r: -r[0].id)
+        bills = [r[0] for r in rows]
         draft_invoices = {no for (no,) in db.session.query(SaleReceiptBillingMaster.invoice_no).filter(
             SaleReceiptBillingMaster.project_code    == project_code,
             SaleReceiptBillingMaster.workflow_status == "Draft",
@@ -274,13 +257,8 @@ def get_available_invoices(params):
                        .filter(OgSaleOrderMaster.id.in_({b.sale_order_id for b in bills if b.sale_order_id}))}
 
         result = []
-        for bill in bills:
+        for bill, received, credit_note, balance in rows:
             booked = Decimal(str(bill.total_invoice_amount or 0))
-
-            received_basic = Decimal(str(basic_received.get(bill.sale_bill_no) or 0))
-            received_gst   = Decimal(str(gst_received.get(bill.sale_bill_no) or 0))
-            received = received_basic + received_gst
-            balance = booked - received
 
             # Fully received — skip
             if booked > 0 and balance <= 0:
@@ -315,6 +293,7 @@ def get_available_invoices(params):
                 "debtorName":       debtor_name,
                 "bookedAmount":     float(booked),
                 "receivedAmount":   float(received),
+                "creditNoteAmount": float(credit_note),
                 "balanceAmount":    float(balance),
                 "totalInvoiceAmount": float(bill.total_invoice_amount or 0),
                 "receiptStatus":    receipt_status,
@@ -448,6 +427,8 @@ def get_details_by_invoice_no(data):
                 last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
                 last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["receivedAmount"])))
 
+        take_off_rows(sale_bill, result_items, result_gst, project_code)
+
         debtor_name = og_so.debtor.ledger_name if og_so and og_so.debtor else None
 
         return res("Invoice details fetched", {
@@ -527,13 +508,17 @@ def create_srb(data, user_id):
         round_off = Decimal(str(data.get("roundOff")  or 0))
         total     = basic_total + gst_total - discount + round_off
 
+        problem = save_problem(parent, project_code, invoice_no, basic_total + gst_total, total)
+        if problem:
+            return res(problem, [], 400)
+
         og_so           = sale_bill.og_so
         sale_order_date = og_so.og_sale_order_date if og_so else None
 
         srb = SaleReceiptBillingMaster(
             srb_no             = _generate_srb_no(),
             srb_uuid           = str(_uuid.uuid4()),
-            srb_date           = parse_date(data.get("srbDate"), "srbDate") if data.get("srbDate") else None,
+            srb_date           = parse_entry_date(data.get("srbDate"), "Date") if data.get("srbDate") else None,
             receipt_id         = parent.id,
             erp_no             = sale_bill.sale_order_no,
             og_sale_order_id   = sale_bill.sale_order_id,
@@ -541,7 +526,7 @@ def create_srb(data, user_id):
             certified_bill_id  = sale_bill.certified_bill_id,
             project_code       = project_code,
             invoice_no         = invoice_no,
-            invoice_date       = parse_date(data.get("invoiceDate"), "invoiceDate"),
+            invoice_date       = parse_entry_date(data.get("invoiceDate"), "Invoice date"),
             bill_to_address    = data.get("billToAddress"),
             ship_to_address    = data.get("shipToAddress"),
             bill_abstract_no   = data.get("certifiedBillNo"),
@@ -694,7 +679,7 @@ def edit_srb(srb_id, data, user_id):
         gst_lines = data.get("gstLines", [])
 
         if data.get("srbDate"):
-            srb.srb_date = parse_date(data.get("srbDate"), "srbDate")
+            srb.srb_date = parse_entry_date(data.get("srbDate"), "Date")
 
         fields = [
             ("invoiceNo",       "invoice_no"),
@@ -721,6 +706,12 @@ def edit_srb(srb_id, data, user_id):
         )
         discount  = Decimal(str(data.get("discount")  or 0))
         round_off = Decimal(str(data.get("roundOff")  or 0))
+
+        problem = save_problem(srb.receipt, srb.project_code, srb.invoice_no, basic_total + gst_total,
+                               basic_total + gst_total - discount + round_off, exclude_id=srb.id)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
 
         for idx, row in enumerate(items, start=1):
             db.session.add(SaleReceiptItem(
@@ -817,12 +808,11 @@ def submit_srb(srb_id, user_id):
 
         if srb.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("sale_receipt_billing", srb.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for SRB {srb.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("sale_receipt_billing", srb.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -888,12 +878,11 @@ def approve_srb(srb_id, approved_by, comments=None):
 
         if srb.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("sale_receipt_billing", srb.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for SRB {srb.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("sale_receipt_billing", srb.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 

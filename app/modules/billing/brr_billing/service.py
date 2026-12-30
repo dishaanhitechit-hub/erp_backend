@@ -106,48 +106,16 @@ def _brr_billed_amount(brr_id, exclude_brb_id=None):
 
 
 def _cc_summary(brb_id, billing_type):
-    if billing_type == "GRN":
-        rows = (
-            db.session.query(
-                CCCode.cc_code,
-                CCCode.cc_name,
-                func.sum(BrbItem.amount).label("basic_amount"),
-                func.sum(BrbItem.gst_amount).label("gst_amount"),
-            )
-            .join(GrnItem,   GrnItem.id   == BrbItem.grn_item_id)
-            .join(OrderItem, OrderItem.id == GrnItem.order_item_id)
-            .join(Item,      Item.item_code == OrderItem.item_code)
-            .join(CCCode,    CCCode.id == Item.cc_code_id)
-            .filter(BrbItem.brb_id == brb_id)
-            .group_by(CCCode.cc_code, CCCode.cc_name)
-            .all()
-        )
-    else:
-        rows = (
-            db.session.query(
-                CCCode.cc_code,
-                CCCode.cc_name,
-                func.sum(BrbItem.amount).label("basic_amount"),
-                func.sum(BrbItem.gst_amount).label("gst_amount"),
-            )
-            .join(SrnItem,              SrnItem.id              == BrbItem.srn_item_id)
-            .join(ProjectWorkOrderItem, ProjectWorkOrderItem.id == SrnItem.pw_order_item_id)
-            .join(Item,                 Item.item_code          == ProjectWorkOrderItem.item_code)
-            .join(CCCode,               CCCode.id               == Item.cc_code_id)
-            .filter(BrbItem.brb_id == brb_id)
-            .group_by(CCCode.cc_code, CCCode.cc_name)
-            .all()
-        )
-
+    from app.modules.billing.cc_summary import cc_summary
     return [
         {
-            "ccCode":      r.cc_code,
-            "ccName":      r.cc_name,
-            "basicAmount": float(r.basic_amount or 0),
-            "gstAmount":   float(r.gst_amount   or 0),
-            "totalAmount": float((r.basic_amount or 0) + (r.gst_amount or 0)),
+            "ccCode":      r["ccCode"],
+            "ccName":      r["ccName"],
+            "basicAmount": float(r["basicAmount"]),
+            "gstAmount":   float(r["gstAmount"]),
+            "totalAmount": float(r["basicAmount"] + r["gstAmount"]),
         }
-        for r in rows
+        for r in cc_summary(brb_id, billing_type)
     ]
 
 

@@ -8,6 +8,7 @@ import uuid as _uuid
 from app.models.contraEntry import ContraEntryMaster, ContraEntryLine
 from app.models.bankCash import BankCash
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -73,7 +74,8 @@ def _build_line_payload(line):
         "openingBalance": float(line.opening_balance or 0),
         "debitAmount":    float(line.debit_amount    or 0),
         "creditAmount":   float(line.credit_amount   or 0),
-        "closingBalance": float(line.closing_balance or 0),
+        # money in (Dr) raises a bank / cash balance, money out (Cr) lowers it
+        "closingBalance": float((line.opening_balance or 0) + (line.debit_amount or 0) - (line.credit_amount or 0)),
     }
 
 
@@ -135,6 +137,18 @@ def _acc_label(line):
 # 1. CREATE
 # ══════════════════════════════════════════════════════════════════
 
+def _lines_problem(lines, total_debit, total_credit):
+    if total_debit <= 0:
+        return "Enter the amount"
+    if total_debit != total_credit:
+        return "Total debit must equal total credit"
+    if any(not l.get("accountId") for l in lines):
+        return "Select the account on both lines"
+    if len({int(l["accountId"]) for l in lines}) < 2:
+        return "Debit and credit must be two different accounts"
+    return None
+
+
 def create_contra_entry(data, user_id):
     try:
         project_code = data.get("projectCode")
@@ -151,13 +165,14 @@ def create_contra_entry(data, user_id):
 
         total_debit  = sum(Decimal(str(l.get("debitAmount")  or 0)) for l in lines_data)
         total_credit = sum(Decimal(str(l.get("creditAmount") or 0)) for l in lines_data)
-        if total_debit != total_credit:
-            return res("Total debit must equal total credit", [], 400)
+        problem = _lines_problem(lines_data, total_debit, total_credit)
+        if problem:
+            return res(problem, [], 400)
 
         entry = ContraEntryMaster(
             voucher_no      = _generate_voucher_no(),
             contra_uuid     = str(_uuid.uuid4()),
-            entry_date      = date.today(),
+            entry_date      = parse_entry_date(data.get("entryDate")) or today_ist(),
             project_code    = project_code,
             remarks         = data.get("remarks"),
             total_amount    = total_debit,
@@ -173,7 +188,7 @@ def create_contra_entry(data, user_id):
             opening  = Decimal(str(row.get("openingBalance") or 0))
             debit    = Decimal(str(row.get("debitAmount")    or 0))
             credit   = Decimal(str(row.get("creditAmount")   or 0))
-            closing  = opening - debit + credit
+            closing  = opening + debit - credit
             db.session.add(ContraEntryLine(
                 contra_id       = entry.id,
                 sl_no           = row.get("slNo") or idx,
@@ -195,7 +210,7 @@ def create_contra_entry(data, user_id):
             "contraUuid": entry.contra_uuid,
         }, 201)
 
-    except _link_error() as e:
+    except (ValueError, _link_error()) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -306,11 +321,14 @@ def edit_contra_entry(entry_id, data, user_id):
 
         total_debit  = sum(Decimal(str(l.get("debitAmount")  or 0)) for l in lines_data)
         total_credit = sum(Decimal(str(l.get("creditAmount") or 0)) for l in lines_data)
-        if total_debit != total_credit:
-            return res("Total debit must equal total credit", [], 400)
+        problem = _lines_problem(lines_data, total_debit, total_credit)
+        if problem:
+            return res(problem, [], 400)
 
         if data.get("remarks") is not None:
             entry.remarks = data["remarks"]
+        if data.get("entryDate"):
+            entry.entry_date = parse_entry_date(data["entryDate"])
 
         ContraEntryLine.query.filter_by(contra_id=entry.id).delete()
         db.session.flush()
@@ -319,7 +337,7 @@ def edit_contra_entry(entry_id, data, user_id):
             opening = Decimal(str(row.get("openingBalance") or 0))
             debit   = Decimal(str(row.get("debitAmount")    or 0))
             credit  = Decimal(str(row.get("creditAmount")   or 0))
-            closing = opening - debit + credit
+            closing = opening + debit - credit
             db.session.add(ContraEntryLine(
                 contra_id       = entry.id,
                 sl_no           = row.get("slNo") or idx,
@@ -344,7 +362,7 @@ def edit_contra_entry(entry_id, data, user_id):
 
         return res("Contra entry updated", {"id": entry.id, "voucherNo": entry.voucher_no}, 200)
 
-    except _link_error() as e:
+    except (ValueError, _link_error()) as e:
         db.session.rollback()
         return res(str(e), [], 400)
     except Exception as e:
@@ -398,12 +416,11 @@ def submit_contra_entry(entry_id, user_id):
 
         if entry.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("contra_entry", entry.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for ContraEntry {entry.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("contra_entry", entry.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -466,12 +483,11 @@ def approve_contra_entry(entry_id, approved_by, comments=None):
 
         if entry.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("contra_entry", entry.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for CE {entry.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("contra_entry", entry.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 

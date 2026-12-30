@@ -7,6 +7,7 @@ import uuid as _uuid
 
 from app.models.paymentVoucher  import PaymentVoucherMaster, PaymentVoucherItem, PaymentVoucherGst
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -155,7 +156,7 @@ def create_payment_voucher(data, user_id):
         pvm = PaymentVoucherMaster(
             payment_vouch_no     = payment_vouch_no,
             payment_vouch_uuid   = payment_vouch_uuid,
-            payment_date         = _parse_date(data.get("paymentDate")) or date.today(),
+            payment_date         = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
             project_code         = project_code,
             vendor_id            = data.get("vendorId") or None,
             payment_mode         = data.get("paymentMode"),
@@ -208,7 +209,7 @@ def create_payment_voucher(data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -262,7 +263,7 @@ def get_payment_voucher_list(data):
         return res("Payment voucher list fetched", result, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -276,7 +277,7 @@ def get_payment_voucher_details(pvm_id):
             return res("Payment voucher not found", [], 404)
         return res("Payment voucher details fetched", _build_detail_payload(pvm), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -290,7 +291,7 @@ def get_payment_voucher_by_uuid(voucher_uuid):
             return res("Payment voucher not found", [], 404)
         return res("Payment voucher details fetched", _build_detail_payload(pvm), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -326,7 +327,7 @@ def edit_payment_voucher(pvm_id, data, user_id):
             ("paymentRemarks", "payment_remarks"),
         ]:
             if data.get(key) is not None:
-                val = _parse_date(data[key]) if attr == "payment_date" else (data[key] or None)
+                val = parse_entry_date(data[key], "Payment date") if attr == "payment_date" else (data[key] or None)
                 setattr(pvm, attr, val)
 
         PaymentVoucherItem.query.filter_by(payment_voucher_id=pvm.id).delete()
@@ -381,7 +382,7 @@ def edit_payment_voucher(pvm_id, data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -430,12 +431,11 @@ def submit_payment_voucher(pvm_id, user_id):
 
         if pvm.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("payment_voucher", pvm.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for PaymentVoucher {pvm.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("payment_voucher", pvm.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -463,10 +463,10 @@ def submit_payment_voucher(pvm_id, user_id):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -515,12 +515,11 @@ def approve_payment_voucher(pvm_id, approved_by, comments=None):
 
         if pvm.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("payment_voucher", pvm.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for PV {pvm.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("payment_voucher", pvm.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -560,10 +559,10 @@ def approve_payment_voucher(pvm_id, approved_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -622,10 +621,10 @@ def reback_payment_voucher(pvm_id, reback_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -686,10 +685,10 @@ def reject_payment_voucher(pvm_id, rejected_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -726,7 +725,7 @@ def get_payment_voucher_history(pvm_id):
         }, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -741,7 +740,7 @@ def get_payment_voucher_my_approval_status(pvm_id, user_id):
         data = get_my_approval_status(pvm.project_code, _MODULE, pvm, user_id)
         return res("Approval status", data, 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 def delete_payment_voucher(voucher_id):
@@ -764,7 +763,7 @@ def delete_payment_voucher(voucher_id):
         return res("Payment Voucher deleted successfully", [], 200)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)

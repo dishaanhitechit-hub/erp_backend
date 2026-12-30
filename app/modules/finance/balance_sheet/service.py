@@ -212,6 +212,14 @@ def get_balance_sheet(args):
         b_ids = [k[1] for k in bal if k[0] == "BankCash" and k[1]]
         banks = {b.id: b for b in BankCash.query.filter(BankCash.id.in_(b_ids)).all()} if b_ids else {}
         bank_accounts, bank_total, cash_total = [], Decimal("0"), Decimal("0")
+        # CC codes kept in the Bank Accounts / Cash-in-hand sub-groups
+        for code, label, net in A.pop("BANK", []):
+            if net < 0:
+                L["C3"].append((code, f"{label} (overdrawn)", -net))
+            else:
+                bank_accounts.append({"code": code, "name": label, "balance": _r(net)})
+                bank_total += net
+        cash_total += _sum(A.pop("CASH", []))
         for (t, bid), net in bal.items():
             if t != "BankCash" or not net:
                 continue

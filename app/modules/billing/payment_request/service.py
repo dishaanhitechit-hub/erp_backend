@@ -258,12 +258,25 @@ def _brr_adjusted(brr_id):
     return adjusted_on_brr(brr_id)
 
 
+def _brr_debit_notes(brr_ids):
+    """{brr id: approved debit notes of its vendor} — already taken off the vendor's
+    account, so it can't be requested for payment any more."""
+    from app.models.debitNote import DebitNoteMaster
+    rows = (db.session.query(DebitNoteMaster.brr_id, func.sum(DebitNoteMaster.total_amount))
+            .join(BrrMaster, BrrMaster.id == DebitNoteMaster.brr_id)
+            .filter(DebitNoteMaster.brr_id.in_(list(brr_ids)), DebitNoteMaster.workflow_status == "Approved",
+                    DebitNoteMaster.vendor_id == BrrMaster.vendor_id)
+            .group_by(DebitNoteMaster.brr_id))
+    return {k: _q(v) for k, v in rows}
+
+
 def brr_request_balance(brr_id):
-    """BRR bill amount not yet requested (requests + advance adjustments)."""
+    """BRR bill amount not yet requested (requests + advance adjustments + debit notes)."""
     brr = BrrMaster.query.get(brr_id)
     if not brr:
         return Decimal("0.00")
-    return _brr_bill_amount(brr) - _sum_requested(_brr_filters(brr_id)) - _brr_adjusted(brr_id)
+    return (_brr_bill_amount(brr) - _sum_requested(_brr_filters(brr_id)) - _brr_adjusted(brr_id)
+            - _brr_debit_notes([brr_id]).get(brr_id, Decimal("0.00")))
 
 
 def _brr_figures(brr_ids, exclude_id=None):
@@ -273,8 +286,11 @@ def _brr_figures(brr_ids, exclude_id=None):
     from app.modules.finance.advance_adjustment.service import adjusted_on_brrs
     ids = list(brr_ids)
     zero = Decimal("0.00")
-    out = {i: {"approved_brb": None, "linked_brb": None, "adjusted": zero, "requested": zero, "approved": zero}
+    out = {i: {"approved_brb": None, "linked_brb": None, "adjusted": zero, "requested": zero, "approved": zero,
+               "debit_notes": zero}
            for i in ids}
+    for brr_id, amount in _brr_debit_notes(ids).items():
+        out[brr_id]["debit_notes"] = amount
     for brb in (BrbMaster.query
                 .filter(BrbMaster.brr_id.in_(ids), BrbMaster.workflow_status.notin_(("Rejected", "Cancelled")))
                 .order_by(BrbMaster.id.desc())):
@@ -329,7 +345,8 @@ def _brr_summary(brr, exclude_id=None, figures=None):
         "requestedAmount": float(requested),   # other active requests + advance adjusted
         "advanceAdjusted": float(adjusted),
         "approvedAmount":  float(fig["approved"] + adjusted),
-        "balanceAmount":   float(bill - requested),
+        "debitNoteAmount": float(fig["debit_notes"]),
+        "balanceAmount":   float(bill - requested - fig["debit_notes"]),
     }
 
 
@@ -337,7 +354,8 @@ def _validate_brr(brr, requested, deduction, exclude_id=None):
     if brr.workflow_status != "Approved":
         raise ValueError(f"BRR {brr.brr_no} is not Approved")
     bill     = _brr_bill_amount(brr)
-    previous = _sum_requested(_brr_filters(brr.id), exclude_id) + _brr_adjusted(brr.id)
+    previous = (_sum_requested(_brr_filters(brr.id), exclude_id) + _brr_adjusted(brr.id)
+                + _brr_debit_notes([brr.id]).get(brr.id, Decimal("0.00")))
     _check_amounts(f"BRR {brr.brr_no}", bill, previous, requested, deduction)
     return bill, previous
 

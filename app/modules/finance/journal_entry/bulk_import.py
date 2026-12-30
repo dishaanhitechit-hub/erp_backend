@@ -43,7 +43,6 @@ _TYPE_ALIASES = {
     "cc": "CC", "cccode": "CC", "costcentre": "CC", "costcenter": "CC", "expense": "CC",
     "vendor": "Vendor", "ledger": "Vendor", "party": "Vendor", "supplier": "Vendor",
     "creditor": "Vendor", "debtor": "Vendor", "subcontractor": "Vendor",
-    "customer": "Customer", "client": "Customer",
 }
 
 _DRCR_ALIASES = {"dr": "Dr", "debit": "Dr", "d": "Dr", "cr": "Cr", "credit": "Cr", "c": "Cr"}
@@ -146,7 +145,7 @@ class _Lookups:
 
 # ── core validation ──────────────────────────────────────────────
 
-def _validate(rows, client_name):
+def _validate(rows):
     """Group rows into vouchers and validate. Pure function except lookups."""
     # pre-normalise
     norm = []
@@ -253,11 +252,7 @@ def _validate(rows, client_name):
             account_name = None
             resolved_type = acc_type
             if n["_typeBad"]:
-                errs.append(f"Account Type must be CC, Vendor or Customer (got '{n['accountType']}')")
-            elif acc_type == "Customer":
-                account_name = client_name or n["accountCode"] or None
-                if not account_name:
-                    errs.append("Project has no client name set — cannot use Customer")
+                errs.append(f"Account Type must be CC or Vendor (got '{n['accountType']}')")
             elif not n["accountCode"]:
                 errs.append("Account Code is required")
             else:
@@ -358,7 +353,7 @@ def validate_bulk_journal(data, user_id):
         project, rows, err = _precheck(data, user_id)
         if err:
             return err
-        vouchers = _validate(rows, project.client_name)
+        vouchers = _validate(rows)
         if len(vouchers) > MAX_VOUCHERS:
             return res(f"Too many vouchers ({len(vouchers)}). Max {MAX_VOUCHERS} per upload.", [], 400)
         return res("Validated", {"summary": _summary(vouchers), "vouchers": vouchers}, 200)
@@ -375,7 +370,7 @@ def import_bulk_journal(data, user_id):
         project, rows, err = _precheck(data, user_id)
         if err:
             return err
-        vouchers = _validate(rows, project.client_name)
+        vouchers = _validate(rows)
         if len(vouchers) > MAX_VOUCHERS:
             return res(f"Too many vouchers ({len(vouchers)}). Max {MAX_VOUCHERS} per upload.", [], 400)
 
@@ -412,7 +407,6 @@ def import_bulk_journal(data, user_id):
                         dr_cr         = r["drCr"],
                         cc_id         = r["accountId"] if t == "CC" else None,
                         vendor_id     = r["accountId"] if t == "Vendor" else None,
-                        customer_ref  = r["accountName"] if t == "Customer" else None,
                         debit_amount  = Decimal(str(r["debit"] or 0)),
                         credit_amount = Decimal(str(r["credit"] or 0)),
                     ))

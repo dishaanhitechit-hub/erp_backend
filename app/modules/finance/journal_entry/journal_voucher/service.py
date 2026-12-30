@@ -12,6 +12,7 @@ from app.models.journalVoucher import PettyCashJournalVoucher, PettyCashJournalL
 from app.models.pettyCashDocketVoucher import PettyCashDocketVoucher, PettyCashDocketVoucherDetail
 from app.models.bankCash import BankCash
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -74,9 +75,22 @@ def _generate_voucher_no():
 
 
 def _journalized_detail_ids():
-    """All docket_detail_ids already assigned to any journal line (any status)."""
-    rows = db.session.query(PettyCashJournalLine.docket_detail_id).all()
+    """docket_detail_ids held by a live Bulk Docket. A rejected or cancelled one
+    holds nothing: its docket lines can be grouped again."""
+    rows = (db.session.query(PettyCashJournalLine.docket_detail_id)
+            .join(PettyCashJournalVoucher, PettyCashJournalVoucher.id == PettyCashJournalLine.journal_voucher_id)
+            .filter(PettyCashJournalVoucher.workflow_status.notin_(("Rejected", "Cancelled"))).all())
     return {r[0] for r in rows}
+
+
+def _take_from_dead(lines_data):
+    """A docket line can sit in one Bulk Docket only (unique in the table), so
+    take it out of the rejected / cancelled one that still lists it."""
+    ids = [i for i in (_parse_int(l.get("docketDetailId")) for l in lines_data) if i]
+    dead = db.session.query(PettyCashJournalVoucher.id).filter(
+        PettyCashJournalVoucher.workflow_status.in_(("Rejected", "Cancelled")))
+    PettyCashJournalLine.query.filter(PettyCashJournalLine.docket_detail_id.in_(ids),
+                                      PettyCashJournalLine.journal_voucher_id.in_(dead)).delete(synchronize_session=False)
 
 
 def _build_line(line):
@@ -127,6 +141,16 @@ def _validate_lines(fund_source, lines_data):
 
     if None in docket_ids or None in detail_ids:
         return "Each line must have docketVoucherId and docketDetailId"
+
+    # a docket line is booked with its own amount, so it must be settled with it too
+    amounts = dict(db.session.query(PettyCashDocketVoucherDetail.id, PettyCashDocketVoucherDetail.amount)
+                   .filter(PettyCashDocketVoucherDetail.id.in_(detail_ids)))
+    for l, did in zip(lines_data, detail_ids):
+        if did not in amounts:
+            return f"Docket line {did} not found"
+        if abs(Decimal(str(l.get("amount") or 0)) - Decimal(str(amounts[did] or 0))) > Decimal("0.01"):
+            return (f"{l.get('ccCode') or 'Line'}: amount {l.get('amount')} is not the docket's amount "
+                    f"({float(amounts[did] or 0):,.2f})")
 
     if fund_source == "Bank":
         if len(docket_ids) > 1:
@@ -227,7 +251,7 @@ def create_journal_voucher(data, user_id):
         if not fund_source:
             return res("fundSource required", [], 400)
         try:
-            voucher_date = parse_date(data.get("voucherDate"), "voucherDate") or date.today()
+            voucher_date = parse_entry_date(data.get("voucherDate"), "Voucher date") or today_ist()
         except ValueError as ve:
             return res(str(ve), [], 400)
 
@@ -262,6 +286,7 @@ def create_journal_voucher(data, user_id):
             created_by      = user_id,
         )
         db.session.add(jv)
+        _take_from_dead(lines_data)
         db.session.flush()
 
         for idx, l in enumerate(lines_data, start=1):
@@ -378,7 +403,7 @@ def edit_journal_voucher(journal_id, data, user_id):
         if not is_creator(jv.project_code, _MODULE, user_id):
             return res("You are not authorized to edit this journal voucher", [], 403)
         try:
-            new_voucher_date = parse_date(data.get("voucherDate"), "voucherDate")
+            new_voucher_date = parse_entry_date(data.get("voucherDate"), "Voucher date")
         except ValueError as ve:
             return res(str(ve), [], 400)
 
@@ -395,6 +420,7 @@ def edit_journal_voucher(journal_id, data, user_id):
                 return res(f"Detail row {did} is already added in another journal", [], 400)
 
         PettyCashJournalLine.query.filter_by(journal_voucher_id=jv.id).delete()
+        _take_from_dead(lines_data)
         db.session.flush()
 
         total = Decimal("0")

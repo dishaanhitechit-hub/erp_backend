@@ -266,20 +266,22 @@ def get_pl_report(args):
         from_date    = _parse_date(args.get("fromDate"))
         to_date      = _parse_date(args.get("toDate"))
 
-        # ── A. SALE — total approved sale order amount → placed under CRIN ──
+        # Order and budget are the value of the contract, not of a period: every
+        # one approved up to the To date counts, whatever the From date.
+        # ── A. SALE — approved sale orders without GST (like all the other columns) → CRIN ──
         so_query = OgSaleOrderMaster.query.filter(
             OgSaleOrderMaster.workflow_status == "Approved",
             OgSaleOrderMaster.status          == "Active",
         )
         if project_code:
             so_query = so_query.filter(OgSaleOrderMaster.project_code == project_code)
-        if from_date:
-            so_query = so_query.filter(OgSaleOrderMaster.og_sale_order_date >= from_date)
         if to_date:
             so_query = so_query.filter(OgSaleOrderMaster.og_sale_order_date <= to_date)
 
         sale_total = so_query.with_entities(
-            db.func.coalesce(db.func.sum(OgSaleOrderMaster.total_amount), 0)
+            db.func.coalesce(db.func.sum(func.coalesce(
+                OgSaleOrderMaster.basic_amount,
+                OgSaleOrderMaster.total_amount - func.coalesce(OgSaleOrderMaster.gst_amount, 0))), 0)
         ).scalar()
         sale_order_value = float(sale_total or 0)
 
@@ -291,8 +293,6 @@ def get_pl_report(args):
         )
         if project_code:
             bm_filter = bm_filter.filter(BudgetMaster.project_code == project_code)
-        if from_date:
-            bm_filter = bm_filter.filter(BudgetMaster.budget_date >= from_date)
         if to_date:
             bm_filter = bm_filter.filter(BudgetMaster.budget_date <= to_date)
         from app.modules.project_mgmt.contract.budget.service import budget_amounts_by_cc
@@ -305,7 +305,8 @@ def get_pl_report(args):
                 db.func.sum(PurchaseBillItem.basic_amount).label("total"),
             )
             .join(PurchaseBillMaster, PurchaseBillItem.purchase_bill_id == PurchaseBillMaster.id)
-            .filter(PurchaseBillMaster.workflow_status == "Approved")
+            .filter(PurchaseBillMaster.workflow_status == "Approved",
+                    ~PurchaseBillMaster.mode.ilike("%proforma%"))
         )
         if project_code:
             pb_query = pb_query.filter(PurchaseBillMaster.project_code == project_code)

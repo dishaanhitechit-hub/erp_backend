@@ -34,7 +34,7 @@ from app.models.user import User
 from app.modules.asset_management.common import AssetError
 from app.modules.finance.accounting.stock_ledger_service import StockLedgerError
 from app.modules.communication import whatsapp_events as wa
-from app.utils.date_utils import parse_date
+from app.utils.date_utils import parse_entry_date, today_ist
 
 logger = logging.getLogger(__name__)
 
@@ -492,6 +492,12 @@ def get_stock_items_for_gin(data):
 # 3. CREATE GIN
 # ══════════════════════════════════════════════════════════════════
 
+def _gin_stock_problem(gin):
+    from app.modules.finance.accounting.stock_posting_rules import gin_stock_problem
+    db.session.expire(gin, ["items"])
+    return gin_stock_problem(gin)
+
+
 def create_gin(data, user_id, files=None):
     try:
         project_code = data.get("projectCode")
@@ -534,7 +540,7 @@ def create_gin(data, user_id, files=None):
         gin = GinMaster(
             gin_no=gin_no,
             gin_uuid=new_uuid,
-            gin_date=data.get("ginDate"),
+            gin_date=parse_entry_date(data.get("ginDate"), "GIN date") or today_ist(),
             project_code=project_code,
             issue_category=issue_category,
             item_category=data.get("itemCategory"),
@@ -617,6 +623,11 @@ def create_gin(data, user_id, files=None):
                 gin_assets.mark_po_line(gin, gin_item, order_item, row)
 
         gin_assets.check_lines(gin)
+        db.session.flush()
+        problem = _gin_stock_problem(gin)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
         db.session.commit()
 
         return res(
@@ -862,7 +873,11 @@ def submit_gin(gin_id, submitted_by=None):
         if gin.workflow_status == "Approved":
             db.session.flush()
             from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
-            from app.modules.finance.accounting.posting_engine import post_document
+            from app.modules.finance.accounting.posting_engine import post_or_error
+            problem = _gin_stock_problem(gin)      # stock may have gone since it was saved
+            if problem:
+                db.session.rollback()
+                return res(problem, [], 400)
             try:
                 post_gin_stock(gin.id, user_id=submitted_by)
             except Exception as e:
@@ -871,10 +886,10 @@ def submit_gin(gin_id, submitted_by=None):
                 if isinstance(e, StockLedgerError):          # e.g. the chosen batch ran out meanwhile
                     return res(f"Not approved. {e}", [], 409)
                 return res(f"GIN approved but stock posting failed: {e}", [], 500)
-            try:
-                post_document("gin", gin.id, user_id=submitted_by)
-            except Exception as e:
-                logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
+            err = post_or_error("gin", gin.id, submitted_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
             # asset register (loan / site transfer / vendor return): same transaction
             from app.modules.asset_management.gin_assets import on_gin_approved
             try:
@@ -989,7 +1004,11 @@ def approve_gin(gin_id, approved_by=None, comments=None):
             db.session.flush()
 
             from app.modules.finance.accounting.stock_posting_rules import post_gin_stock
-            from app.modules.finance.accounting.posting_engine import post_document
+            from app.modules.finance.accounting.posting_engine import post_or_error
+            problem = _gin_stock_problem(gin)      # stock may have gone since it was saved
+            if problem:
+                db.session.rollback()
+                return res(problem, [], 400)
             try:
                 post_gin_stock(gin.id, user_id=approved_by)
             except Exception as e:
@@ -998,10 +1017,10 @@ def approve_gin(gin_id, approved_by=None, comments=None):
                 if isinstance(e, StockLedgerError):          # e.g. the chosen batch ran out meanwhile
                     return res(f"Not approved. {e}", [], 409)
                 return res(f"Approval saved but stock posting failed: {e}", [], 500)
-            try:
-                post_document("gin", gin.id, user_id=approved_by)
-            except Exception as e:
-                logger.warning(f"Accounting posting failed for GIN {gin.id}: {e}")
+            err = post_or_error("gin", gin.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
             from app.modules.asset_management.gin_assets import on_gin_approved
             try:
                 on_gin_approved(gin, approved_by)
@@ -1260,7 +1279,7 @@ def edit_gin(gin_id, data, user_id, files=None):
 
         # update header
         if data.get("ginDate"):
-            gin.gin_date = parse_date(data.get("ginDate"), "ginDate")
+            gin.gin_date = parse_entry_date(data.get("ginDate"), "GIN date")
         if data.get("issueCategory"):
             gin.issue_category = data.get("issueCategory")
         if data.get("itemCategory"):
@@ -1362,6 +1381,11 @@ def edit_gin(gin_id, data, user_id, files=None):
                 gin_assets.mark_po_line(gin, gin_item, order_item, row)
 
         gin_assets.check_lines(gin)
+        db.session.flush()
+        problem = _gin_stock_problem(gin)
+        if problem:
+            db.session.rollback()
+            return res(problem, [], 400)
 
         if gin.workflow_status == "Reback":
             gin.correction_sent_at = None

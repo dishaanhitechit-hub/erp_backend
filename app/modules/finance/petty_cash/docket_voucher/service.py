@@ -17,6 +17,7 @@ from app.models.pettyCashBudget import PettyCashBudget, PettyCashBudgetDetail
 from app.models.bankCash import BankCash, BankCashProject
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.response import res
+from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -206,7 +207,7 @@ def get_budget_rows_for_voucher(budget_id):
         }, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -272,7 +273,7 @@ def create_petty_cash_docket_voucher(data, user_id, files=None):
         voucher = PettyCashDocketVoucher(
             voucher_uuid    = str(_uuid.uuid4()),
             voucher_no      = _generate_voucher_no(),
-            voucher_date    = _parse_date(data.get("voucherDate")) or date.today(),
+            voucher_date    = parse_entry_date(data.get("voucherDate"), "Voucher date") or today_ist(),
             budget_id       = budget_id,
             expenses_by     = expenses_by,
             mode_of_payment = mode_of_payment,
@@ -318,7 +319,7 @@ def create_petty_cash_docket_voucher(data, user_id, files=None):
         return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -399,7 +400,7 @@ def get_petty_cash_docket_voucher_list(data):
         return res("Docket voucher list fetched", {"list": result}, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -413,7 +414,7 @@ def get_petty_cash_docket_voucher_details(voucher_id):
             return res("Docket voucher not found", [], 404)
         return res("Docket voucher fetched", _build_payload(voucher), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -427,7 +428,7 @@ def get_petty_cash_docket_voucher_by_uuid(voucher_uuid):
             return res("Docket voucher not found", [], 404)
         return res("Docket voucher fetched", _build_payload(voucher), 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -452,7 +453,7 @@ def edit_petty_cash_docket_voucher(voucher_id, data, user_id, files=None):
             return res("At least one detail row required", [], 400)
 
         if data.get("voucherDate"):
-            voucher.voucher_date = _parse_date(data["voucherDate"]) or voucher.voucher_date
+            voucher.voucher_date = parse_entry_date(data["voucherDate"], "Voucher date") or voucher.voucher_date
         if data.get("expensesBy"):
             voucher.expenses_by = data["expensesBy"]
         if data.get("modeOfPayment"):
@@ -543,7 +544,7 @@ def edit_petty_cash_docket_voucher(voucher_id, data, user_id, files=None):
         return res(str(e), [], 400)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -607,10 +608,10 @@ def submit_petty_cash_docket_voucher(voucher_id, user_id):
         return res(str(e), [], 400)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 
@@ -696,10 +697,10 @@ def approve_petty_cash_docket_voucher(voucher_id, approved_by, comments=None):
         return res(str(e), [], 400)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -737,10 +738,10 @@ def reback_petty_cash_docket_voucher(voucher_id, reback_by, comments=None):
 
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -786,10 +787,10 @@ def reject_petty_cash_docket_voucher(voucher_id, rejected_by, comments=None):
         return res(str(e), [], 400)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -826,7 +827,7 @@ def get_petty_cash_docket_voucher_history(voucher_id):
         }, 200)
 
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -841,7 +842,7 @@ def get_petty_cash_docket_voucher_my_approval_status(voucher_id, user_id):
         data = get_my_approval_status(voucher.project_code, _MODULE, voucher, user_id)
         return res("Approval status", data, 200)
     except Exception as e:
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
 
 def delete_petty_cash_voucher(voucher_id):
@@ -864,7 +865,7 @@ def delete_petty_cash_voucher(voucher_id):
         return res("Petty Cash Voucher deleted successfully", [], 200)
     except SQLAlchemyError as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)

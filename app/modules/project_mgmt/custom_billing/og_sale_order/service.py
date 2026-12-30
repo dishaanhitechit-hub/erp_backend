@@ -866,7 +866,13 @@ def delete_og_sale_order(order_id):
         return res(str(e), [], 500)
 
 
-_TRADE_RECEIVABLES_SG = 81
+def _trade_receivables_sg():
+    """Id of the Trade Receivables sub-group, by its name (81 is its id in the
+    database this was first written for)."""
+    from app.models.category_group import SubGroupMaster
+    row = (SubGroupMaster.query.filter(SubGroupMaster.sub_group_name.ilike("trade receivable%"))
+           .order_by(SubGroupMaster.id).first())
+    return row.id if row else 81
 
 
 def get_revenue_cc_list():
@@ -874,7 +880,7 @@ def get_revenue_cc_list():
     try:
         ccs = (
             CCCode.query
-            .filter(CCCode.sub_group_id == _TRADE_RECEIVABLES_SG)
+            .filter(CCCode.sub_group_id == _trade_receivables_sg())
             .filter(CCCode.pl_linked == True)
             .order_by(CCCode.cc_code)
             .all()

@@ -69,7 +69,7 @@ def api_approved_journal_vouchers():
 @bill_payment_bp.route("/journal-voucher-items/<int:je_id>", methods=["GET"])
 @login_required
 def api_journal_voucher_payment_items(je_id):
-    return get_journal_voucher_payment_items(je_id)
+    return get_journal_voucher_payment_items(je_id, request.args.get("vendorId", type=int))
 
 
 # ── LOOKUP: DR lines for multiple journal entries ─────────────────
@@ -80,7 +80,7 @@ def api_journal_voucher_payment_items_multi():
     je_ids = []
     for v in raw:
         je_ids.extend(x.strip() for x in v.split(",") if x.strip())
-    return get_journal_vouchers_payment_items_multi(je_ids)
+    return get_journal_vouchers_payment_items_multi(je_ids, request.args.get("vendorId", type=int))
 
 
 # ── 1. CREATE ─────────────────────────────────────────────────────

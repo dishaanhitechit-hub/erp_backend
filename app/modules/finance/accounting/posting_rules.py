@@ -35,8 +35,6 @@ from decimal import Decimal
 from app.models.cc_code import CCCode
 
 
-_GST_CC_CACHE = {}
-
 def _resolve_gst_cc(direction, gst_type):
     """
     Resolve the dedicated GST CC code for accounting posting.
@@ -46,27 +44,16 @@ def _resolve_gst_cc(direction, gst_type):
 
     Primary: looks up by CCCode.gst_account_type (e.g. "INPUT_SGST").
     Fallback: pattern-matches cc_name (e.g. "%Input%SGST%").
+    Read fresh every time: the server runs several processes, and a remembered
+    code kept posting to the old account after the master was changed.
     """
-    key = (direction, gst_type.upper())
-    if key in _GST_CC_CACHE:
-        return _GST_CC_CACHE[key]
-
     gst_account_type = f"{direction.upper()}_{gst_type.upper()}"
-
-    cc = CCCode.query.filter_by(gst_account_type=gst_account_type).first()
-
+    cc = (CCCode.query.filter_by(gst_account_type=gst_account_type)
+          .order_by(CCCode.id).first())
     if not cc:
         pattern = f"%{direction}%{gst_type.upper()}%"
-        cc = CCCode.query.filter(CCCode.cc_name.ilike(pattern)).first()
-
-    result = cc.cc_code if cc else None
-    _GST_CC_CACHE[key] = result
-    return result
-
-
-def clear_gst_cc_cache():
-    """Clear the GST CC cache (call after CC master changes)."""
-    _GST_CC_CACHE.clear()
+        cc = CCCode.query.filter(CCCode.cc_name.ilike(pattern)).order_by(CCCode.id).first()
+    return cc.cc_code if cc else None
 
 
 def _resolve_cc_id(cc_code_str):
@@ -465,9 +452,10 @@ def _gst_tag(gst_type, fallback):
     return (_resolve_gst_cc("Input", key) if key else None) or fallback
 
 
-def _receipt_cc_rows(bpr):
+def _receipt_cc_rows(bpr, skip_ids=()):
     """[(cc_code, amount)] from a bill / voucher payment's own rows."""
-    rows = [(i.cc_code, _d(i.current_amount)) for i in bpr.items if _d(i.current_amount) > 0]
+    rows = [(i.cc_code, _d(i.current_amount)) for i in bpr.items
+            if _d(i.current_amount) > 0 and i.id not in skip_ids]
     for g in bpr.gst_lines:
         if g.is_selected and _d(g.current_amount) > 0:
             rows.append((_gst_tag(g.gst_type, g.cc_code) or g.cc_code, _d(g.current_amount)))
@@ -494,6 +482,34 @@ def _fit_cc_parts(rows, total):
     return [(cc, amt) for cc, amt in parts if amt > 0] or [(None, total)]
 
 
+def _direct_payment_rows(bpr):
+    """
+    [(cc_code, amount, item id)] of the rows that pay a SINGLE ENTRY journal
+    (Dr lines only). Such a journal has no creditor and posted nothing, so its
+    payment books the expense itself: Dr expense CC / Cr bank — never Dr vendor,
+    which left the expense out of the P&L and a false debit on the vendor.
+    A Bulk Docket's rows clear Docket Clearing (the docket booked the expense).
+    """
+    if bpr.payment_type != "voucher":
+        return []
+    from app.models.journalEntry import JournalEntryLine, JournalEntryMaster
+    line_ids = [i.je_line_id for i in bpr.items if i.je_line_id]
+    if not line_ids:
+        return []
+    jes = {l.id: l.journal_id for l in JournalEntryLine.query.filter(JournalEntryLine.id.in_(line_ids)).all()}
+    single = {}
+    for je in JournalEntryMaster.query.filter(JournalEntryMaster.id.in_(set(jes.values()))).all():
+        if not any(l.dr_cr == "Cr" for l in je.lines):
+            single[je.id] = je.entry_mode
+    out = []
+    for i in bpr.items:
+        je_id = jes.get(i.je_line_id)
+        if je_id in single and _d(i.current_amount) > 0:
+            cc = DOCKET_CLEARING_CC if single[je_id] == "bulk_docket" else i.cc_code
+            out.append((cc, _d(i.current_amount), i.id))
+    return out
+
+
 def _post_bill_payment_bill(source_id):
     from app.models.billPaymentReceipt import BillPaymentReceiptMaster
 
@@ -514,6 +530,16 @@ def _post_bill_payment_bill(source_id):
     #   Cr Bank     total
     gross = total + discount - round_off
 
+    direct = _direct_payment_rows(bpr)
+    for cc, amt, item_id in direct:
+        lines.append(_cc_line(
+            cc, "Dr", amt,
+            project_code=bpr.project_code,
+            source_line_id=item_id,
+            narration=f"Journal expense paid: {bpr.receipt_no}",
+        ))
+    gross -= sum((amt for _, amt, _ in direct), Decimal("0"))
+
     if gross > 0 and bpr.vendor_id:
         kind = "advance" if bpr.payment_type == "advance" else "bill"
         if kind == "advance":
@@ -524,7 +550,8 @@ def _post_bill_payment_bill(source_id):
                 narration=f"BPR advance payment: {bpr.receipt_no}",
             ))
         else:
-            cc_rows = _receipt_cc_rows(bpr)
+            direct_ids = {item_id for _, _, item_id in direct}
+            cc_rows = _receipt_cc_rows(bpr, direct_ids)
             for cc, amt in _fit_cc_parts(cc_rows, gross):
                 lines.append(_vendor_line(
                     bpr.vendor_id, "Dr", amt,
@@ -904,6 +931,13 @@ def _post_journal_entry(source_id):
         from .posting_engine import PostingError
         raise PostingError(f"JournalEntry {source_id} not found")
 
+    from .posting_engine import PostingError
+
+    # Single entry (no Cr line): no creditor yet — booked by its payment
+    # (_direct_payment_rows).
+    if je.lines and not any(l.dr_cr == "Cr" for l in je.lines):
+        return None, []
+
     lines = []
 
     is_bulk_docket = je.entry_mode == "bulk_docket"
@@ -958,23 +992,12 @@ def _post_journal_entry(source_id):
                     narration=f"JE: {je.voucher_no}",
                 ))
 
-        elif jel.account_type == "Customer":
-            # customer_ref is free-text; post as CC to a Sundry Debtors account
-            # (JE customer lines have no FK — best effort)
-            if _d(jel.debit_amount) > 0:
-                lines.append(_cc_line(
-                    "CASD", "Dr", _d(jel.debit_amount),
-                    project_code=je.project_code,
-                    source_line_id=jel.id,
-                    narration=f"JE customer: {jel.customer_ref or ''}",
-                ))
-            if _d(jel.credit_amount) > 0:
-                lines.append(_cc_line(
-                    "CASD", "Cr", _d(jel.credit_amount),
-                    project_code=je.project_code,
-                    source_line_id=jel.id,
-                    narration=f"JE customer: {jel.customer_ref or ''}",
-                ))
+        else:
+            # a line without an account (or an old free-text client line) can't
+            # be in the books: say so instead of leaving the voucher unposted
+            raise PostingError(
+                f"Journal {je.voucher_no}, line {jel.sl_no}: no CC code or vendor selected"
+                + (f" (client '{jel.customer_ref}')" if jel.customer_ref else ""))
 
     header = {
         "posting_date": je.entry_date,

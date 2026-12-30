@@ -36,7 +36,7 @@ from app.models.user import User
 from app.modules.asset_management.common import AssetError
 from app.modules.asset_management.registration import asset_tracking, grn_line_tracking, grn_tracking_out
 from app.modules.communication import whatsapp_events as wa
-from app.utils.date_utils import parse_date, parse_datetime as _parse_datetime
+from app.utils.date_utils import parse_date, parse_datetime as _parse_datetime, parse_entry_date, today_ist
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -362,7 +362,7 @@ def create_grn(data, user_id, files=None):
 
             grn_no=grn_no,
             grn_uuid=new_uuid,
-            grn_date=data.get("grnDate"),
+            grn_date=parse_entry_date(data.get("grnDate"), "GRN date") or today_ist(),
             project_code=data.get("projectCode"),
             received_category=data.get("receivedCategory"),
             item_category=data.get("itemCategory"),
@@ -374,7 +374,7 @@ def create_grn(data, user_id, files=None):
             challan_no=data.get("challanNo"),
             challan_date=_parse_datetime(data.get("challanDate")),
             party_bill_no=data.get("partyBillNo"),
-            party_bill_date=data.get("partyBillDate"),
+            party_bill_date=parse_date(data.get("partyBillDate"), "Party bill date"),
             deliver_vehicle_no=data.get("deliverVehicleNo"),
             delivered_concern=data.get("deliveredConcern"),
             unloading_datetime=_parse_datetime(data.get("unloadingDatetime")),
@@ -720,14 +720,18 @@ def submit_grn(grn_id, submitted_by=None):
 
         if grn.workflow_status == "Approved":
             db.session.flush()
+            from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
+            from app.modules.finance.accounting.posting_engine import post_or_error
             try:
-                from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
-                from app.modules.finance.accounting.posting_engine import post_document
                 post_grn_stock(grn.id, user_id=submitted_by)
-                post_document("grn", grn.id, user_id=submitted_by)
             except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Posting failed for GRN {grn.id}: {e}")
+                logger.error(f"Stock posting failed for GRN {grn.id}: {e}")
+                db.session.rollback()
+                return res(f"Approval failed — stock posting error: {e}", [], 500)
+            err = post_or_error("grn", grn.id, submitted_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
             # Asset Code lines → asset register (failure stops the approval)
             from app.modules.asset_management.registration import on_grn_approved
@@ -849,17 +853,17 @@ def approve_grn(grn_id, approved_by=None, comments=None):
             db.session.flush()
 
             from app.modules.finance.accounting.stock_posting_rules import post_grn_stock
-            from app.modules.finance.accounting.posting_engine import post_document
+            from app.modules.finance.accounting.posting_engine import post_or_error
             try:
                 post_grn_stock(grn.id, user_id=approved_by)
             except Exception as e:
                 logger.error(f"Stock posting failed for GRN {grn.id}: {e}")
                 db.session.rollback()
                 return res(f"Approval failed — stock posting error: {e}", [], 500)
-            try:
-                post_document("grn", grn.id, user_id=approved_by)
-            except Exception as e:
-                logger.warning(f"Accounting posting failed for GRN {grn.id}: {e}")
+            err = post_or_error("grn", grn.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
             # Asset Code lines → asset register (failure stops the approval)
             from app.modules.asset_management.registration import on_grn_approved
@@ -1131,7 +1135,7 @@ def edit_grn(grn_id, data, user_id, files=None):
 
         # ── update header fields ───────────────────────────────
         if data.get("grnDate"):
-            grn.grn_date = parse_date(data.get("grnDate"), "grnDate")
+            grn.grn_date = parse_entry_date(data.get("grnDate"), "GRN date")
         if data.get("receivedCategory"):
             grn.received_category = data.get("receivedCategory")
         if data.get("itemCategory"):

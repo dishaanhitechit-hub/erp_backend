@@ -5,6 +5,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.extensions import db
 from app.utils.pagination import paginate_query
 from datetime import datetime
+import re
 import uuid as _uuid
 
 from app.models.saleBill import SaleBillMaster, SaleBillItem, SaleBillGst, SaleBillSource
@@ -12,6 +13,7 @@ from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.cc_code import CCCode
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
+from app.utils.date_utils import parse_entry_date
 from app.modules.work_flow import (
     is_creator,
     is_current_approver,
@@ -52,16 +54,33 @@ def _fy_prefix(invoice_date):
 
 
 def generate_sale_bill_no(project_code, invoice_date):
+    """Next invoice number of the project: the highest one used so far + 1.
+    (Counting the bills gave a number out twice after a draft was deleted.)"""
     prefix = _fy_prefix(invoice_date)
-    count = (
-        db.session.query(func.count(SaleBillMaster.id))
-        .filter(SaleBillMaster.project_code == project_code)
-        .scalar()
-    ) or 0
-    return f"{prefix}{str(count + 1).zfill(3)}{project_code}"
+    pattern = re.compile(rf"^\d{{4}}DH(\d+){re.escape(project_code)}$")
+    used = [m for (no,) in db.session.query(SaleBillMaster.sale_bill_no)
+            .filter(SaleBillMaster.project_code == project_code)
+            if (m := pattern.match(no or ""))]
+    return f"{prefix}{str(max((int(m[1]) for m in used), default=0) + 1).zfill(3)}{project_code}"
 
 
 _DEAD_STATUSES = ("Rejected", "Cancelled")
+
+
+def _tax_invoice():
+    """SQL filter: a proforma only asks for payment — it does not use up the
+    certified bill, so the tax invoice can still be raised for it."""
+    return ~SaleBillMaster.mode.ilike("%proforma%")
+
+
+def _gst_total(items, gst_lines):
+    """GST of the invoice = its selected GST rows, which are what is printed and
+    posted; the item rates only when no GST row was sent."""
+    if gst_lines:
+        return sum((Decimal(str(g.get("gstAmount") or 0)).quantize(Decimal("0.01"))
+                    for g in gst_lines if g.get("isSelected")), Decimal("0"))
+    return sum(((Decimal(str(i.get("basicAmount") or 0)) * Decimal(str(i.get("gstPercent") or 0)) / 100)
+                .quantize(Decimal("0.01")) for i in items), Decimal("0"))
 
 
 def _get_cert_bill_total_billed(cert_bill_id):
@@ -303,7 +322,7 @@ def get_orders_with_pending_bills(data):
                         SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
                     ).filter(
                         SaleBillSource.certified_bill_id == b.id,
-                        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
+                        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
                     ).group_by(SaleBillItem.cc_code).all()
                     for cc, amt in billed_rows:
                         if cc:
@@ -316,7 +335,7 @@ def get_orders_with_pending_bills(data):
                     SaleBillSource, SaleBillSource.sale_bill_id == SaleBillMaster.id
                 ).filter(
                     SaleBillSource.certified_bill_id == b.id,
-                    SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
+                    SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
                 )
                 if exclude_sale_bill_id:
                     lock_q = lock_q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
@@ -451,6 +470,26 @@ def _resolve_sources(data, project_code, exclude_sale_bill_id=None):
     return validated, first_cert_bill, None
 
 
+def _basic_problem(sources_data, items, exclude_sale_bill_id=None):
+    """The invoice clears unbilled revenue (UWIP) by its basic value, so the basic
+    invoiced on a certified bill can never pass the basic certified."""
+    for idx, src in enumerate(sources_data):
+        cert = src["cert_bill"]
+        now = sum((Decimal(str(i.get("basicAmount") or 0)) for i in items if i.get("sourceIndex") == idx), Decimal("0"))
+        q = (db.session.query(func.coalesce(func.sum(SaleBillItem.basic_amount), 0))
+             .join(SaleBillSource, SaleBillSource.id == SaleBillItem.source_id)
+             .join(SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id)
+             .filter(SaleBillSource.certified_bill_id == cert.id,
+                     SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice()))
+        if exclude_sale_bill_id:
+            q = q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
+        certified, before = Decimal(str(cert.this_bill_claim or 0)), Decimal(str(q.scalar() or 0))
+        if now > 0 and now + before > certified + 1:
+            return (f"Certified bill {cert.billing_no or cert.erp_no}: basic {now + before:,.2f} is more than the "
+                    f"certified basic {certified:,.2f}" + (f" ({before:,.2f} already invoiced)" if before else ""))
+    return None
+
+
 def _get_cert_bill_total_billed_excluding(cert_bill_id, exclude_sale_bill_id=None):
     """Sum of basic + prorated GST billed, optionally excluding a sale bill."""
     return _calc_total_billed(cert_bill_id, exclude_sale_bill_id=exclude_sale_bill_id)
@@ -470,7 +509,7 @@ def _calc_total_billed(cert_bill_id, exclude_sale_bill_id=None):
         SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
     ).filter(
         SaleBillSource.certified_bill_id == cert_bill_id,
-        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES),
+        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
     )
     if exclude_sale_bill_id:
         q = q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
@@ -531,23 +570,17 @@ def create_sale_bill(data, user_id):
         if not items and not has_selected_gst:
             return res("At least one BASIC item or GST selection required", [], 400)
 
+        problem = _basic_problem(sources_data, items)
+        if problem:
+            return res(problem, [], 400)
+
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        # GST total: sum of per-item GST amounts (item.basicAmount × item.gstPercent / 100)
-        gst_total = sum(
-            (Decimal(str(i.get("basicAmount") or 0)) * Decimal(str(i.get("gstPercent") or 0)) / 100).quantize(Decimal("0.01"))
-            for i in items
-        )
-        # Fall back to old gst_lines-based computation if no per-item rates
-        if gst_total == 0 and gst_lines:
-            gst_total = sum(
-                Decimal(str(g.get("gstAmount") or 0))
-                for g in gst_lines if g.get("isSelected")
-            )
+        gst_total = _gst_total(items, gst_lines)
         discount  = Decimal(str(data.get("discount")  or 0))
         round_off = Decimal(str(data.get("roundOff")  or 0))
         total     = basic_total + gst_total - discount + round_off
 
-        invoice_date_val = parse_date(data.get("invoiceDate"), "invoiceDate")
+        invoice_date_val = parse_entry_date(data.get("invoiceDate"), "Invoice date")
         sale_bill_no     = generate_sale_bill_no(project_code, invoice_date_val)
         sale_bill_uuid   = str(_uuid.uuid4())
 
@@ -753,7 +786,7 @@ def edit_sale_bill(bill_id, data, user_id):
         if data.get("mode") and data.get("mode") in VALID_MODES:
             bill.mode = data.get("mode")
         if data.get("invoiceDate"):
-            bill.invoice_date = parse_date(data.get("invoiceDate"), "invoiceDate")
+            bill.invoice_date = parse_entry_date(data.get("invoiceDate"), "Invoice date")
         if data.get("referenceDate") is not None:
             bill.reference_date = parse_date(data.get("referenceDate"), "referenceDate")
         if data.get("billToAddress") is not None:
@@ -806,16 +839,13 @@ def edit_sale_bill(bill_id, data, user_id):
                 db.session.flush()
                 source_index_to_id[idx] = source_row.id
 
+            problem = _basic_problem(sources_data, items, exclude_sale_bill_id=bill.id)
+            if problem:
+                db.session.rollback()
+                return res(problem, [], 400)
+
         basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_total = sum(
-            (Decimal(str(i.get("basicAmount") or 0)) * Decimal(str(i.get("gstPercent") or 0)) / 100).quantize(Decimal("0.01"))
-            for i in items
-        )
-        if gst_total == 0 and gst_lines:
-            gst_total = sum(
-                Decimal(str(g.get("gstAmount") or 0))
-                for g in gst_lines if g.get("isSelected")
-            )
+        gst_total = _gst_total(items, gst_lines)
         discount  = Decimal(str(data.get("discount")  or 0))
         round_off = Decimal(str(data.get("roundOff")  or 0))
 
@@ -918,12 +948,11 @@ def submit_sale_bill(bill_id, user_id):
 
         if bill.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("sale_bill", bill.id, user_id)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for SaleBill {bill.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("sale_bill", bill.id, user_id)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
@@ -1006,12 +1035,11 @@ def approve_sale_bill(bill_id, approved_by, comments=None):
 
         if bill.workflow_status == "Approved":
             db.session.flush()
-            try:
-                from app.modules.finance.accounting import post_document
-                post_document("sale_bill", bill.id, approved_by)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f"Accounting posting failed for SB {bill.id}: {e}")
+            from app.modules.finance.accounting import post_or_error
+            err = post_or_error("sale_bill", bill.id, approved_by)
+            if err:
+                db.session.rollback()
+                return res(err, [], 400)
 
         db.session.commit()
 
