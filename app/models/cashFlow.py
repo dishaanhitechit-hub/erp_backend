@@ -24,3 +24,20 @@ class CashFlowWeek(db.Model):
     end_date   = db.Column(db.Date, nullable=False)
     updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CashFlowInput(db.Model):
+    """A figure typed by a person on the Manual Input tab. No row = the system's figure is used."""
+    __tablename__ = "cash_flow_inputs"
+    __table_args__ = (
+        db.UniqueConstraint("scope", "month", "week_no", "field", name="uq_cash_flow_input"),
+    )
+
+    id         = db.Column(db.Integer, primary_key=True)
+    scope      = db.Column(db.String(50), nullable=False)    # "ALL" or project_code
+    month      = db.Column(db.String(7), nullable=False)     # "YYYY-MM"
+    week_no    = db.Column(db.Integer, nullable=False)       # 1..5
+    field      = db.Column(db.String(10), nullable=False)    # inflow / received / outflow / paid
+    amount     = db.Column(db.Numeric(16, 2), nullable=False)
+    updated_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

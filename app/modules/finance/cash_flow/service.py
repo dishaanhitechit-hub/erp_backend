@@ -26,19 +26,24 @@ Bills counted: status Active and workflow Approved or waiting for approval
 (Pending_Lx) — `statuses=approved` for Approved only, `statuses=all` to add
 Drafts. Rejected / Reback / Cancelled are never counted.
 
+Manual Input tab: people can type over the four figures of a week. Only typed
+figures are stored (cash_flow_inputs); they never change the system figures.
+The company view has its own typed figures, not the sum of the projects'.
+
 Scope: projectCode given → that project's bills only. No projectCode → whole
 company (admin only).
 """
 import calendar
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.extensions import db
 from app.models.billPaymentReceipt import BillPaymentReceiptGst, BillPaymentReceiptItem, BillPaymentReceiptMaster
-from app.models.cashFlow import CashFlowWeek
+from app.models.cashFlow import CashFlowInput, CashFlowWeek
 from app.models.project import Project
 from app.models.purchaseBill import PurchaseBillItem, PurchaseBillMaster
 from app.models.saleBill import SaleBillMaster
@@ -49,6 +54,8 @@ COMPANY = "ALL"
 PAGE = "cash_flow"
 ADMIN_ROLES = {"admin", "super_admin"}
 MAX_WEEKS = 5
+INPUT_FIELDS = ("inflow", "received", "outflow", "paid")
+MAX_INPUT = Decimal("99999999999999.99")
 _SPILL = timedelta(days=7)          # a week may start / end up to 7 days outside its month
 _TERMS_LOOKBACK = timedelta(days=400)
 _EXCLUDED = ("Rejected", "Reback", "Cancelled")
@@ -114,6 +121,14 @@ def _saved_weeks(scope, key):
     rows = (CashFlowWeek.query.filter_by(scope=scope, month=key)
             .order_by(CashFlowWeek.week_no).all())
     return [{"weekNo": r.week_no, "start": r.start_date, "end": r.end_date} for r in rows]
+
+
+def _inputs(scope, key):
+    """{week no: {field: typed amount}} of one month."""
+    out = {}
+    for r in CashFlowInput.query.filter_by(scope=scope, month=key):
+        out.setdefault(str(r.week_no), {})[r.field] = _f(r.amount)
+    return out
 
 
 def weeks_for(project_code, y, m):
@@ -363,6 +378,7 @@ def get_cash_flow(params, user):
             "weeksSource": source,
             "canEditWeeks": can_edit,
             "weeks": out_weeks,
+            "inputs": _inputs(project_code or COMPANY, _month_key(y, m)),
             "totals": {
                 "inflow": _f(total_in),
                 "outflow": _f(total_out),
@@ -453,6 +469,59 @@ def reset_weeks(data, user):
         n = CashFlowWeek.query.filter_by(scope=project_code or COMPANY, month=_month_key(*ym)).delete()
         db.session.commit()
         return res("Week ranges reset", {"removed": n}, 200)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
+
+
+def _input_changes(raw, project_code):
+    """([(month, week no, field, Decimal or None)], error)"""
+    if not isinstance(raw, list) or not raw:
+        return None, "Nothing to save"
+    out, weeks = {}, {}
+    for c in raw:
+        c = c if isinstance(c, dict) else {}
+        ym, week_no, field, amount = _parse_month(c.get("month")), c.get("weekNo"), c.get("field"), c.get("amount")
+        if not ym or type(week_no) is not int or field not in INPUT_FIELDS:
+            return None, "Each figure needs month (YYYY-MM), weekNo and field"
+        key = _month_key(*ym)
+        if key not in weeks:
+            weeks[key] = {w["weekNo"] for w in weeks_for(project_code, *ym)[0]}
+        if week_no not in weeks[key]:
+            return None, f"W{week_no} is not a week of {key}"
+        if amount is not None:
+            try:
+                amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+            except InvalidOperation:
+                return None, f"W{week_no}: amount is not a number"
+            if not amount.is_finite() or not (0 <= amount <= MAX_INPUT):
+                return None, f"W{week_no}: amount must be zero or more"
+        out[(key, week_no, field)] = amount
+    return [(*k, v) for k, v in out.items()], None
+
+
+def save_inputs(data, user):
+    """{projectCode?, changes: [{month, weekNo, field, amount}]} — amount null = back to the system figure."""
+    try:
+        project_code = (data.get("projectCode") or "").strip() or None
+        _, can_edit = _access(project_code, user)
+        if not can_edit:
+            return res("Only admins can change the company cash flow" if not project_code
+                       else f"You do not have Cash Flow edit permission in project {project_code}", [], 403)
+        changes, err = _input_changes(data.get("changes"), project_code)
+        if err:
+            return res(err, [], 400)
+        scope = project_code or COMPANY
+        for month, week_no, field, amount in changes:
+            key = {"scope": scope, "month": month, "week_no": week_no, "field": field}
+            if amount is None:
+                CashFlowInput.query.filter_by(**key).delete()
+                continue
+            new = {"amount": amount, "updated_by": user.get("id"), "updated_at": datetime.utcnow()}
+            db.session.execute(pg_insert(CashFlowInput).values(**key, **new)
+                               .on_conflict_do_update(constraint="uq_cash_flow_input", set_=new))
+        db.session.commit()
+        return res("Cash flow figures saved", {"saved": len(changes)}, 200)
     except Exception as e:
         db.session.rollback()
         return res(str(e), [], 500)
