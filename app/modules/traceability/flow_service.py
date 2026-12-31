@@ -978,6 +978,15 @@ def _sales_financials(graph, visible):
         og = c.og_sale_order_id or claim_og.get(c.claim_bill_id)
         if og and _live(c.workflow_status):
             certified[og] += _d(c.bill_total)
+    # held work claimed again is on two claims: count it once, and it is no longer held back
+    from app.modules.project_mgmt.custom_billing.uncertain_allocation.held_work import reclaimed_rows
+    by_id, again = {b.id: b for b in bills}, defaultdict(lambda: ZERO)
+    for r in reclaimed_rows(order_ids=og_so_ids):
+        b = by_id.get(r["billId"])
+        if b is not None:
+            again[b.og_sale_order_id] += r["amount"]
+            basic = _d(b.this_bill_claim)
+            claimed[b.og_sale_order_id] -= r["amount"] * (_d(b.bill_total) / basic if basic else 1)
 
     # Uncertified statement: amount still held back (claim − certified) per order
     held = defaultdict(lambda: ZERO)
@@ -988,7 +997,7 @@ def _sales_financials(graph, visible):
                             .filter(UncertainAllocationLine.og_sale_order_id.in_(og_so_ids),
                                     UncertainAllocationMaster.workflow_status.notin_((REJECTED, "Cancelled")))
                             .group_by(UncertainAllocationLine.og_sale_order_id).all()):
-        held[og] += max(_d(claim) - _d(cert), ZERO)
+        held[og] += max(_d(claim) - _d(cert) - again[og], ZERO)
 
     # Credit notes on this order's invoices reduce what the client owes
     credit, credit_appr = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)

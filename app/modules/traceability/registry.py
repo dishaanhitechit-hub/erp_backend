@@ -373,7 +373,9 @@ EXT_ASSOC_LINKS = [
     (UncertainAllocationLine, "UNCERTIFIED_STATEMENT", "ua_id", "OG_SALE_ORDER", "og_sale_order_id", "Uncertified"),
     (UncertainAllocationLine, "UNCERTIFIED_STATEMENT", "ua_id", "CLAIM_BILL", "billing_id", "Uncertified"),
     (UncertainAllocationLine, "UNCERTIFIED_STATEMENT", "ua_id", "CERTIFIED_BILL", "billing_id", "Uncertified"),
-    (UncertifiedHoldRelease, "UNCERTIFIED_STATEMENT", "ua_id", "CERTIFIED_BILL", "certified_bill_id", "Hold released"),
+    # held work claimed again on a new claim (before 31-12-2026: certified straight from the hold)
+    (UncertifiedHoldRelease, "CLAIM_BILL", "bill_id", "UNCERTIFIED_STATEMENT", "ua_id", "Held work claimed again"),
+    (UncertifiedHoldRelease, "CERTIFIED_BILL", "bill_id", "UNCERTIFIED_STATEMENT", "ua_id", "Hold released"),
 ]
 
 # A journal adjusts one bill named by (ref_bill_type, ref_bill_id) — not a foreign key.

@@ -59,6 +59,39 @@ def _proj(alias, project_code):
     return f" AND {alias}.project_code = :p" if project_code else ""
 
 
+def _held_and_certified(project_code):
+    """Claim rows whose certified qty and qty held on a statement together pass the claim."""
+    from app.models.billingMaster import BillingBoqItem, BillingItem, BillingMaster
+    from app.models.uncertainAllocation import UncertainAllocationLine
+    from app.modules.project_mgmt.custom_billing.uncertain_allocation.held_work import held_on_claims
+    B = BillingMaster
+    claim_id = db.func.coalesce(B.claim_bill_id, B.id)
+    q = db.session.query(claim_id).join(UncertainAllocationLine, UncertainAllocationLine.billing_id == B.id)
+    if project_code:
+        q = q.filter(B.project_code == project_code)
+    held = held_on_claims([r[0] for r in q.distinct()])
+    if not held:
+        return []
+    out = []
+    names = {b.id: b for b in B.query.filter(B.id.in_(list(held)))}
+    for typ, model in (("item", BillingItem), ("boq", BillingBoqItem)):
+        rows = {}
+        for cid, sl, mode, code, qty in (
+                db.session.query(claim_id, model.sl_no, B.mode, db.func.max(model.item_code), db.func.sum(model.claim_qty))
+                .join(model, model.billing_id == B.id)
+                .filter(claim_id.in_(list(held)), B.workflow_status == "Approved")
+                .group_by(claim_id, model.sl_no, B.mode)):
+            rows.setdefault((cid, sl), {"code": code})[mode] = _f(qty)
+        for (cid, sl), r in rows.items():
+            on_hold, statements = held[cid].get((typ, sl), (0, ()))
+            claimed, certified = r.get("sale_claim_bill", 0), r.get("sale_certified_bill", 0)
+            if on_hold and certified + _f(on_hold) > claimed + 0.0001:
+                out.append({"project_code": names[cid].project_code, "claim_no": names[cid].erp_no,
+                            "item_code": r["code"], "claim_qty": claimed, "certified_qty": certified,
+                            "held_qty": _f(on_hold), "statements": ", ".join(sorted(statements))})
+    return out
+
+
 def get_posting_audit(params):
     project_code = params.get("project_code") or None
     p = {"p": project_code}
@@ -234,12 +267,11 @@ def get_posting_audit(params):
                                 + COALESCE(l.hold_work,0) + COALESCE(l.hold_for_full_work_not_completed,0)) * l.unit_rate),0)
             FROM uncertain_allocation_lines l JOIN uncertain_allocation_master m ON m.id=l.ua_id
             WHERE m.workflow_status='Approved'{_proj('m', project_code)}""", **p))
-        # holds already certified through bills raised from statements
-        from .posting_rules import _release_table_ready
+        # held work since claimed again (or certified the old way)
         released = _f(_one(f"""
             SELECT COALESCE(SUM(r.qty * r.rate),0) FROM uncertified_hold_release r
             JOIN billing_master b ON b.id=r.certified_bill_id AND b.workflow_status='Approved'
-            WHERE 1=1{_proj('b', project_code)}""", **p)) if _release_table_ready() else 0.0
+            WHERE 1=1{_proj('b', project_code)}""", **p))
         open_holds = holds_doc - released
 
         # UWIP = certified − invoiced
@@ -251,17 +283,17 @@ def get_posting_audit(params):
                               "difference": gap},
                              hint="A gap means a certified bill or invoice missing from the ledger, or an invoice "
                                   "for more than was certified."))
-        # UHLD (asset) and hold CCs (revenue) = holds not yet certified
+        # UHLD (asset) and hold CCs (revenue) = work still on hold
         from .revenue_policy import UNCERTIFIED_HELD_CC
         uhld = round(cc_bal(UNCERTIFIED_HELD_CC), 2)
         holds_led = round(-sum(cc_bal(c) for c in UA_HOLD_FIELDS.values()), 2)
         ok = abs(uhld - open_holds) < 1 and abs(holds_led - open_holds) < 1
-        checks.append(_check("holds", "Uncertified holds: UHLD = SAMD+SNBQ+SUSW+SFWN = statements − certified",
+        checks.append(_check("holds", "Uncertified holds: UHLD = SAMD+SNBQ+SUSW+SFWN = statements − claimed again",
                              "ok" if ok else "warn",
                              {"ledgerUHLD": uhld, "ledgerUncertifiedSale": holds_led,
-                              "statementHolds": round(holds_doc, 2), "certifiedSince": round(released, 2),
+                              "statementHolds": round(holds_doc, 2), "claimedAgain": round(released, 2),
                               "openHolds": round(open_holds, 2)},
-                             hint="A gap means a statement or a certified bill raised from it missing from the ledger."))
+                             hint="A gap means a statement, or a claim made from its held work, missing from the ledger."))
 
     stih = round(cc_bal("STIH"), 2)
     from .closing_stock import closing_stock_active, stock_items
@@ -366,6 +398,13 @@ def get_posting_audit(params):
                          "Entered before the limit existed. Reback the certified bill and reduce the qty, "
                          "or amend the claim. New bills are blocked from exceeding the claim."))
 
+    # Work a statement holds, certified on its old claim as well: revenue twice
+    twice = _held_and_certified(project_code)
+    checks.append(_check("held_and_certified", "No held work is also certified on its old claim",
+                         "warn" if twice else "ok", len(twice), twice,
+                         "The same work is in Uncertified Sale and in certified revenue. Send the statement back and "
+                         "reduce the hold, or reduce the certified bill. New bills are blocked."))
+
     # ── 4. Chart-of-accounts mapping ──────────────────────────────────────
     missing = [{"cc": c, "purpose": d} for c, d in _REQUIRED_CCS.items()
                if not _one("SELECT 1 FROM cc_codes WHERE cc_code=:c", c=c)]
@@ -450,7 +489,9 @@ def get_posting_audit(params):
         WITH so AS (SELECT project_code, SUM(total_amount) v FROM og_sale_order_master
                     WHERE workflow_status='Approved' AND status='Active' GROUP BY 1),
              bm AS (SELECT project_code,
-                      SUM(CASE WHEN mode='sale_claim_bill' THEN this_bill_claim END) claimed,
+                      SUM(CASE WHEN mode='sale_claim_bill' THEN this_bill_claim
+                               - (SELECT COALESCE(SUM(r.qty * r.rate), 0) FROM uncertified_hold_release r
+                                  WHERE r.certified_bill_id = billing_master.id) END) claimed,
                       SUM(CASE WHEN mode='sale_certified_bill' THEN this_bill_claim END) certified
                     FROM billing_master WHERE workflow_status='Approved' GROUP BY 1),
              sb AS (SELECT project_code, SUM(basic_amount) basic, SUM(total_invoice_amount) total

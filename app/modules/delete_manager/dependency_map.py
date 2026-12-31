@@ -72,7 +72,7 @@ from app.models.bbsRegister        import BbsRegister
 from app.models.drawingRegister    import DrawingRegister
 from app.models.hindranceRegister  import HindranceRegister
 from app.models.concrete_registry  import ConcreteRegistry
-from app.models.uncertainAllocation import UncertainAllocationMaster
+from app.models.uncertainAllocation import UncertainAllocationMaster, UncertifiedHoldRelease
 
 
 DEPENDENCY_MAP = {
@@ -606,7 +606,8 @@ DEPENDENCY_MAP = {
         "project_field": "project_code",
         # Item rows with no ORM cascade — removed together with the bill
         # (same as custom_billing delete_billing does).
-        "delete_first": [(BillingBoqItem, "billing_id")],
+        "delete_first": [(BillingBoqItem, "billing_id"), (UncertifiedHoldRelease, "bill_id")],
+        "special_checks": ["bill_in_statements"],
         "children": [
             # Certified bills reference their claim bill via claim_bill_id (self-FK)
             {
@@ -637,7 +638,8 @@ DEPENDENCY_MAP = {
         "model_class":  UncertainAllocationMaster,
         "doc_no_field": "ua_no",
         "project_field": "project_code",
-        "children": [],  # leaf
+        "children": [],
+        "special_checks": ["statement_holds_billed"],   # its held work is on a claim again
     },
 
     # ══════════════════════════════════════════════════════════════════

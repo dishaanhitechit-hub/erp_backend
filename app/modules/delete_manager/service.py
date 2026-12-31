@@ -259,6 +259,10 @@ def _run_special_checks(module_code: str, record_id: int, config: dict) -> list[
         elif check_name == "grn_asset_usage":
             from app.modules.asset_management.registration import grn_blocker_dicts
             blocking.extend(grn_blocker_dicts(record_id))
+        elif check_name in ("bill_in_statements", "statement_holds_billed"):
+            from app.modules.project_mgmt.custom_billing.uncertain_allocation import held_work
+            blocking.extend(held_work.bill_in_statements(record_id) if check_name == "bill_in_statements"
+                            else held_work.statement_blockers(record_id))
         elif check_name == "gin_asset_loan":
             from app.modules.asset_management.gin_assets import gin_blocker_dicts
             blocking.extend(gin_blocker_dicts(record_id))

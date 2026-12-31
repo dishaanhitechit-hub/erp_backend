@@ -12,7 +12,11 @@ import json
 from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.cc_code import CCCode
+from app.models.uncertainAllocation import UncertainAllocationMaster, UncertifiedHoldRelease
 from app.modules.project_mgmt.custom_billing.og_sale_order.amendment import tag_rows as _tag_amendment_rows
+from app.modules.project_mgmt.custom_billing.uncertain_allocation.held_work import (
+    follow_bill_qty, from_holds_payload, held_on_claims, open_holds, reclaimed_by_bill, reclaimed_rows,
+)
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.response import res
 from app.models.user import User
@@ -115,6 +119,7 @@ def _get_claimed_before(og_sale_order_no, project_code, bill_date=None, bill_id=
     """
     Approved claims placed before this claim:
       (basic amount of them the client has not certified, {sl_no: qty} items, {sl_no: qty} boq)
+    Held work that one of them, or this claim, claimed again counts once: on the newer claim.
     """
     where = [BillingMaster.og_sale_order_erp_no == og_sale_order_no,
              BillingMaster.project_code == project_code,
@@ -131,12 +136,22 @@ def _get_claimed_before(og_sale_order_no, project_code, bill_date=None, bill_id=
                          BillingMaster.mode == "sale_certified_bill",
                          BillingMaster.workflow_status == "Approved")
                  .group_by(BillingMaster.claim_bill_id)}
+    again = [r for r in reclaimed_rows(project_code, og_sale_order_no)
+             if r["billId"] == bill_id or r["billId"] in claims]
+    for r in again:
+        if r["fromClaimId"] in claims:
+            claims[r["fromClaimId"]] -= r["amount"]
     waiting = sum((max(amt - certified.get(cid, Decimal("0")), Decimal("0")) for cid, amt in claims.items()),
                   Decimal("0"))
     qty = [{sl: Decimal(str(q or 0)) for sl, q in
             db.session.query(model.sl_no, func.sum(model.claim_qty))
             .join(BillingMaster, BillingMaster.id == model.billing_id).filter(*where).group_by(model.sl_no)}
            for model in (BillingItem, BillingBoqItem)]
+    for r in again:
+        typ, sl = r["row"]
+        rows = qty[1 if typ == "boq" else 0]
+        if r["fromClaimId"] in claims and sl in rows:
+            rows[sl] = max(rows[sl] - r["qty"], Decimal("0"))
     return waiting, qty[0], qty[1]
 
 
@@ -216,7 +231,9 @@ def claim_certification_status_bulk(claim_bill_ids, exclude_id=None):
       inProgress — rows covered by draft / pending certified bills (they
                    reserve the qty until approved, rejected, cancelled or
                    deleted — then it is free again automatically)
-      left       — claim − (certified + inProgress), never below 0
+      onStatement — rows an uncertified statement explains: the client can only
+                   certify them on a new claim made from that statement
+      left       — claim − (certified + inProgress + onStatement), never below 0
     exclude_id: a certified bill being edited — its own qty is not counted.
     Amounts at the claim rows' rates.
     """
@@ -244,24 +261,28 @@ def claim_certification_status_bulk(claim_bill_ids, exclude_id=None):
             bucket = (approved if status == "Approved" else pending).setdefault(cid, {})
             bucket[(typ, sl)] = bucket.get((typ, sl), Decimal("0")) + Decimal(str(qty or 0))
 
+    on_statement = held_on_claims(ids)
     out = {}
     for cid in ids:
-        rows = claim_rows.get(cid, {})
+        rows, held = claim_rows.get(cid, {}), on_statement.get(cid, {})
         a_map, p_map = approved.get(cid, {}), pending.get(cid, {})
-        claim_amt = cert_amt = prog_amt = left_amt = Decimal("0")
+        claim_amt = cert_amt = prog_amt = left_amt = held_amt = Decimal("0")
         fully = bool(rows)
         for k, (qty, rate) in rows.items():
             a, p_ = a_map.get(k, Decimal("0")), p_map.get(k, Decimal("0"))
-            left = max(qty - a - p_, Decimal("0"))
+            h = held.get(k, (Decimal("0"), None))[0]
+            left = max(qty - a - p_ - h, Decimal("0"))
             claim_amt += qty * rate
             cert_amt += min(a, qty) * rate
             prog_amt += min(p_, max(qty - a, Decimal("0"))) * rate
+            held_amt += min(h, max(qty - a - p_, Decimal("0"))) * rate
             left_amt += left * rate
             if left > Decimal("0.0001"):
                 fully = False
         out[cid] = {
             "claimAmount": float(claim_amt), "certifiedAmount": float(cert_amt),
             "inProgressAmount": float(prog_amt), "leftAmount": float(left_amt),
+            "onStatementAmount": float(held_amt),
             "fullyCertified": fully,
         }
     return out
@@ -274,12 +295,14 @@ def claim_certification_status(claim_bill_id, exclude_id=None):
 def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
     """
     A client certifies part (or all) of a CLAIM — never more. Per claim row:
-    already certified (other bills) + this bill ≤ claimed qty. Otherwise the
-    Uncertified Statement difference (claim − certified) goes negative.
+    already certified (other bills) + held on an uncertified statement + this
+    bill ≤ claimed qty. Otherwise the statement's difference (claim − certified)
+    goes negative, or held work is revenue twice (as hold and as certified).
     Raises ValueError listing every row that would exceed.
     """
     claim = _claim_qty_by_row(claim_bill_id)
     done = _certified_qty_by_row(claim_bill_id, exclude_id)
+    on_statement = held_on_claims([claim_bill_id]).get(int(claim_bill_id), {})
     errors = []
     for k, qty in this_rows.items():
         if qty <= 0:
@@ -289,10 +312,13 @@ def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
             continue
         claimed, lbl = claim[k]
         prev = done.get(k, Decimal("0"))
-        if prev + qty > claimed + Decimal("0.0001"):
-            left = max(claimed - prev, Decimal("0"))
+        held, statements = on_statement.get(k, (Decimal("0"), ()))
+        if prev + held + qty > claimed + Decimal("0.0001"):
+            left = max(claimed - prev - held, Decimal("0"))
+            on_hold = (f", {held.normalize():f} on Uncertified Statement {', '.join(sorted(statements))} — claim held "
+                       "work again from there" if held else "")
             errors.append(f"{lbl}: only {left.normalize():f} left on the claim (claimed {claimed.normalize():f}, "
-                          f"already certified {prev.normalize():f}) — you entered {qty.normalize():f}")
+                          f"already certified {prev.normalize():f}{on_hold}) — you entered {qty.normalize():f}")
     if errors:
         raise ValueError("Certified qty is more than what is left on the claim. " + "; ".join(errors[:8])
                          + (" …" if len(errors) > 8 else ""))
@@ -311,7 +337,10 @@ def check_claim_not_below_certified(claim_bill_id, claim_rows):
 
 
 def _get_billed_amount(og_sale_order_no, project_code, mode):
-    return Decimal(str(
+    """Approved bills of the order; work claimed again from a hold counts once."""
+    again = (sum((r["amount"] for r in reclaimed_rows(project_code, og_sale_order_no) if r["status"] == "Approved"),
+                 Decimal("0")) if mode == "sale_claim_bill" else Decimal("0"))
+    return -again + Decimal(str(
         db.session.query(
             func.coalesce(func.sum(BillingMaster.this_bill_claim), 0)
         )
@@ -420,6 +449,9 @@ def _order_figures(project_code):
         bills.setdefault(key, []).append(_bill_under(r))
         if r.workflow_status == "Approved":
             billed[key] = billed.get(key, 0) + (r.this_bill_claim or 0)
+    for r in reclaimed_rows(project_code=project_code):
+        if r["status"] == "Approved":
+            billed[(r["orderNo"], "sale_claim_bill")] -= r["amount"]
     orders = {o.erp_no: _financials(o) for o in OgSaleOrderMaster.query
               .filter_by(project_code=project_code).order_by(OgSaleOrderMaster.id.desc())}
     return {key: (Decimal(str(billed.get(key) or 0)), rows) for key, rows in bills.items()}, orders
@@ -600,6 +632,8 @@ def _build_detail_payload(bill):
 
     claim_cert = (_certified_qty_by_row(bill.claim_bill_id, exclude_id=bill.id)
                   if bill.mode == "sale_certified_bill" and bill.claim_bill_id else {})
+    on_statement = (held_on_claims([bill.claim_bill_id]).get(bill.claim_bill_id, {})
+                    if bill.mode == "sale_certified_bill" and bill.claim_bill_id else {})
 
     def _serialize_with_claim_qty(rows, pre_cert_map=None, typ="item"):
         cc_map = _cc_name_map([item.cc_code for item in rows])
@@ -622,6 +656,7 @@ def _build_detail_payload(bill):
                 "preCertifiedAmount":  float((pre_cert_map or {}).get(item.sl_no, {}).get("amount", 0)),
                 "preCertifiedQty":     float((pre_cert_map or {}).get(item.sl_no, {}).get("qty", 0)),
                 "claimCertifiedQty":   float(claim_cert.get((typ, item.sl_no), 0)),
+                "claimHeldQty":        float(on_statement.get((typ, item.sl_no), (0, None))[0]),
                 "ccCode":              item.cc_code,
                 "ccName":              cc_map.get(item.cc_code) if item.cc_code else None,
             }
@@ -677,20 +712,21 @@ def _build_detail_payload(bill):
         boq_items_serialized = _serialize_rows(boq_items)
     _tag_amendment_rows(bill.og_sale_order_id, items_serialized, boq_items_serialized)
 
-    # certified bill raised from an uncertified statement's holds
+    # held work: a claim made from an uncertified statement, and the certified bills of that claim
+    claim_id = bill.id if mode == "sale_claim_bill" else bill.claim_bill_id
+    from_holds = from_holds_payload(claim_id) if claim_id else []
+    # certified straight from the holds, without a new claim (before 31-12-2026)
     from_statements = []
     if mode == "sale_certified_bill":
-        from app.modules.finance.accounting.posting_rules import _release_table_ready
-        if _release_table_ready():
-            from app.models.uncertainAllocation import UncertifiedHoldRelease, UncertainAllocationMaster
-            from_statements = [
-                {"id": u.id, "uaNo": u.ua_no}
-                for u in UncertainAllocationMaster.query.join(
-                    UncertifiedHoldRelease, UncertifiedHoldRelease.ua_id == UncertainAllocationMaster.id
-                ).filter(UncertifiedHoldRelease.certified_bill_id == bill.id).distinct().all()
-            ]
+        from_statements = [
+            {"id": u.id, "uaNo": u.ua_no}
+            for u in UncertainAllocationMaster.query.join(
+                UncertifiedHoldRelease, UncertifiedHoldRelease.ua_id == UncertainAllocationMaster.id
+            ).filter(UncertifiedHoldRelease.bill_id == bill.id).distinct().all()
+        ]
 
     return {
+        "fromHolds":            from_holds,
         "fromUncertifiedStatements": from_statements,
         "id":                   bill.id,
         "erpNo":                bill.erp_no,
@@ -819,6 +855,7 @@ def get_order_lookup(data):
 
             # already certified on THIS claim (any non-rejected certified bill)
             claim_cert = _certified_qty_by_row(claim_bill.id, exclude_id=bill_id)
+            on_statement = held_on_claims([claim_bill.id]).get(claim_bill.id, {})
             all_claim_rows = list(claim_bill.items) + list(claim_boq)
             cc_map = _cc_name_map([bi.cc_code for bi in all_claim_rows])
             claim_items = [
@@ -835,6 +872,7 @@ def get_order_lookup(data):
                     "preCertifiedAmount":  float(pre_cert_items_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_items_map.get(bi.sl_no, {}).get("qty", 0)),
                     "claimCertifiedQty":   float(claim_cert.get(("item", bi.sl_no), 0)),
+                    "claimHeldQty":        float(on_statement.get(("item", bi.sl_no), (0, None))[0]),
                     "ccCode":              bi.cc_code,
                     "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
@@ -854,6 +892,7 @@ def get_order_lookup(data):
                     "preCertifiedAmount":  float(pre_cert_boq_map.get(bi.sl_no, {}).get("amount", 0)),
                     "preCertifiedQty":     float(pre_cert_boq_map.get(bi.sl_no, {}).get("qty", 0)),
                     "claimCertifiedQty":   float(claim_cert.get(("boq", bi.sl_no), 0)),
+                    "claimHeldQty":        float(on_statement.get(("boq", bi.sl_no), (0, None))[0]),
                     "ccCode":              bi.cc_code,
                     "ccName":              cc_map.get(bi.cc_code) if bi.cc_code else None,
                 }
@@ -951,6 +990,7 @@ def get_order_lookup(data):
             "totalAmount":        float(og_so.total_amount  or 0),
             "preCertifiedAmount": float(pre_certified),
             "uncertifiedClaimsBefore": float(uncertified_before),
+            "openHolds":          open_holds(og_so.id),
             "items":              og_items,
             "boqItems":           og_boq_items,
         }, 200)
@@ -1265,6 +1305,7 @@ def get_monthly_summary(data, user):
     so its running total carries forward). Amounts before GST.
       saleClaim    Approved claim bills dated in the month. The page calls this
                    "Work Done" (user's wording); the P&L's "Work Done" is certified.
+                   Held work claimed again (`again`) was work done of its first claim.
       certified    Approved certified bills dated in the month
       uncertified  saleClaim − certified. Minus in a month that certifies more
                    than it claims (an older claim got certified).
@@ -1296,21 +1337,23 @@ def get_monthly_summary(data, user):
         )
 
         zero = Decimal("0")
+        reclaimed = reclaimed_by_bill(project_code)
         months = {}                                       # (year, month) → figures
         waiting = {k: {"count": 0, "amount": zero} for k in keys.values()}
         for r in rows:
             key, amount = keys[r.mode], Decimal(str(r.this_bill_claim or 0))
+            again = reclaimed.get(r.id, zero)
             if r.workflow_status != "Approved":
                 waiting[key]["count"] += 1
-                waiting[key]["amount"] += amount
+                waiting[key]["amount"] += amount - again
                 continue
             m = months.setdefault((r.billing_date.year, r.billing_date.month),
                                   {"saleClaim": zero, "certified": zero, "bills": []})
-            m[key] += amount
+            m[key] += amount - again
             m["bills"].append({
                 "id": r.id, "type": key, "billNo": r.billing_no, "erpNo": r.erp_no,
                 "date": _fmt_date(r.billing_date), "orderNo": r.og_sale_order_erp_no,
-                "amount": float(amount),
+                "amount": float(amount), "again": float(again),
             })
 
         order = sorted(months)
@@ -1413,7 +1456,9 @@ def edit_billing(bill_id, req, user_id):
                     bill.og_sale_order_id     = claim.og_sale_order_id
                 check_certified_within_claim(claim.id, _rows_qty(items_raw, boq_raw), exclude_id=bill.id)
         elif bill.mode == "sale_claim_bill":
-            check_claim_not_below_certified(bill.id, _rows_qty(items_raw, boq_raw))
+            qty_by_row = _rows_qty(items_raw, boq_raw)
+            check_claim_not_below_certified(bill.id, qty_by_row)
+            follow_bill_qty(bill, qty_by_row)
 
         new_file = req.files.get("attachment")
         if new_file and new_file.filename:
@@ -1468,6 +1513,7 @@ def edit_billing(bill_id, req, user_id):
             "erpNo":       bill.erp_no,
             "billingNo":   bill.billing_no,
             "claimBillId": bill.claim_bill_id,
+            "fromHolds":   from_holds_payload(bill.id) if bill.mode == "sale_claim_bill" else [],
         }, 200)
 
     except ValueError as e:
@@ -1890,6 +1936,7 @@ def delete_billing(billing_id):
             return res(msg, [], 400)
         BillingBoqItem.query.filter_by(billing_id=billing.id).delete()
         BillingItem.query.filter_by(billing_id=billing.id).delete()
+        UncertifiedHoldRelease.query.filter_by(bill_id=billing.id).delete()     # its held work is on hold again
         db.session.delete(billing)
         db.session.commit()
         from app.modules.delete_manager.service import auto_complete_check

@@ -2253,6 +2253,7 @@ def _load_vendor_dropdown_rows(ledger_type=None, project_code=None):
             "id":         v.id,
             "ledgerCode": v.ledger_code,
             "ledgerName": v.ledger_name,
+            "gstin":      v.gstin or "",
         }
         for v in vendors
     ]

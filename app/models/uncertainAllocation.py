@@ -129,13 +129,13 @@ class UncertainAllocationLine(db.Model):
 
 class UncertifiedHoldRelease(db.Model):
     """
-    Part of an uncertified-statement hold that has been certified: a hold qty
-    (one justification field of one statement line) moved into a certified
-    bill raised from the statement. The certified bill's posting releases it
-    (Dr hold CC / Cr UHLD) while booking it as certified revenue
-    (Dr UWIP / Cr revenue CC) — total revenue unchanged.
-    The bill row is matched by (certified_bill_id, item_type, item_code); its
-    live qty is used, so editing the bill keeps the release in step.
+    Held work of an uncertified statement that is on a bill again: a qty of one hold
+    (statement line + reason) taken by a claim bill made from the statement. When that
+    claim is approved the hold leaves the books (Dr hold CC / Cr UHLD).
+
+    Rows made before 31-12-2026 point at a certified bill instead (held work was certified
+    without a new claim) — that is why the database column is called certified_bill_id.
+    See uncertain_allocation/held_work.py.
     """
     __tablename__ = "uncertified_hold_release"
 
@@ -144,12 +144,12 @@ class UncertifiedHoldRelease(db.Model):
                       nullable=False)
     ua_line_id = db.Column(db.Integer, db.ForeignKey("uncertain_allocation_lines.id", ondelete="CASCADE"),
                            nullable=False)
-    certified_bill_id = db.Column(db.Integer, db.ForeignKey("billing_master.id", ondelete="CASCADE"),
-                                  nullable=False)
+    bill_id = db.Column("certified_bill_id", db.Integer, db.ForeignKey("billing_master.id", ondelete="CASCADE"),
+                        nullable=False)
     item_type  = db.Column(db.String(20), nullable=True)    # 'item' | 'boq_item'
     item_code  = db.Column(db.String(100), nullable=True)
     hold_field = db.Column(db.String(60), nullable=False)    # e.g. 'hold_work'
     qty        = db.Column(db.Numeric(17, 4), nullable=False, default=0)
-    rate       = db.Column(db.Numeric(17, 4), nullable=False, default=0)
+    rate       = db.Column(db.Numeric(17, 4), nullable=False, default=0)   # the rate it is held at
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)

@@ -158,6 +158,7 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
       CRAP / UCAP / CRHL  held amounts justified on approved Uncertified
             Statements (amendment pending / non-BOQ / hold & incomplete)
       WIPS  claimed but neither certified, held nor marked as over-billing
+            (held work claimed again moves from its hold row to here)
     Totals to the amount claimed less over-billing. Revenue (Actual) comes
     only from invoices.
     """
@@ -198,19 +199,25 @@ def _work_done_memo(project_code=None, from_date=None, to_date=None):
         for line in ua.lines:
             overbilled += float(line.over_billing_calculation_mistake or 0) * float(line.unit_rate or 0)
 
-    # holds since certified through a bill raised from the statement are in
-    # "certified" now — take them off the hold rows so they are not shown twice
-    from app.modules.finance.accounting.posting_rules import _release_table_ready
-    if _release_table_ready():
-        field_row = {f: row for row, fields in _UA_HOLD_FIELDS.items() for f in fields}
-        rq = db.session.execute(db.text(
-            "SELECT r.hold_field, SUM(r.qty * r.rate) FROM uncertified_hold_release r "
-            "JOIN billing_master b ON b.id = r.certified_bill_id AND b.workflow_status = 'Approved' "
-            "WHERE (:p IS NULL OR b.project_code = :p) GROUP BY 1"), {"p": project_code}).all()
-        for field, amt in rq:
-            row = field_row.get(field)
-            if row:
-                holds[row] = max(holds[row] - float(amt or 0), 0.0)
+    # Held work claimed again (or certified the old way) is off the hold from that bill's date.
+    # On a new claim it was already claimed once: count it once. In a period that only takes work
+    # off the hold the hold row is negative, like its account.
+    from app.models.uncertainAllocation import UncertifiedHoldRelease as Release
+    field_row = {f: row for row, fields in _UA_HOLD_FIELDS.items() for f in fields}
+    rq = (db.session.query(Release.hold_field, BillingMaster.mode, func.sum(Release.qty * Release.rate))
+          .join(BillingMaster, BillingMaster.id == Release.bill_id)
+          .filter(BillingMaster.workflow_status == "Approved"))
+    if project_code:
+        rq = rq.filter(BillingMaster.project_code == project_code)
+    if from_date:
+        rq = rq.filter(BillingMaster.billing_date >= from_date)
+    if to_date:
+        rq = rq.filter(BillingMaster.billing_date <= to_date)
+    for field, mode, amt in rq.group_by(Release.hold_field, BillingMaster.mode).all():
+        if field in field_row:
+            holds[field_row[field]] = round(holds[field_row[field]] - float(amt or 0), 2)
+        if mode == "sale_claim_bill":
+            claimed -= float(amt or 0)
 
     out = {"CRIN": certified, **holds}
     out["WIPS"] = max(claimed - certified - sum(holds.values()) - overbilled, 0.0)
