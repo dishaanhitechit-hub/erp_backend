@@ -440,13 +440,15 @@ def import_bulk_sale_order(data, user_id):
                 db.session.add(so)
                 db.session.flush()
 
+                # position = the item's place in the Excel, whatever its type
                 def rows_of(kind):
                     return [{
-                        "slNo": sl, "itemCode": i["itemCode"], "itemName": i["itemName"],
+                        "slNo": sl, "position": pos, "itemCode": i["itemCode"], "itemName": i["itemName"],
                         "itemDescription": i["itemDescription"] or None, "unit": i["unit"] or None,
                         "orderQty": str(i["_qty"]), "rate": str(i["_rate"]), "gstPercent": str(i["_gst"]),
                         "ccCode": i.get("ccCode") or None,
-                    } for sl, i in enumerate((x for x in o["items"] if x["itemType"] == kind), start=1)]
+                    } for sl, (pos, i) in enumerate(
+                        ((n, x) for n, x in enumerate(o["items"], start=1) if x["itemType"] == kind), start=1)]
 
                 items, basic_i, gst_i = _build_rows(rows_of("Non-BOQ"), so.id, OgSaleOrderItem)
                 boq, basic_b, gst_b = _build_rows(rows_of("BOQ"), so.id, OgSaleOrderBoqItem)

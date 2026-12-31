@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
@@ -16,7 +16,7 @@ from app.models.item import Item
 from app.models.cc_code import CCCode
 from app.response import res
 from app.utils.date_utils import parse_entry_date
-from app.modules.finance.sale_receipt_billing.open_amounts import open_invoices, save_problem, take_off_rows
+from app.modules.finance.sale_receipt_billing.open_amounts import d2, open_invoices, save_problem, take_off_rows
 from app.utils.date_utils import parse_date
 from app.modules.work_flow import (
     is_creator,
@@ -309,6 +309,127 @@ def get_available_invoices(params):
 # 1. INVOICE LOOKUP  (by sale_bill_no → auto-fill child billing form)
 # ══════════════════════════════════════════════════════════════════
 
+def _invoice_details(sale_bill, project_code):
+    """Booked / received / balance of an approved invoice, row by row."""
+    invoice_no = sale_bill.sale_bill_no
+    og_so = sale_bill.og_so
+
+    # ── BASIC items (from SaleBillItem, grouped by CC code) ───
+    cc_map = {}
+    for item in sale_bill.items:
+        cc = item.cc_code or "GENERAL"
+        if cc not in cc_map:
+            cc_map[cc] = {"ccName": item.cc_name or "General", "description": item.description, "basicAmount": Decimal("0")}
+        cc_map[cc]["basicAmount"] += Decimal(str(item.basic_amount or 0))
+
+    result_items = []
+    for sl_no, (cc_code, g) in enumerate(cc_map.items(), 1):
+        booked = g["basicAmount"]
+        received = Decimal(str(
+            db.session.query(func.sum(SaleReceiptItem.current_amount))
+            .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptItem.receipt_id)
+            .filter(
+                SaleReceiptBillingMaster.invoice_no    == invoice_no,
+                SaleReceiptBillingMaster.project_code  == project_code,
+                SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
+                SaleReceiptItem.cc_code                == cc_code,
+            )
+            .scalar() or 0
+        ))
+        result_items.append({
+            "slNo":           sl_no,
+            "ccCode":         cc_code,
+            "ccName":         g["ccName"],
+            "description":    g.get("description"),
+            "bookedAmount":   float(booked),
+            "receivedAmount": float(received),
+            "balanceAmount":  float(booked - received),
+            "currentAmount":  0,
+        })
+
+    # ── GST lines (from SaleBillGst) ──────────────────────────
+    result_gst = []
+    for row in sale_bill.gst_lines:
+        booked_gst = Decimal(str(row.gst_amount or 0))
+        received_gst = Decimal(str(
+            db.session.query(func.sum(SaleReceiptGst.current_amount))
+            .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptGst.receipt_id)
+            .filter(
+                SaleReceiptBillingMaster.invoice_no    == invoice_no,
+                SaleReceiptBillingMaster.project_code  == project_code,
+                SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
+                SaleReceiptGst.gst_type               == row.gst_type,
+            )
+            .scalar() or 0
+        ))
+        result_gst.append({
+            "gstType":        row.gst_type,
+            "ccCode":         row.cc_code or "",
+            "ccName":         row.cc_name or "",
+            "percent":        float(row.percent or 0),
+            "bookedAmount":   float(booked_gst),
+            "receivedAmount": float(received_gst),
+            "balanceAmount":  float(booked_gst - received_gst),
+            "currentAmount":  0,
+            "isSelected":     bool(row.is_selected),
+        })
+
+    if not result_gst:
+        output_ccs = _resolve_output_gst_ccs()
+        igst_cc, igst_name = output_ccs.get("IGST", ("IGST", "Output-IGST"))
+        cgst_cc, cgst_name = output_ccs.get("CGST", ("CGST", "Output-CGST"))
+        sgst_cc, sgst_name = output_ccs.get("SGST", ("SGST", "Output-SGST"))
+        for gst_type, cc_code, cc_name in [
+            ("IGST", igst_cc, igst_name),
+            ("CGST", cgst_cc, cgst_name),
+            ("SGST", sgst_cc, sgst_name),
+        ]:
+            result_gst.append({
+                "gstType": gst_type, "ccCode": cc_code, "ccName": cc_name,
+                "percent": 0, "bookedAmount": 0, "receivedAmount": 0,
+                "balanceAmount": 0, "currentAmount": 0, "isSelected": False,
+            })
+
+    # ── Distribute invoice discount proportionally across basic items ──
+    invoice_discount = Decimal(str(sale_bill.discount or 0))
+    if invoice_discount > 0 and result_items:
+        raw_basic_total = sum(Decimal(str(it["bookedAmount"])) for it in result_items)
+        if raw_basic_total > 0:
+            running = Decimal("0")
+            for it in result_items[:-1]:
+                share = (Decimal(str(it["bookedAmount"])) * invoice_discount / raw_basic_total).quantize(Decimal("0.01"))
+                it["bookedAmount"] = float(Decimal(str(it["bookedAmount"])) - share)
+                it["balanceAmount"] = float(Decimal(str(it["bookedAmount"])) - Decimal(str(it["receivedAmount"])))
+                running += share
+            last = result_items[-1]
+            last_share = invoice_discount - running
+            last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
+            last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["receivedAmount"])))
+
+    take_off_rows(sale_bill, result_items, result_gst, project_code)
+
+    debtor_name = og_so.debtor.ledger_name if og_so and og_so.debtor else None
+
+    return {
+        "invoiceNo":         sale_bill.sale_bill_no,
+        "invoiceDate":       _fmt_date(sale_bill.invoice_date),
+        "billToAddress":     sale_bill.bill_to_address,
+        "shipToAddress":     sale_bill.ship_to_address,
+        "certifiedBillNo":   sale_bill.certified_bill_no or sale_bill.bill_abstract_no or "",
+        "certifiedBillDate": _fmt_date(sale_bill.reference_date),
+        "certifiedBillId":   sale_bill.certified_bill_id,
+        "ogSaleOrderNo":     sale_bill.sale_order_no or (og_so.og_sale_order_erp_no if og_so else None),
+        "ogSaleOrderId":     sale_bill.sale_order_id,
+        "saleOrderDate":     _fmt_date(og_so.og_sale_order_date) if og_so else None,
+        "debtorName":        debtor_name,
+        "discount":          float(sale_bill.discount or 0),
+        "roundOff":          float(sale_bill.round_off or 0),
+        "totalInvoiceAmount": float(sale_bill.total_invoice_amount or 0),
+        "items":             result_items,
+        "gstLines":          result_gst,
+    }
+
+
 def get_details_by_invoice_no(data):
     """
     Given an Approved sale bill's invoice number, return the sale bill's own
@@ -333,122 +454,7 @@ def get_details_by_invoice_no(data):
         if not sale_bill:
             return res("Approved sale bill not found for this invoice number", [], 404)
 
-        og_so = sale_bill.og_so
-
-        # ── BASIC items (from SaleBillItem, grouped by CC code) ───
-        cc_map = {}
-        for item in sale_bill.items:
-            cc = item.cc_code or "GENERAL"
-            if cc not in cc_map:
-                cc_map[cc] = {"ccName": item.cc_name or "General", "description": item.description, "basicAmount": Decimal("0")}
-            cc_map[cc]["basicAmount"] += Decimal(str(item.basic_amount or 0))
-
-        result_items = []
-        for sl_no, (cc_code, g) in enumerate(cc_map.items(), 1):
-            booked = g["basicAmount"]
-            received = Decimal(str(
-                db.session.query(func.sum(SaleReceiptItem.current_amount))
-                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptItem.receipt_id)
-                .filter(
-                    SaleReceiptBillingMaster.invoice_no    == invoice_no,
-                    SaleReceiptBillingMaster.project_code  == project_code,
-                    SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
-                    SaleReceiptItem.cc_code                == cc_code,
-                )
-                .scalar() or 0
-            ))
-            result_items.append({
-                "slNo":           sl_no,
-                "ccCode":         cc_code,
-                "ccName":         g["ccName"],
-                "description":    g.get("description"),
-                "bookedAmount":   float(booked),
-                "receivedAmount": float(received),
-                "balanceAmount":  float(booked - received),
-                "currentAmount":  0,
-            })
-
-        # ── GST lines (from SaleBillGst) ──────────────────────────
-        result_gst = []
-        for row in sale_bill.gst_lines:
-            booked_gst = Decimal(str(row.gst_amount or 0))
-            received_gst = Decimal(str(
-                db.session.query(func.sum(SaleReceiptGst.current_amount))
-                .join(SaleReceiptBillingMaster, SaleReceiptBillingMaster.id == SaleReceiptGst.receipt_id)
-                .filter(
-                    SaleReceiptBillingMaster.invoice_no    == invoice_no,
-                    SaleReceiptBillingMaster.project_code  == project_code,
-                    SaleReceiptBillingMaster.workflow_status.notin_(("Rejected", "Cancelled")),
-                    SaleReceiptGst.gst_type               == row.gst_type,
-                )
-                .scalar() or 0
-            ))
-            result_gst.append({
-                "gstType":        row.gst_type,
-                "ccCode":         row.cc_code or "",
-                "ccName":         row.cc_name or "",
-                "percent":        float(row.percent or 0),
-                "bookedAmount":   float(booked_gst),
-                "receivedAmount": float(received_gst),
-                "balanceAmount":  float(booked_gst - received_gst),
-                "currentAmount":  0,
-                "isSelected":     bool(row.is_selected),
-            })
-
-        if not result_gst:
-            output_ccs = _resolve_output_gst_ccs()
-            igst_cc, igst_name = output_ccs.get("IGST", ("IGST", "Output-IGST"))
-            cgst_cc, cgst_name = output_ccs.get("CGST", ("CGST", "Output-CGST"))
-            sgst_cc, sgst_name = output_ccs.get("SGST", ("SGST", "Output-SGST"))
-            for gst_type, cc_code, cc_name in [
-                ("IGST", igst_cc, igst_name),
-                ("CGST", cgst_cc, cgst_name),
-                ("SGST", sgst_cc, sgst_name),
-            ]:
-                result_gst.append({
-                    "gstType": gst_type, "ccCode": cc_code, "ccName": cc_name,
-                    "percent": 0, "bookedAmount": 0, "receivedAmount": 0,
-                    "balanceAmount": 0, "currentAmount": 0, "isSelected": False,
-                })
-
-        # ── Distribute invoice discount proportionally across basic items ──
-        invoice_discount = Decimal(str(sale_bill.discount or 0))
-        if invoice_discount > 0 and result_items:
-            raw_basic_total = sum(Decimal(str(it["bookedAmount"])) for it in result_items)
-            if raw_basic_total > 0:
-                running = Decimal("0")
-                for it in result_items[:-1]:
-                    share = (Decimal(str(it["bookedAmount"])) * invoice_discount / raw_basic_total).quantize(Decimal("0.01"))
-                    it["bookedAmount"] = float(Decimal(str(it["bookedAmount"])) - share)
-                    it["balanceAmount"] = float(Decimal(str(it["bookedAmount"])) - Decimal(str(it["receivedAmount"])))
-                    running += share
-                last = result_items[-1]
-                last_share = invoice_discount - running
-                last["bookedAmount"] = float(Decimal(str(last["bookedAmount"])) - last_share)
-                last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["receivedAmount"])))
-
-        take_off_rows(sale_bill, result_items, result_gst, project_code)
-
-        debtor_name = og_so.debtor.ledger_name if og_so and og_so.debtor else None
-
-        return res("Invoice details fetched", {
-            "invoiceNo":         sale_bill.sale_bill_no,
-            "invoiceDate":       _fmt_date(sale_bill.invoice_date),
-            "billToAddress":     sale_bill.bill_to_address,
-            "shipToAddress":     sale_bill.ship_to_address,
-            "certifiedBillNo":   sale_bill.certified_bill_no or sale_bill.bill_abstract_no or "",
-            "certifiedBillDate": _fmt_date(sale_bill.reference_date),
-            "certifiedBillId":   sale_bill.certified_bill_id,
-            "ogSaleOrderNo":     sale_bill.sale_order_no or (og_so.og_sale_order_erp_no if og_so else None),
-            "ogSaleOrderId":     sale_bill.sale_order_id,
-            "saleOrderDate":     _fmt_date(og_so.og_sale_order_date) if og_so else None,
-            "debtorName":        debtor_name,
-            "discount":          float(sale_bill.discount or 0),
-            "roundOff":          float(sale_bill.round_off or 0),
-            "totalInvoiceAmount": float(sale_bill.total_invoice_amount or 0),
-            "items":             result_items,
-            "gstLines":          result_gst,
-        }, 200)
+        return res("Invoice details fetched", _invoice_details(sale_bill, project_code), 200)
 
     except ValueError as e:
         db.session.rollback()
@@ -460,6 +466,89 @@ def get_details_by_invoice_no(data):
 # ══════════════════════════════════════════════════════════════════
 # 4. CREATE CHILD BILLING
 # ══════════════════════════════════════════════════════════════════
+
+def _add_srb(parent, sale_bill, data, user_id):
+    """A new Draft billing of `parent` on `sale_bill` (not committed). ValueError says why it can't be."""
+    project_code, invoice_no = parent.project_code, sale_bill.sale_bill_no
+    items = data.get("items", [])
+    if not items:
+        raise ValueError("At least one BASIC item required")
+
+    gst_lines = data.get("gstLines", [])
+
+    basic_total = sum(Decimal(str(i.get("currentAmount") or 0)) for i in items)
+    gst_total   = sum(
+        Decimal(str(g.get("currentAmount") or 0))
+        for g in gst_lines if g.get("isSelected")
+    )
+    discount  = Decimal(str(data.get("discount")  or 0))
+    round_off = Decimal(str(data.get("roundOff")  or 0))
+    total     = basic_total + gst_total - discount + round_off
+
+    problem = save_problem(parent, project_code, invoice_no, basic_total + gst_total, total)
+    if problem:
+        raise ValueError(problem)
+
+    og_so           = sale_bill.og_so
+    sale_order_date = og_so.og_sale_order_date if og_so else None
+
+    srb = SaleReceiptBillingMaster(
+        srb_no             = _generate_srb_no(),
+        srb_uuid           = str(_uuid.uuid4()),
+        srb_date           = parse_entry_date(data.get("srbDate"), "Date") if data.get("srbDate") else None,
+        receipt_id         = parent.id,
+        erp_no             = sale_bill.sale_order_no,
+        og_sale_order_id   = sale_bill.sale_order_id,
+        sale_order_date    = sale_order_date,
+        certified_bill_id  = sale_bill.certified_bill_id,
+        project_code       = project_code,
+        invoice_no         = invoice_no,
+        invoice_date       = parse_entry_date(data.get("invoiceDate"), "Invoice date"),
+        bill_to_address    = data.get("billToAddress"),
+        ship_to_address    = data.get("shipToAddress"),
+        bill_abstract_no   = data.get("certifiedBillNo"),
+        bill_abstract_date = parse_date(data.get("certifiedBillDate"), "certifiedBillDate") if data.get("certifiedBillDate") else None,
+        basic_amount         = basic_total,
+        gst_amount           = gst_total,
+        discount             = discount,
+        round_off            = round_off,
+        total_invoice_amount = total,
+        workflow_status      = "Draft",
+        current_level        = 0,
+        locked               = False,
+        created_by           = user_id,
+    )
+    db.session.add(srb)
+    db.session.flush()
+
+    for idx, row in enumerate(items, start=1):
+        db.session.add(SaleReceiptItem(
+            receipt_id      = srb.id,
+            sl_no           = row.get("slNo") or idx,
+            cc_code         = row.get("ccCode"),
+            cc_name         = row.get("ccName"),
+            booked_amount   = Decimal(str(row.get("bookedAmount")   or 0)),
+            received_amount = Decimal(str(row.get("receivedAmount") or 0)),
+            balance_amount  = Decimal(str(row.get("balanceAmount")  or 0)),
+            current_amount  = Decimal(str(row.get("currentAmount")  or 0)),
+        ))
+
+    for g in gst_lines:
+        db.session.add(SaleReceiptGst(
+            receipt_id      = srb.id,
+            gst_type        = g.get("gstType"),
+            cc_code         = g.get("ccCode"),
+            cc_name         = g.get("ccName"),
+            percent         = Decimal(str(g.get("percent")        or 0)),
+            booked_amount   = Decimal(str(g.get("bookedAmount")   or 0)),
+            received_amount = Decimal(str(g.get("receivedAmount") or 0)),
+            balance_amount  = Decimal(str(g.get("balanceAmount")  or 0)),
+            current_amount  = Decimal(str(g.get("currentAmount")  or 0)) if g.get("isSelected") else Decimal('0'),
+            is_selected     = bool(g.get("isSelected")),
+        ))
+    db.session.flush()
+    return srb
+
 
 def create_srb(data, user_id):
     try:
@@ -493,83 +582,7 @@ def create_srb(data, user_id):
         if not sale_bill:
             return res("Approved sale bill not found for this invoice number", [], 404)
 
-        items = data.get("items", [])
-        if not items:
-            return res("At least one BASIC item required", [], 400)
-
-        gst_lines = data.get("gstLines", [])
-
-        basic_total = sum(Decimal(str(i.get("currentAmount") or 0)) for i in items)
-        gst_total   = sum(
-            Decimal(str(g.get("currentAmount") or 0))
-            for g in gst_lines if g.get("isSelected")
-        )
-        discount  = Decimal(str(data.get("discount")  or 0))
-        round_off = Decimal(str(data.get("roundOff")  or 0))
-        total     = basic_total + gst_total - discount + round_off
-
-        problem = save_problem(parent, project_code, invoice_no, basic_total + gst_total, total)
-        if problem:
-            return res(problem, [], 400)
-
-        og_so           = sale_bill.og_so
-        sale_order_date = og_so.og_sale_order_date if og_so else None
-
-        srb = SaleReceiptBillingMaster(
-            srb_no             = _generate_srb_no(),
-            srb_uuid           = str(_uuid.uuid4()),
-            srb_date           = parse_entry_date(data.get("srbDate"), "Date") if data.get("srbDate") else None,
-            receipt_id         = parent.id,
-            erp_no             = sale_bill.sale_order_no,
-            og_sale_order_id   = sale_bill.sale_order_id,
-            sale_order_date    = sale_order_date,
-            certified_bill_id  = sale_bill.certified_bill_id,
-            project_code       = project_code,
-            invoice_no         = invoice_no,
-            invoice_date       = parse_entry_date(data.get("invoiceDate"), "Invoice date"),
-            bill_to_address    = data.get("billToAddress"),
-            ship_to_address    = data.get("shipToAddress"),
-            bill_abstract_no   = data.get("certifiedBillNo"),
-            bill_abstract_date = parse_date(data.get("certifiedBillDate"), "certifiedBillDate") if data.get("certifiedBillDate") else None,
-            basic_amount         = basic_total,
-            gst_amount           = gst_total,
-            discount             = discount,
-            round_off            = round_off,
-            total_invoice_amount = total,
-            workflow_status      = "Draft",
-            current_level        = 0,
-            locked               = False,
-            created_by           = user_id,
-        )
-        db.session.add(srb)
-        db.session.flush()
-
-        for idx, row in enumerate(items, start=1):
-            db.session.add(SaleReceiptItem(
-                receipt_id      = srb.id,
-                sl_no           = row.get("slNo") or idx,
-                cc_code         = row.get("ccCode"),
-                cc_name         = row.get("ccName"),
-                booked_amount   = Decimal(str(row.get("bookedAmount")   or 0)),
-                received_amount = Decimal(str(row.get("receivedAmount") or 0)),
-                balance_amount  = Decimal(str(row.get("balanceAmount")  or 0)),
-                current_amount  = Decimal(str(row.get("currentAmount")  or 0)),
-            ))
-
-        for g in gst_lines:
-            db.session.add(SaleReceiptGst(
-                receipt_id      = srb.id,
-                gst_type        = g.get("gstType"),
-                cc_code         = g.get("ccCode"),
-                cc_name         = g.get("ccName"),
-                percent         = Decimal(str(g.get("percent")        or 0)),
-                booked_amount   = Decimal(str(g.get("bookedAmount")   or 0)),
-                received_amount = Decimal(str(g.get("receivedAmount") or 0)),
-                balance_amount  = Decimal(str(g.get("balanceAmount")  or 0)),
-                current_amount  = Decimal(str(g.get("currentAmount")  or 0)) if g.get("isSelected") else Decimal('0'),
-                is_selected     = bool(g.get("isSelected")),
-            ))
-
+        srb = _add_srb(parent, sale_bill, data, user_id)
         db.session.commit()
 
         return res("Sale receipt billing created", {
@@ -577,6 +590,101 @@ def create_srb(data, user_id):
             "srbNo":   srb.srb_no,
             "srbUuid": srb.srb_uuid,
         }, 201)
+
+    except ValueError as e:
+        db.session.rollback()
+        return res(str(e), [], 400)
+    except Exception as e:
+        db.session.rollback()
+        return res(str(e), [], 500)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 4a. ONE RECEIPT AGAINST SEVERAL INVOICES
+# ══════════════════════════════════════════════════════════════════
+
+MAX_INVOICES = 50
+
+
+def _amount(value, what):
+    try:
+        v = Decimal(str(value or 0))
+        if not v.is_finite() or v < 0 or v != d2(v):
+            raise InvalidOperation
+    except InvalidOperation:
+        raise ValueError(f"{what} is not a valid amount")
+    return d2(v)
+
+
+def _spread(rows, amount, what):
+    """Put `amount` on the rows as currentAmount, in proportion to what is due on each."""
+    due = [max(d2(r["balanceAmount"]), Decimal("0")) for r in rows]
+    left, due_left = amount, sum(due, Decimal("0"))
+    if left > due_left:
+        raise ValueError(f"{what} {left:,.2f} is more than what is due ({due_left:,.2f})")
+    for row, own in zip(rows, due):
+        part = d2(left * own / due_left) if due_left else Decimal("0")
+        row["currentAmount"] = str(part)
+        left -= part
+        due_left -= own
+
+
+def create_many(data, user_id):
+    """{projectCode, receiptId, srbDate, submit, lines: [{invoiceNo, basicAmount, gstAmount}]}
+    One billing per invoice, all or none. The amounts may be a part of what is due."""
+    try:
+        project_code = (data.get("projectCode") or "").strip()
+        if not project_code:
+            return res("projectCode required", [], 400)
+        if not is_creator(project_code, _MODULE, user_id):
+            return res("You are not authorized to create sale receipt billings", [], 403)
+
+        lines = data.get("lines")
+        if not isinstance(lines, list) or not lines or not all(isinstance(x, dict) for x in lines):
+            return res("Tick at least one invoice", [], 400)
+        if len(lines) > MAX_INVOICES:
+            return res(f"Up to {MAX_INVOICES} invoices can be mapped at a time", [], 400)
+        numbers = [str(x.get("invoiceNo") or "").strip() for x in lines]
+        if len(set(numbers)) != len(numbers):
+            return res("The same invoice is ticked twice", [], 400)
+        srb_date = parse_entry_date(data.get("srbDate"), "Date")
+        if not srb_date:
+            return res("Date required", [], 400)
+
+        try:
+            receipt_id = int(data.get("receiptId"))
+        except (TypeError, ValueError):
+            return res("receiptId required", [], 400)
+        # locked: two people mapping the same receipt take turns
+        parent = SaleReceiptMaster.query.filter_by(id=receipt_id).with_for_update().first()
+        if not parent:
+            return res("Parent receipt not found", [], 404)
+        if parent.project_code != project_code:
+            return res("Receipt does not belong to this project", [], 403)
+
+        made = []
+        for number, line in zip(numbers, lines):
+            try:
+                sale_bill = SaleBillMaster.query.filter_by(
+                    sale_bill_no=number, project_code=project_code, workflow_status="Approved").first()
+                if not sale_bill:
+                    raise ValueError("approved invoice not found")
+                details = _invoice_details(sale_bill, project_code)
+                _spread(details["items"], _amount(line.get("basicAmount"), "Basic amount"), "Basic amount")
+                _spread([g for g in details["gstLines"] if g["isSelected"]],
+                        _amount(line.get("gstAmount"), "GST amount"), "GST amount")
+                srb = _add_srb(parent, sale_bill,
+                               {**details, "srbDate": srb_date.isoformat(), "discount": 0, "roundOff": 0}, user_id)
+                if data.get("submit") is True:
+                    _submit(srb, user_id)
+                made.append(srb)
+            except ValueError as e:
+                raise ValueError(f"Invoice {number or '(blank)'}: {e}")
+
+        answer = [{"id": x.id, "srbNo": x.srb_no, "invoiceNo": x.invoice_no, "workflowStatus": x.workflow_status}
+                  for x in made]
+        db.session.commit()
+        return res(f"{len(answer)} invoice{'' if len(answer) == 1 else 's'} mapped", answer, 201)
 
     except ValueError as e:
         db.session.rollback()
@@ -766,6 +874,49 @@ def edit_srb(srb_id, data, user_id):
 # 7. SUBMIT
 # ══════════════════════════════════════════════════════════════════
 
+def _submit(srb, user_id):
+    """Send for approval, or approve and post when the project has no approver (not committed)."""
+    if not srb.items:
+        raise ValueError("Sale receipt billing has no items")
+
+    if srb.workflow_status == "Reback":
+        srb.current_level = 0
+
+    first_level = get_first_approver(srb.project_code, _MODULE)
+
+    if not first_level:
+        srb.workflow_status   = "Approved"
+        srb.locked            = True
+        srb.approved_by       = user_id
+        srb.submitted_at      = datetime.utcnow()
+        srb.final_approved_at = datetime.utcnow()
+    else:
+        srb.workflow_status = f"Pending_L{first_level.level_no}"
+        srb.current_level   = first_level.level_no
+        srb.locked          = True
+        srb.submitted_at    = datetime.utcnow()
+
+    create_history(
+        project_code = srb.project_code,
+        module_code  = _MODULE,
+        record_id    = srb.id,
+        level_no     = srb.current_level,
+        action       = "SUBMIT",
+        action_by    = user_id,
+    )
+
+    srb.submitted_by = user_id
+    srb.updated_by   = user_id
+    srb.updated_at   = datetime.utcnow()
+
+    if srb.workflow_status == "Approved":
+        db.session.flush()
+        from app.modules.finance.accounting import post_or_error
+        err = post_or_error("sale_receipt_billing", srb.id, user_id)
+        if err:
+            raise ValueError(err)
+
+
 def submit_srb(srb_id, user_id):
     try:
         srb = SaleReceiptBillingMaster.query.get(srb_id)
@@ -773,47 +924,7 @@ def submit_srb(srb_id, user_id):
             return res("Sale receipt billing not found", [], 404)
         if srb.workflow_status not in ("Draft", "Reback"):
             return res("Sale receipt billing already submitted", [], 400)
-        if not srb.items:
-            return res("Sale receipt billing has no items", [], 400)
-
-        if srb.workflow_status == "Reback":
-            srb.current_level = 0
-
-        first_level = get_first_approver(srb.project_code, _MODULE)
-
-        if not first_level:
-            srb.workflow_status   = "Approved"
-            srb.locked            = True
-            srb.approved_by       = user_id
-            srb.submitted_at      = datetime.utcnow()
-            srb.final_approved_at = datetime.utcnow()
-        else:
-            srb.workflow_status = f"Pending_L{first_level.level_no}"
-            srb.current_level   = first_level.level_no
-            srb.locked          = True
-            srb.submitted_at    = datetime.utcnow()
-
-        create_history(
-            project_code = srb.project_code,
-            module_code  = _MODULE,
-            record_id    = srb.id,
-            level_no     = srb.current_level,
-            action       = "SUBMIT",
-            action_by    = user_id,
-        )
-
-        srb.submitted_by = user_id
-        srb.updated_by   = user_id
-        srb.updated_at   = datetime.utcnow()
-
-        if srb.workflow_status == "Approved":
-            db.session.flush()
-            from app.modules.finance.accounting import post_or_error
-            err = post_or_error("sale_receipt_billing", srb.id, user_id)
-            if err:
-                db.session.rollback()
-                return res(err, [], 400)
-
+        _submit(srb, user_id)
         db.session.commit()
 
         return res("Sale receipt billing submitted", {

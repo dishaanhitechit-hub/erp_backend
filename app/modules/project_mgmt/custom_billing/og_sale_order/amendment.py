@@ -1,15 +1,20 @@
 """
 Sale Order amendments — add extra items to an Approved Sale Order, or change the
-qty / rate of the items it has.
+qty, rate or details of the items it has.
 
 Flow
   Approved Sale Order → [Amend] → amendment (Draft) with new lines
   → Submit → same approvers as the Sale Order → final approval
   → the new lines are appended to the order (next Sl. No. of each table,
-    tagged with amendment_id = "AMD-n"), changed lines get their new qty / rate,
-    and the order totals follow.
+    tagged with amendment_id = "AMD-n"), changed lines get their new values
+    in the same place, and the order totals follow.
 
-Order lines are never removed or renumbered, because claim / certified bills
+The form's arranged sequence (new items, and existing ones too, can be dragged to any place) is
+stored as it is and written on the order at approval. A deleted line stays
+as a crossed-out row (qty and amount 0) with its number; a new item right under it takes
+the number, so the other lines keep theirs.
+
+Order lines are never really removed or renumbered (sl_no), because claim / certified bills
 match them by Sl. No. and budgets / uncertain allocations by line id. Those
 documents keep their own copy of qty and rate, so the ones already raised stay
 exactly as they were; the next claim bill picks up the new lines and figures.
@@ -17,8 +22,11 @@ exactly as they were; the next claim bill picks up the new lines and figures.
 Rules
   * only an Approved, Active order can be amended
   * one open (Draft / Pending / Reback) amendment per order at a time
-  * on an existing line only qty and rate can change; qty cannot go below what
-    is already billed (Draft and pending bills count), a new rate is for the next bills
+  * an existing line keeps its type and CC, and its place unless it was dragged. Its qty cannot go below what is
+    already billed (Draft and pending bills count); once billed its Item Code and Unit
+    are fixed too (certification matches by code). New values are for the next bills
+  * a billed line cannot be deleted
+  * an amendment lists changed lines in the order's sequence, then the new ones as entered
   * only a Sale Order creator of the project may raise / edit / submit / delete
   * approvers = the Sale Order's approvers (module "sale_order")
   * history is kept under module "sale_order_amendment"
@@ -96,12 +104,19 @@ def _name(u):
 
 # ── serialisation ────────────────────────────────────────────────
 
-def _item_payload(i, cc_map=None):
+def _item_payload(i, cc_map=None, serials=None, planned=None):
     change = i.change_sl_no is not None
     return {
+        "remove":          bool(i.remove_line),
+        "moved":           bool(i.moved),
+        "oldSerial":       i.old_serial,
         "changeSlNo":      i.change_sl_no,
         "oldQty":          float(i.old_qty or 0) if change else None,
         "oldRate":         float(i.old_rate or 0) if change else None,
+        "oldDetails":      i.old_details if change else None,
+        # number in the order; while the amendment is open, the one it will have
+        "orderSerial":     (planned or {}).get(_key(i.item_type, i.change_sl_no) if change else f"new|{i.sl_no}")
+                           or (serials or {}).get((i.item_type, i.change_sl_no if change else i.so_item_sl_no)),
         # what this row adds to (or takes off) the order, with GST
         "addsAmount":      float((i.amount or 0) + (i.gst_amount or 0)
                                  - ((i.old_amount or 0) + (i.old_gst_amount or 0) if change else 0)),
@@ -123,7 +138,7 @@ def _item_payload(i, cc_map=None):
     }
 
 
-def amendment_payload(a, with_items=True):
+def amendment_payload(a, with_items=True, serials=None):
     so = a.og_sale_order
     out = {
         "id":               a.id,
@@ -147,7 +162,8 @@ def amendment_payload(a, with_items=True):
         "currentLevel":     a.current_level,
         "locked":           a.locked,
         "itemCount":        len(a.items),
-        "changeCount":      sum(1 for i in a.items if i.change_sl_no is not None),
+        "changeCount":      sum(1 for i in a.items if i.change_sl_no is not None and not i.remove_line),
+        "removeCount":      sum(1 for i in a.items if i.remove_line),
         "createdBy":        _name(a.creator),
         "createdAt":        _fmt_date(a.created_at),
         "submittedBy":      _name(a.submitter),
@@ -160,7 +176,12 @@ def amendment_payload(a, with_items=True):
     if with_items:
         cc_codes = list({i.cc_code for i in a.items if i.cc_code})
         cc_map = {cc.cc_code: cc.cc_name for cc in CCCode.query.filter(CCCode.cc_code.in_(cc_codes)).all()} if cc_codes else {}
-        out["items"] = [_item_payload(i, cc_map) for i in a.items]
+        serials = serials if serials is not None else _serials(so) if so else {}
+        planned = _planned_serials(a) if so and _is_open(a.workflow_status) else {}
+        out["items"] = [_item_payload(i, cc_map, serials, planned) for i in a.items]
+        if planned:
+            rows = _lines_by_key(so)
+            out["sequence"] = [k for k in _sequence_of(a) if not _is_hidden_key(rows, k)]
     return out
 
 
@@ -197,9 +218,51 @@ def _type(v):
     return "boq" if t == "boq" else "non-boq" if t in ("non-boq", "nonboq", "item") else None
 
 
+def _serials(so):
+    from .service import order_serials
+    return order_serials(so)
+
+
+# details of an existing line an amendment may change: key in the form → (column, label, max length)
+_DETAILS = {
+    "itemCode":        ("item_code", "Item Code", 50),
+    "itemName":        ("item_name", "Item Name", 2000),
+    "itemDescription": ("item_description", "Item Description", None),
+    "unit":            ("unit", "Unit", 30),
+}
+
+
+def _squash(v):
+    """Compare key of a text: Excel may change line breaks and double spaces, that is not an edit."""
+    return " ".join(str(v or "").split())
+
+
+def _details_of(o):
+    return {**{k: getattr(o, col) for k, (col, _l, _n) in _DETAILS.items()},
+            "gstPercent": float(o.gst_percent or 0)}
+
+
+def _same_details(a, b):
+    return all(_squash(a.get(k)) == _squash(b.get(k)) for k in _DETAILS) and \
+        abs(float(a.get("gstPercent") or 0) - float(b.get("gstPercent") or 0)) < 0.005
+
+
+def _set_details(o, d):
+    for k, (col, _l, _n) in _DETAILS.items():
+        setattr(o, col, d.get(k))
+    o.gst_percent = Decimal(str(d.get("gstPercent") or 0))
+    o.item_name_desc = d.get("itemName")
+
+
 def _order_line_map(so):
     """{(type, sl_no): order line}"""
     return {(kind, r.sl_no): r for kind, rows in (("non-boq", so.items), ("boq", so.boq_items)) for r in rows}
+
+
+def _removed_map(so):
+    """{(type, sl_no): line} deleted by earlier amendments."""
+    from .service import removed_lines
+    return {(kind, r.sl_no): r for kind, r in removed_lines(so)}
 
 
 def billed_qty(so):
@@ -219,8 +282,8 @@ def billed_qty(so):
     return out
 
 
-def _parse_change(r, order_lines, billed, seen):
-    """A row that changes an order line → (line, errors). Only qty and rate are read from it."""
+def _parse_change(r, order_lines, billed, seen, serials, can_move):
+    """A row that changes an order line → (line, errors). Its type and CC stay the order's."""
     try:
         sl = int(str(r.get("changeSlNo")).strip())
     except ValueError:
@@ -228,13 +291,26 @@ def _parse_change(r, order_lines, billed, seen):
     t = _type(r.get("type"))
     if t is None:
         return None, ["Type must be BOQ or Non-BOQ"]
-    name = f"{'BOQ' if t == 'boq' else 'Non-BOQ'} Sl. {sl}"
     o = order_lines.get((t, sl))
     if o is None:
-        return None, [f"{name} is not on this order"]
+        return None, [f"{'BOQ' if t == 'boq' else 'Non-BOQ'} line {sl} is not on this order"]
+    name = f"SL {serials[(t, sl)]}"
     if (t, sl) in seen:
         return None, [f"{name} is changed more than once"]
     seen.add((t, sl))
+    if r.get("remove") in (True, "true", 1, "1"):
+        done = billed.get((t, sl), Decimal("0"))
+        if done > 0:
+            return None, [f"{name} cannot be deleted, {_trim(done)} is already billed"]
+        old = _details_of(o)
+        return {
+            "type": t, "itemCode": o.item_code, "itemName": o.item_name, "itemDescription": o.item_description,
+            "unit": o.unit, "serial": serials[(t, sl)], "remove": True, "ccCode": o.cc_code,
+            "qty": Decimal("0"), "rate": _q4(o.rate), "gst": Decimal(str(o.gst_percent or 0)),
+            "amount": Decimal("0"), "gstAmount": Decimal("0"),
+            "oldDetails": old, "changeSlNo": sl, "oldQty": _q4(o.order_qty), "oldRate": _q4(o.rate),
+            "oldAmount": Decimal(str(o.amount or 0)), "oldGstAmount": Decimal(str(o.gst_amount or 0)),
+        }, []
 
     qty, e1 = _num(r.get("orderQty"), "Qty", positive=True, max_value=_MAX_QTY)
     rate, e2 = _num(r.get("rate"), "Rate", max_value=_MAX_QTY)
@@ -247,17 +323,40 @@ def _parse_change(r, order_lines, billed, seen):
         errs.append("Qty must be greater than 0")
     if qty < old_qty and qty < done:
         errs.append(f"Qty cannot be less than {_trim(done)}, already billed")
-    if qty == old_qty and rate == old_rate:
-        errs.append(f"{name} already has this qty and rate")
-    gst = Decimal(str(o.gst_percent or 0))
+
+    old = _details_of(o)
+    new = dict(old)
+    for k, (_col, label, size) in _DETAILS.items():
+        if k not in r or _squash(r.get(k)) == _squash(old[k]):
+            continue
+        new[k] = str(r.get(k) or "").strip() or None
+        if size and len(new[k] or "") > size:
+            errs.append(f"{label} is longer than {size} characters")
+        if done > 0 and k in ("itemCode", "unit"):
+            errs.append(f"{label} cannot change, the item is already billed")
+    if not new["itemName"]:
+        errs.append("Item Name is required")
+    if str(r.get("gstPercent") if r.get("gstPercent") is not None else "").strip():
+        g, e = _num(r.get("gstPercent"), "GST %", max_value=100)
+        if e:
+            errs.append(e)
+        else:
+            new["gstPercent"] = float(g.quantize(_TWO, rounding=ROUND_HALF_UP))
+    unchanged = qty == old_qty and rate == old_rate and _same_details(old, new)
+    moved = can_move and r.get("moved") in (True, "true", 1, "1")
+    if unchanged and not moved:
+        errs.append(f"Nothing is changed on {name}")
+    gst = Decimal(str(new["gstPercent"]))
     amount = qty * rate
     if amount > _MAX_AMOUNT:
         errs.append("Amount is too large")
     if errs:
         return None, errs
     return {
-        "type": t, "itemCode": o.item_code, "itemName": o.item_name, "itemDescription": o.item_description,
-        "unit": o.unit, "qty": qty, "rate": rate, "gst": gst, "ccCode": o.cc_code,
+        "type": t, "itemCode": new["itemCode"], "itemName": new["itemName"],
+        "itemDescription": new["itemDescription"], "unit": new["unit"], "serial": serials[(t, sl)],
+        "moved": moved, "onlyMoved": unchanged,
+        "oldDetails": old, "qty": qty, "rate": rate, "gst": gst, "ccCode": o.cc_code,
         "amount": amount.quantize(_TWO, rounding=ROUND_HALF_UP),
         "gstAmount": (amount * gst / 100).quantize(_TWO, rounding=ROUND_HALF_UP),
         "changeSlNo": sl, "oldQty": old_qty, "oldRate": old_rate,
@@ -269,7 +368,7 @@ def _is_change(r):
     return str(r.get("changeSlNo") if r.get("changeSlNo") is not None else "").strip() != ""
 
 
-def _parse_lines(raw, so):
+def _parse_lines(raw, so, sequence=None):
     """→ (lines, errors, row_errors). Each line keeps the same maths as the Sale Order form.
     row_errors: [{"index": position in the rows sent, "errors": [...]}]"""
     if isinstance(raw, str):
@@ -290,16 +389,18 @@ def _parse_lines(raw, so):
         errors.append(f"Item {n}: " + "; ".join(errs))
         row_errors.append({"index": n - 1, "errors": errs})
 
-    any_change = any(_is_change(r) for r in raw)
+    any_change = any(_is_change(r) or r.get("placeSlNo") for r in raw)
+    gone = _removed_map(so) if any_change else {}
     order_lines = _order_line_map(so) if any_change else {}
     billed = billed_qty(so) if any_change else {}
+    serials = _serials(so) if any_change else {}
     seen = set()
     codes = {str(r.get("ccCode") or "").strip() for r in raw if not _is_change(r)} - {""}
     known_cc = {c for (c,) in db.session.query(CCCode.cc_code).filter(CCCode.cc_code.in_(codes))} if codes else set()
 
     for n, r in enumerate(raw, start=1):
         if _is_change(r):
-            line, errs = _parse_change(r, order_lines, billed, seen)
+            line, errs = _parse_change(r, order_lines, billed, seen, serials, sequence is not None)
             if errs:
                 bad(n, errs)
             else:
@@ -321,6 +422,14 @@ def _parse_lines(raw, so):
         for label, val, size in (("Item Name", name, 2000), ("Item Code", code, 50), ("Unit", unit, 30)):
             if len(val) > size:
                 errs.append(f"{label} is longer than {size} characters")
+        place = None
+        if r.get("placeSlNo"):
+            try:
+                place = (_type(r.get("placeType")), int(r["placeSlNo"]))
+            except (TypeError, ValueError):
+                place = (None, None)
+            if place not in order_lines and place not in gone:
+                errs.append("The place chosen for this item is not on the order")
         if cc and cc not in known_cc:
             errs.append(f"CC Code '{cc}' is not in the CC master")
         if not (e1 or e2) and qty * rate > _MAX_AMOUNT:
@@ -335,7 +444,29 @@ def _parse_lines(raw, so):
             "unit": unit or None,
             "qty": qty, "rate": rate, "gst": gst, "amount": amount, "gstAmount": amount * gst / 100,
             "ccCode": cc or None,
+            **({"place": place} if place else {}),
         })
+    if not errors and lines and all(ln.get("remove") for ln in lines) \
+            and len(lines) == len(so.items) + len(so.boq_items):
+        errors.append("An order needs at least one item, so all of them cannot be deleted")
+    if not errors:
+        if sequence is not None:
+            arranged, err = _read_sequence(sequence, so, lines)
+            if err:
+                return [], [err], []
+            for n, ln in enumerate(lines, start=1):
+                if ln.get("onlyMoved") and not ln["moved"]:
+                    bad(n, [f"Nothing is changed on SL {ln['serial']}"])
+        else:
+            arranged = _sequence_from_places(so, [
+                (f"new|{n}", _key(*ln["place"]) if ln.get("place") else None)
+                for n, ln in enumerate(lines) if not ln.get("changeSlNo")])
+        at = {k: n for n, k in enumerate(arranged)}
+        for n, ln in enumerate(lines):
+            ln["key"] = _key(ln["type"], ln["changeSlNo"]) if ln.get("changeSlNo") else f"new|{n}"
+            ln["at"] = at[ln["key"]]
+        if lines:
+            lines[0]["sequence"] = arranged
     return lines, errors, row_errors
 
 
@@ -343,6 +474,10 @@ def _set_lines(a, lines):
     a.items.clear()
     db.session.flush()
     basic = gst = Decimal("0")
+    sequence = next(ln["sequence"] for ln in lines if ln.get("sequence"))
+    lines = sorted(lines, key=lambda ln: ln["at"])             # listed as arranged
+    named = {ln["key"]: f"new|{sl}" for sl, ln in enumerate(lines, start=1) if not ln.get("changeSlNo")}
+    a.sequence = [named.get(k, k) for k in sequence]
     for sl, ln in enumerate(lines, start=1):
         a.items.append(OgSaleOrderAmendmentItem(
             sl_no=sl, item_type=ln["type"], item_code=ln["itemCode"], item_name=ln["itemName"],
@@ -350,7 +485,8 @@ def _set_lines(a, lines):
             rate=ln["rate"], amount=ln["amount"], gst_percent=ln["gst"], gst_amount=ln["gstAmount"],
             cc_code=ln.get("ccCode"), change_sl_no=ln.get("changeSlNo"),
             old_qty=ln.get("oldQty"), old_rate=ln.get("oldRate"),
-            old_amount=ln.get("oldAmount"), old_gst_amount=ln.get("oldGstAmount"),
+            old_amount=ln.get("oldAmount"), old_gst_amount=ln.get("oldGstAmount"), old_details=ln.get("oldDetails"),
+            remove_line=bool(ln.get("remove")), moved=bool(ln.get("moved")), old_serial=ln.get("serial"),
         ))
         basic += ln["amount"] - ln.get("oldAmount", 0)
         gst += ln["gstAmount"] - ln.get("oldGstAmount", 0)
@@ -399,6 +535,7 @@ def list_amendments(so_id, user_id):
         approved = [a for a in so.amendments if a.workflow_status == "Approved"]
         original_total = float(so.total_amount or 0) - sum(float(a.total_amount or 0) for a in approved)
         reason = amend_block_reason(so, user_id)
+        serials = _serials(so)
         return res("Amendments fetched", {
             "ogSaleOrderId":   so.id,
             "ogSaleOrderNo":   so.erp_no,
@@ -409,7 +546,7 @@ def list_amendments(so_id, user_id):
             "canAmend":        reason is None,
             "cannotAmendReason": reason,
             "isCreator":       is_creator(so.project_code, _APPROVAL, user_id),
-            "amendments":      [amendment_payload(a) for a in so.amendments],
+            "amendments":      [amendment_payload(a, serials=serials) for a in so.amendments],
         }, 200)
     except Exception as e:
         return res(str(e), [], 500)
@@ -421,15 +558,17 @@ def get_order_lines(so_id):
         so = OgSaleOrderMaster.query.get(so_id)
         if not so:
             return res("Sale Order not found", [], 404)
-        from .service import _order_lines
+        from .service import _order_lines, _removed_payload
         billed = billed_qty(so)
         items, boq = _order_lines(so)
         lines = [{**r, "type": kind, "billedQty": float(billed.get((kind, r["slNo"]), 0))}
                  for kind, rows in (("non-boq", items), ("boq", boq)) for r in rows]
+        lines.sort(key=lambda r: r["serial"])
         return res("Order lines fetched", {
             "ogSaleOrderNo": so.erp_no,
             "totalAmount":   float(so.total_amount or 0),
             "lines":         lines,
+            "removedLines":  _removed_payload(so),
         }, 200)
     except Exception as e:
         return res(str(e), [], 500)
@@ -463,7 +602,7 @@ def create_amendment(so_id, form, files, user_id):
         why = (form.get("reason") or "").strip()
         if not why:
             return res("Reason is required", [], 400)
-        lines, errors, row_errors = _parse_lines(form.get("items"), so)
+        lines, errors, row_errors = _parse_lines(form.get("items"), so, form.get("sequence"))
         if errors:
             return res(errors[0], {"errors": errors, "rowErrors": row_errors}, 400)
 
@@ -514,7 +653,7 @@ def edit_amendment(amd_id, form, files, user_id):
         if form.get("customerRef") is not None:
             a.customer_ref = (form.get("customerRef") or "").strip()[:100] or None
         if form.get("items") is not None:
-            lines, errors, row_errors = _parse_lines(form.get("items"), a.og_sale_order)
+            lines, errors, row_errors = _parse_lines(form.get("items"), a.og_sale_order, form.get("sequence"))
             if errors:
                 return res(errors[0], {"errors": errors, "rowErrors": row_errors}, 400)
             _set_lines(a, lines)
@@ -561,28 +700,180 @@ def _check_changes(a):
     if not changes:
         return {}
     so = a.og_sale_order
-    order_lines, billed = _order_line_map(so), billed_qty(so)
+    order_lines, billed, serials = _order_line_map(so), billed_qty(so), _serials(so)
     for i in changes:
         k = (i.item_type, i.change_sl_no)
-        name = f"{'BOQ' if i.item_type == 'boq' else 'Non-BOQ'} Sl. {i.change_sl_no}"
+        name = f"SL {serials.get(k, i.change_sl_no)}"
         o = order_lines.get(k)
-        if o is None or _q4(o.order_qty) != _q4(i.old_qty) or _q4(o.rate) != _q4(i.old_rate):
+        if o is None or _q4(o.order_qty) != _q4(i.old_qty) or _q4(o.rate) != _q4(i.old_rate) \
+                or (i.old_details and not _same_details(_details_of(o), i.old_details)):
             raise ValueError(f"{name} of the order has changed since this amendment was saved — "
                              "send it back, then save it again")
         done = billed.get(k, Decimal("0"))
+        if i.remove_line and done > 0:
+            raise ValueError(f"{name} cannot be deleted, {_trim(done)} is already billed")
         if _q4(i.order_qty) < _q4(i.old_qty) and _q4(i.order_qty) < done:
             raise ValueError(f"{name}: qty cannot be reduced to {_trim(i.order_qty)}, {_trim(done)} is already billed")
+        if i.old_details and done > 0:
+            for col, label in (("item_code", "Item Code"), ("unit", "Unit")):
+                if _squash(getattr(o, col)) != _squash(getattr(i, col)):
+                    raise ValueError(f"{name}: {label} cannot change, the item is already billed")
     return order_lines
 
 
+# ── sequence: where every line and new item goes ─────────────────
+
+def _key(kind, sl):
+    return f"{kind}|{sl}"
+
+
+def _lines_by_key(so):
+    """{'boq|1': line} of the whole order in its sequence, deleted lines too."""
+    from .service import lines_in_sequence
+    return {_key(k, r.sl_no): r for k, r in lines_in_sequence(so)}
+
+
+def _is_hidden(r):
+    """A deleted line whose number another item has: not shown anywhere."""
+    return bool(r.removed_by_amendment_id and r.place_taken)
+
+
+def _with_hidden(sequence, rows):
+    """Puts the hidden lines back, each in front of the line that followed it."""
+    out, order = list(sequence), list(rows)
+    for n in range(len(order) - 1, -1, -1):
+        if _is_hidden(rows[order[n]]):
+            follower = order[n + 1] if n + 1 < len(order) else None
+            out.insert(out.index(follower) if follower in out else len(out), order[n])
+    return out
+
+
+def _in_order(serials):
+    return all(a < b for a, b in zip(serials, serials[1:]))
+
+
+def _read_sequence(raw, so, lines):
+    """The arranged sequence posted by the form → (sequence with 'new|<index in lines>', error).
+    Lines that were not dragged must still be in the order's own sequence."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    rows = _lines_by_key(so)
+    shown = [k for k, r in rows.items() if not _is_hidden(r)]
+    new = {f"new|{n}" for n, ln in enumerate(lines) if not ln.get("changeSlNo")}
+    if not isinstance(raw, list) or len(raw) != len(shown) + len(new) or set(raw) != set(shown) | new:
+        return None, "The order's items changed meanwhile. Close this form and open it again."
+    at = {k: n for n, k in enumerate(shown)}
+    moved = {_key(ln["type"], ln["changeSlNo"]): ln for ln in lines if ln.get("moved")}
+    still = [k for k in raw if k in at and k not in moved]
+    if not _in_order([at[k] for k in still]):
+        return None, "An item has another place than before but is not marked as moved. Close this form and open it again."
+    for k, ln in moved.items():                                # dragged, but back where it was
+        ln["moved"] = not _in_order([at[x] for x in raw if x in at and (x == k or x not in moved)])
+    return _with_hidden(raw, rows), None
+
+
+def _sequence_from_places(so, new):
+    """For rows without an arranged sequence. new: [(key, place key or None)]"""
+    out, last_under = list(_lines_by_key(so)), {}
+    for key, place in new:
+        if place in out:
+            out.insert(out.index(last_under.get(place, place)) + 1, key)
+            last_under[place] = key
+        else:
+            out.append(key)
+    return out
+
+
+def _sequence_of(a):
+    """The amendment's sequence, checked against the order as it is now. Raises ValueError."""
+    so = a.og_sale_order
+    rows = _lines_by_key(so)
+    if a.sequence:
+        if set(k for k in a.sequence if not k.startswith("new|")) != set(rows):
+            raise ValueError("The order's items have changed since this amendment was saved — "
+                             "send it back, then save it again")
+        return a.sequence
+    return _sequence_from_places(so, [
+        (f"new|{i.sl_no}", _key(i.place_type, i.place_sl_no) if i.place_sl_no else None)
+        for i in a.items if i.change_sl_no is None])
+
+
+def _planned_serials(a):
+    """{key: number} the lines and new items will have once this open amendment is approved."""
+    try:
+        sequence = _sequence_of(a)
+    except ValueError:
+        return {}
+    rows = _lines_by_key(a.og_sale_order)
+    deleted = {k for k, r in rows.items() if r.removed_by_amendment_id}
+    deleted |= {_key(i.item_type, i.change_sl_no) for i in a.items if i.remove_line}
+    out, n = {}, 0
+    for at, k in enumerate(sequence):
+        follower = sequence[at + 1] if at + 1 < len(sequence) else ""
+        if k in deleted and (follower.startswith("new|") or _is_hidden_key(rows, k)):
+            out[k] = n + 1
+            continue
+        n += 1
+        out[k] = n
+    return out
+
+
+def _is_hidden_key(rows, k):
+    return k in rows and _is_hidden(rows[k])
+
+
+def _place_lines(so, a, sequence, added):
+    """Approval: writes the arranged sequence on the order. added: {'new|n': new line}"""
+    rows = _lines_by_key(so)
+    a.old_places = {k: [str(r.position) if r.position is not None else None, bool(r.place_taken)]
+                    for k, r in rows.items() if k in set(sequence)}
+    for n, k in enumerate(sequence, start=1):
+        r = added.get(k) or rows[k]
+        r.position = n
+        if r.removed_by_amendment_id and n < len(sequence) and sequence[n] in added:
+            r.place_taken = True                               # the new item right under it has its number
+    db.session.flush()
+    db.session.expire(so, ["items", "boq_items"])
+
+
+def _restore_places(so, a):
+    """Undo: every line back to the place it had before the approval."""
+    db.session.flush()
+    db.session.expire(so, ["items", "boq_items"])              # deleted lines are back in, added ones gone
+    if a.old_places:
+        for k, r in _lines_by_key(so).items():
+            if k in a.old_places:
+                position, r.place_taken = a.old_places[k]
+                r.position = Decimal(position) if position is not None else None
+        a.old_places = None
+        db.session.flush()
+        db.session.expire(so, ["items", "boq_items"])
+        return
+    # approved before places were kept: only which deleted lines have a successor can change
+    db.session.flush()
+    q = (db.session.query(OgSaleOrderAmendmentItem.place_type, OgSaleOrderAmendmentItem.place_sl_no)
+         .join(OgSaleOrderAmendment, OgSaleOrderAmendment.id == OgSaleOrderAmendmentItem.amendment_id)
+         .filter(OgSaleOrderAmendment.og_sale_order_id == so.id, OgSaleOrderAmendmentItem.place_sl_no.isnot(None)))
+    q = q.filter(OgSaleOrderAmendment.workflow_status == "Approved", OgSaleOrderAmendment.id != a.id)
+    taken = {(t, sl) for t, sl in q.all()}
+    for k, r in _removed_map(so).items():
+        r.place_taken = k in taken
+    db.session.flush()
+    db.session.expire(so, ["items", "boq_items"])
+
+
 def _apply_to_order(a):
-    """Final approval: append the new lines, change the changed ones and move the order's totals.
+    """Final approval: add the new lines, change or delete the others and move the order's totals.
     Caller commits."""
     so = OgSaleOrderMaster.query.filter_by(id=a.og_sale_order_id).with_for_update().first()
     if so.workflow_status != "Approved":
         raise ValueError(f"Sale Order {so.erp_no} is {so.workflow_status}, not Approved — cannot add the items now")
 
     order_lines = _check_changes(a)
+    sequence, added = _sequence_of(a), {}
     next_sl = {}
     for kind, model in _ORDER_MODELS.items():
         next_sl[kind] = (db.session.query(func.max(model.sl_no))
@@ -592,12 +883,16 @@ def _apply_to_order(a):
             line = order_lines[(i.item_type, i.change_sl_no)]
             line.order_qty, line.rate = i.order_qty, i.rate
             line.amount, line.gst_amount = i.amount, i.gst_amount
+            if i.remove_line:
+                line.removed_by_amendment_id = a.id
+            elif i.old_details:
+                _set_details(line, _details_of(i))
             i.so_item_id, i.so_item_sl_no = line.id, line.sl_no
             continue
         model = _ORDER_MODELS[i.item_type]
         next_sl[i.item_type] += 1
         line = model(
-            og_sale_order_id=so.id, sl_no=next_sl[i.item_type], item_code=i.item_code,
+            og_sale_order_id=so.id, sl_no=next_sl[i.item_type], position=None, item_code=i.item_code,
             item_name=i.item_name, item_description=i.item_description, item_name_desc=i.item_name,
             unit=i.unit, order_qty=i.order_qty, rate=i.rate, amount=i.amount,
             gst_percent=i.gst_percent, gst_amount=i.gst_amount, cc_code=i.cc_code,
@@ -605,8 +900,12 @@ def _apply_to_order(a):
         )
         db.session.add(line)
         db.session.flush()
+        added[f"new|{i.sl_no}"] = line
         i.so_item_id, i.so_item_sl_no = line.id, line.sl_no
 
+    db.session.flush()
+    db.session.expire(so, ["items", "boq_items"])
+    _place_lines(so, a, sequence, added)
     a.order_total_before = so.total_amount or 0
     so.basic_amount = (so.basic_amount or 0) + (a.basic_amount or 0)
     so.gst_amount = (so.gst_amount or 0) + (a.gst_amount or 0)
@@ -681,7 +980,8 @@ def _changed_line_usage(a):
     if not changes:
         return []
     so, found = a.og_sale_order, []
-    order_lines, billed = _order_line_map(so), billed_qty(so)
+    order_lines, billed, serials = _order_line_map(so), billed_qty(so), _serials(so)
+    gone = _removed_map(so)
     since = a.final_approved_at or a.created_at
     live = lambda m: func.coalesce(m.workflow_status, "Draft").notin_(_DEAD_BILL)  # noqa: E731
     for kind, bill_model, budget_col, ua_type in (
@@ -689,9 +989,14 @@ def _changed_line_usage(a):
             ("boq", BillingBoqItem, BudgetItem.og_sale_order_boq_item_id, "boq_item")):
         ids, sls = [], []
         for i in (x for x in changes if x.item_type == kind):
-            name = f"{'BOQ' if kind == 'boq' else 'Non-BOQ'} Sl. {i.change_sl_no}"
+            name = f"SL {serials.get((kind, i.change_sl_no), i.change_sl_no)}"
             o = order_lines.get((kind, i.change_sl_no))
-            if o is None or _q4(o.order_qty) != _q4(i.order_qty) or _q4(o.rate) != _q4(i.rate):
+            if i.remove_line:
+                if getattr(gone.get((kind, i.change_sl_no)), "removed_by_amendment_id", None) != a.id:
+                    found.append(f"{name} of the order was edited after this amendment")
+                continue
+            if o is None or _q4(o.order_qty) != _q4(i.order_qty) or _q4(o.rate) != _q4(i.rate) \
+                    or (i.old_details and not _same_details(_details_of(o), _details_of(i))):
                 found.append(f"{name} of the order was edited after this amendment")
                 continue
             if billed.get((kind, i.change_sl_no), Decimal("0")) > _q4(i.old_qty):
@@ -722,12 +1027,16 @@ def undo_from_order(a, user_id=None):
     """Reback after approval: remove the lines it added, put the changed ones back and move the
     order totals back. Caller commits."""
     so = OgSaleOrderMaster.query.filter_by(id=a.og_sale_order_id).with_for_update().first()
-    order_lines = _order_line_map(so)
+    order_lines = {**_removed_map(so), **_order_line_map(so)}
     for i in a.items:
         o = order_lines.get((i.item_type, i.change_sl_no)) if i.change_sl_no is not None else None
         if o is not None:
+            if i.remove_line:
+                o.removed_by_amendment_id, o.place_taken = None, False
             o.order_qty, o.rate = i.old_qty, i.old_rate
             o.amount, o.gst_amount = i.old_amount, i.old_gst_amount
+            if i.old_details:
+                _set_details(o, i.old_details)
     db.session.flush()
     for model in (OgSaleOrderItem, OgSaleOrderBoqItem):
         model.query.filter_by(amendment_id=a.id).delete(synchronize_session=False)
@@ -738,7 +1047,7 @@ def undo_from_order(a, user_id=None):
     for i in a.items:
         i.so_item_id = i.so_item_sl_no = None
     a.order_total_before = a.order_total_after = None
-    db.session.expire(so, ["items", "boq_items"])
+    _restore_places(so, a)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -795,6 +1104,7 @@ def submit_amendment(amd_id, user_id):
         if so.workflow_status != "Approved":
             return res(f"Sale Order {so.erp_no} is {so.workflow_status}, not Approved", [], 400)
         _check_changes(a)
+        _sequence_of(a)
 
         a.current_level = 0
         first = get_first_approver(a.project_code, _APPROVAL)
@@ -939,7 +1249,7 @@ def amendment_tags(og_sale_order_id):
 
 
 def change_tags(so):
-    """{('non-boq'|'boq', sl_no): ['AMD-n', …]} for lines whose qty / rate an approved amendment changed."""
+    """{('non-boq'|'boq', sl_no): ['AMD-n', …]} for lines an approved amendment changed."""
     out = {}
     rows = (db.session.query(OgSaleOrderAmendmentItem.item_type, OgSaleOrderAmendmentItem.change_sl_no,
                              OgSaleOrderAmendment.amendment_seq)
