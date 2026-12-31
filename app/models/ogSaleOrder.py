@@ -213,6 +213,11 @@ class OgSaleOrderAmendment(db.Model):
     order_total_before = db.Column(db.Numeric(14, 2), nullable=True)
     order_total_after  = db.Column(db.Numeric(14, 2), nullable=True)
 
+    # ["boq|1", "new|2", "non-boq|1" …]: every line of the order (type|sl_no) and every new item
+    # (new|sl_no here) as arranged in the form. old_places: {line: [position, place_taken]} before approval
+    sequence   = db.Column(db.JSON, nullable=True)
+    old_places = db.Column(db.JSON, nullable=True)
+
     workflow_status = db.Column(db.String(30), default="Draft")
     current_level   = db.Column(db.Integer, default=0)
     locked          = db.Column(db.Boolean, default=False)
@@ -278,7 +283,9 @@ class OgSaleOrderAmendmentItem(db.Model):
     old_gst_amount = db.Column(db.Numeric(14, 2), nullable=True)
     old_details    = db.Column(db.JSON, nullable=True)     # code, name, description, unit, GST %
     remove_line    = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())  # delete change_sl_no
-    # a new item goes right under this order line, or in its place when that line is deleted (empty = at the end)
+    moved          = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())  # dragged elsewhere
+    old_serial     = db.Column(db.Integer, nullable=True)     # its number in the order when the amendment was saved
+    # only on amendments saved before `sequence`: the order line a new item goes under
     place_type     = db.Column(db.String(10), nullable=True)
     place_sl_no    = db.Column(db.Integer, nullable=True)
     # the order line it became / changed (set on final approval)

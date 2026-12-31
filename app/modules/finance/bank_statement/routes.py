@@ -8,6 +8,7 @@ from app.modules.finance.bank_statement.service import (
     list_batches,
     revert_batch,
     list_transactions,
+    transaction_column_values,
     transaction_history,
     update_transaction_site,
     available_for_docket,
@@ -58,10 +59,18 @@ def api_bank_statement_revert(batch_id):
 
 
 # ?bankAccountId&batchId&site&type&status&fromDate&toDate&search&page&pageSize
+# &colFilters={"byDr":["A","B"],…}&sortBy&sortDir=asc|desc — filters and sorting cover the whole list
 @bank_statement_bp.route("/transactions", methods=["GET"])
 @login_required
 def api_bank_statement_transactions():
     return list_transactions(request.args.to_dict(), _uid())
+
+
+# values for one column's filter: same filters as above + column
+@bank_statement_bp.route("/transactions/values", methods=["GET"])
+@login_required
+def api_bank_statement_txn_values():
+    return transaction_column_values(request.args.to_dict(), _uid())
 
 
 @bank_statement_bp.route("/transactions/<int:txn_id>", methods=["GET"])

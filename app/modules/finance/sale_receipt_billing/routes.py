@@ -4,6 +4,7 @@ from app.modules.finance.sale_receipt_billing.service import (
     get_available_invoices,
     get_details_by_invoice_no,
     create_srb,
+    create_many,
     get_srb_list,
     get_srb_list_by_project,
     get_srb_details,
@@ -41,6 +42,15 @@ def api_create_srb():
     data    = request.get_json() or {}
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
     return create_srb(data, user_id)
+
+
+# ── 4a. CREATE MANY (one receipt, several invoices) ───────────────
+@sale_receipt_billing_bp.route("/create-many", methods=["POST"])
+@login_required
+def api_create_many_srb():
+    data    = request.get_json() or {}
+    user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
+    return create_many(data, user_id)
 
 
 # ── 4. LIST ───────────────────────────────────────────────────────

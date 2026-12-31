@@ -18,7 +18,7 @@ from app.response import res
 from app.utils.date_utils import parse_entry_date, today_ist
 from app.modules.finance.bank_statement.service import (
     LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
-    release_line as _release_bank_line, line_payload as _bank_line_payload,
+    release_line as _release_bank_line, line_payload as _bank_line_payload, set_receipt_date,
 )
 
 
@@ -111,10 +111,12 @@ def create_sale_receipt(data, user_id):
             return res(problem, [], 400)
         db.session.add(receipt)
         db.session.flush()
-        post_repayments(receipt, repayments, user_id)
-        # Bank statement CR line: a receipt has no approval, so it is reconciled on save
+        # Bank statement CR line: a receipt has no approval, so it is reconciled on save.
+        # Before the repayments: they are dated like the receipt, which takes the bank date.
         if _sync_bank_line(receipt, data, user_id):
             _reconcile_bank_line(receipt, user_id, "Receipt saved")
+            set_receipt_date(receipt)
+        post_repayments(receipt, repayments, user_id)
         db.session.commit()
 
         return res("Sale receipt created", {
@@ -294,9 +296,10 @@ def edit_sale_receipt(receipt_id, data, user_id):
             db.session.rollback()
             return res(problem, [], 400)
         db.session.flush()
-        post_repayments(receipt, repayments, user_id)
         if _sync_bank_line(receipt, data, user_id, "Changed on receipt edit"):
             _reconcile_bank_line(receipt, user_id, "Receipt saved")
+            set_receipt_date(receipt)
+        post_repayments(receipt, repayments, user_id)
         db.session.commit()
         return res("Sale receipt updated", {"id": receipt.id, "receiptNo": receipt.receipt_no}, 200)
 

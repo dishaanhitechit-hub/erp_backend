@@ -25,13 +25,14 @@ petty_cash creator rule.
 from app.utils.date_utils import created_ts
 from app.utils.pagination import set_pagination
 import hashlib
+import json
 import logging
 import re
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from flask import g
-from sqlalchemy import and_, func, or_
+from sqlalchemy import String, and_, case, cast, func, or_
 
 from app.extensions import db
 from app.utils.pagination import paginate_query
@@ -567,33 +568,93 @@ def revert_batch(batch_id, user_id):
         return res(str(e), [], 500)
 
 
+def _column_sql():
+    """{column: (text shown in the column's filter, value it sorts by)} of the Transactions table."""
+    T, L = BankTransaction, BankTransactionLink
+    text = lambda c: func.coalesce(func.nullif(c, ""), "-")
+    money = lambda c: func.coalesce(cast(c, String), "-")
+    mapped, amount = _mapped_sql(), _line_amount_sql()
+    # one line is mapped to one type of document only, so any of its links tells the type
+    doc = (db.session.query(func.min(case((L.docket_id.isnot(None), "Docket"), (L.receipt_id.isnot(None), "Receipt"),
+                                          (L.payment_id.isnot(None), "Payment"), else_="Contra")))
+           .filter(L.transaction_id == T.id).correlate(T).scalar_subquery())
+    linked = func.coalesce(doc, "-")
+    return {
+        "byDr": (text(T.by_dr), func.lower(T.by_dr)),
+        "toCr": (text(T.to_cr), func.lower(T.to_cr)),
+        "dr": (money(T.debit_amount), T.debit_amount),
+        "cr": (money(T.credit_amount), T.credit_amount),
+        "balance": (money(T.balance), T.balance),
+        "desc": (text(T.description), func.lower(T.description)),
+        "site": (text(T.site_code), T.site_code),
+        "status": (case((mapped <= 0, STATUS_NONE), (mapped >= amount, STATUS_FULL), else_=STATUS_PART),
+                   case((mapped <= 0, 0), (mapped >= amount, 2), else_=1)),
+        "mappedType": (linked, linked),
+        # created_at is UTC; the day is the Indian one, as on the screen
+        "createdTs": (func.to_char(T.created_at + timedelta(hours=5, minutes=30), "DD-MM-YYYY"), T.created_at),
+    }
+
+
+def _filtered_transactions(args, user_id, skip_column=None):
+    """The lines the user may see that pass every filter: the boxes above the table and the
+    column filters (colFilters = JSON {column: [ticked values]}). None = no account allowed."""
+    allowed = _allowed_account_ids(user_id, "VIEW")
+    q = BankTransaction.query
+    if allowed is not None:
+        if not allowed:
+            return None
+        q = q.filter(BankTransaction.bank_account_id.in_(allowed))
+    if args.get("bankAccountId"):
+        q = q.filter(BankTransaction.bank_account_id == int(args["bankAccountId"]))
+    if args.get("batchId"):
+        q = q.filter(BankTransaction.import_batch_id == int(args["batchId"]))
+    if args.get("site"):
+        q = q.filter(func.upper(BankTransaction.site_code) == args["site"].upper())
+    if args.get("type") in ("DR", "CR"):
+        q = q.filter(BankTransaction.transaction_type == args["type"])
+    st_filter = _status_filter(args.get("status"))
+    if st_filter is not None:
+        q = q.filter(st_filter)
+    if args.get("fromDate"):
+        q = q.filter(BankTransaction.transaction_date >= args["fromDate"])
+    if args.get("toDate"):
+        q = q.filter(BankTransaction.transaction_date <= args["toDate"])
+    if args.get("search"):
+        t = f"%{args['search']}%"
+        q = q.filter(or_(BankTransaction.description.ilike(t), BankTransaction.by_dr.ilike(t),
+                         BankTransaction.to_cr.ilike(t), BankTransaction.reference_number.ilike(t)))
+    if args.get("colFilters"):
+        columns = _column_sql()
+        for name, values in json.loads(args["colFilters"]).items():
+            if values and name in columns and name != skip_column:
+                q = q.filter(columns[name][0].in_([str(v) for v in values]))
+    return q
+
+
+def transaction_column_values(args, user_id):
+    """Every value of one column over the whole list (not one page), for its filter drop-down.
+    The other filters apply, the column's own does not, as in Excel."""
+    try:
+        name = args.get("column")
+        columns = _column_sql()
+        if name not in columns:
+            return res("Unknown column", [], 400)
+        q = _filtered_transactions(args, user_id, skip_column=name)
+        if q is None:
+            return res("Values fetched", [], 200)
+        shown, sort = columns[name]
+        sub = q.with_entities(shown.label("v"), sort.label("s")).subquery()
+        rows = db.session.query(sub.c.v).group_by(sub.c.v).order_by(func.min(sub.c.s).nulls_first(), sub.c.v).all()
+        return res("Values fetched", [r[0] for r in rows], 200)
+    except Exception as e:
+        return res(str(e), [], 500)
+
+
 def list_transactions(args, user_id):
     try:
-        allowed = _allowed_account_ids(user_id, "VIEW")
-        q = BankTransaction.query
-        if allowed is not None:
-            if not allowed:
-                return res("Transactions fetched", {"list": [], "total": 0, "totals": {"dr": 0, "cr": 0, "net": 0}}, 200)
-            q = q.filter(BankTransaction.bank_account_id.in_(allowed))
-        if args.get("bankAccountId"):
-            q = q.filter(BankTransaction.bank_account_id == int(args["bankAccountId"]))
-        if args.get("batchId"):
-            q = q.filter(BankTransaction.import_batch_id == int(args["batchId"]))
-        if args.get("site"):
-            q = q.filter(func.upper(BankTransaction.site_code) == args["site"].upper())
-        if args.get("type") in ("DR", "CR"):
-            q = q.filter(BankTransaction.transaction_type == args["type"])
-        st_filter = _status_filter(args.get("status"))
-        if st_filter is not None:
-            q = q.filter(st_filter)
-        if args.get("fromDate"):
-            q = q.filter(BankTransaction.transaction_date >= args["fromDate"])
-        if args.get("toDate"):
-            q = q.filter(BankTransaction.transaction_date <= args["toDate"])
-        if args.get("search"):
-            t = f"%{args['search']}%"
-            q = q.filter(or_(BankTransaction.description.ilike(t), BankTransaction.by_dr.ilike(t),
-                             BankTransaction.to_cr.ilike(t), BankTransaction.reference_number.ilike(t)))
+        q = _filtered_transactions(args, user_id)
+        if q is None:
+            return res("Transactions fetched", {"list": [], "total": 0, "totals": {"dr": 0, "cr": 0, "net": 0}}, 200)
         # Totals over the whole filtered set (not just this page)
         cnt, dr_sum, cr_sum = q.with_entities(
             func.count(BankTransaction.id),
@@ -605,7 +666,12 @@ def list_transactions(args, user_id):
                   "net": round(float(cr_sum or 0) - float(dr_sum or 0), 2)}
         page = max(int(args.get("page") or 1), 1)
         size = min(max(int(args.get("limit") or args.get("pageSize") or 50), 1), 500)
-        rows = (q.order_by(BankTransaction.transaction_date.desc(), BankTransaction.id.desc())
+        order = [BankTransaction.transaction_date.desc(), BankTransaction.id.desc()]
+        sort_by = _column_sql().get(args.get("sortBy"))
+        if sort_by is not None:
+            order.insert(0, sort_by[1].desc().nulls_last() if args.get("sortDir") == "desc"
+                         else sort_by[1].asc().nulls_first())
+        rows = (q.order_by(*order)
                 .offset((page - 1) * size).limit(size).all())
         set_pagination(total, page, size)  # standard top-level "pagination"
         return res("Transactions fetched", {"list": [_txn_payload(t, with_link=True) for t in rows],
@@ -1143,6 +1209,14 @@ def sync_line(doc, data, user_id, note="Changed on edit"):
     if new_id:
         return reserve_line(new_id, doc, user_id)
     return None
+
+
+def set_receipt_date(receipt):
+    """A receipt mapped to a statement line is dated on the bank date, the day the money came in."""
+    link = _doc_link(receipt)
+    if link is not None and link.transaction is not None and receipt.entry_date != link.transaction.transaction_date:
+        receipt.entry_date = link.transaction.transaction_date
+    return receipt.entry_date
 
 
 def line_payload(doc):
