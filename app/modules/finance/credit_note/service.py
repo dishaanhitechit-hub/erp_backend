@@ -1,4 +1,4 @@
-from app.utils.date_utils import created_ts
+from app.utils.date_utils import created_ts, fmt_time
 from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
@@ -74,13 +74,13 @@ def _build_cn_payload(cn):
         "currentLevel":    cn.current_level,
         "locked":          cn.locked,
         "createdBy":       cn.creator.username   if cn.creator   else None,
-        "createdAt":       fmt_date(cn.created_at),
+        "createdAt":       fmt_time(cn.created_at),
         "submittedBy":     cn.submitter.username if cn.submitter else None,
-        "submittedAt":     fmt_date(cn.submitted_at),
+        "submittedAt":     fmt_time(cn.submitted_at),
         "approvedBy":      cn.approver.username  if cn.approver  else None,
-        "finalApprovedAt": fmt_date(cn.final_approved_at),
+        "finalApprovedAt": fmt_time(cn.final_approved_at),
         "rejectedBy":      cn.rejector.username  if cn.rejector  else None,
-        "rejectedAt":      fmt_date(cn.rejected_at),
+        "rejectedAt":      fmt_time(cn.rejected_at),
         "items": [
             {
                 "id":          i.id,
@@ -233,7 +233,7 @@ def get_credit_note_list(data):
                 "totalAmount":    float(r.total_amount  or 0),
                 "workflowStatus": r.workflow_status,
                 "createdBy":      r.creator.username if r.creator else None,
-                "createdAt":      fmt_date(r.created_at),
+                "createdAt":      fmt_time(r.created_at),
                 "createdTs":      created_ts(r.created_at),
             }
             for r in rows

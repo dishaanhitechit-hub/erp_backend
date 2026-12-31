@@ -1,8 +1,18 @@
 import os
 import secrets
+import time
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+
+# ── Clocks ───────────────────────────────────────────────────────────────────
+# Stored times depend on these two, so they are fixed here and not left to the server's own setting
+# (a new server or a changed system clock would otherwise shift every new record by 5:30 h).
+# Do not change them on a database that has data. Rules for times: app/utils/date_utils.py
+os.environ["TZ"] = "Asia/Kolkata"        # datetime.now(), date.today(): attendance, "today" defaults
+if hasattr(time, "tzset"):               # not on Windows
+    time.tzset()
+os.environ["PGTZ"] = "Asia/Kolkata"      # Postgres now(): columns with server_default=now(). Read by libpq
 
 class Config:
     # Set both in .env, at least 32 random characters. Without them a new random one is made at every

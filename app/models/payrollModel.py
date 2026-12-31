@@ -1,4 +1,5 @@
 from app.extensions import db
+from app.utils.date_utils import created_ts_db
 
 
 class PayrollRun(db.Model):
@@ -23,7 +24,7 @@ class PayrollRun(db.Model):
             "status": self.status,
             "run_date": str(self.run_date) if self.run_date else None,
             "employee_count": len(self.entries),
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
         }
 
 

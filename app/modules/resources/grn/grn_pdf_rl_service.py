@@ -67,6 +67,7 @@ from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 # ── Flask / app ───────────────────────────────────────────────────────────────
 from flask import current_app, make_response, send_from_directory
 
+from app.utils.date_utils import ist_text
 from app.extensions import db
 from app.models.grnMaster import GrnMaster
 from app.models.companies import Company
@@ -732,7 +733,7 @@ def generate_grn_pdf(grn_id, base_url, force=False):
         )
         verify_url   = f"{base_url.rstrip('/')}/resource/grn/verify/{token}"
         qr_bytes     = _qr_with_brackets(verify_url)
-        generated_at = datetime.utcnow().strftime("%d-%b-%Y %H:%M UTC")
+        generated_at = ist_text(datetime.utcnow(), "%d-%b-%Y %H:%M IST")
 
         # Items list
         items = []
@@ -768,8 +769,7 @@ def generate_grn_pdf(grn_id, base_url, force=False):
 
         for h, username in history:
             name = username or "—"
-            at   = (h.created_at.strftime("%d-%b-%Y; %H:%M")
-                    if h.created_at else "")
+            at   = ist_text(h.created_at)
             record = {"name": name, "at": at}
             if   h.action == "SUBMIT":         received_by     = record
             elif h.action == "APPROVE":        verified_by     = record
@@ -779,8 +779,7 @@ def generate_grn_pdf(grn_id, base_url, force=False):
         if received_by is None and grn.submitter:
             name = (getattr(grn.submitter, "username", None)
                     or getattr(grn.submitter, "name",     None) or "—")
-            at   = (grn.submitted_at.strftime("%d-%b-%Y; %H:%M")
-                    if grn.submitted_at else "")
+            at   = ist_text(grn.submitted_at)
             received_by = {"name": name, "at": at}
 
         if verified_by is None and grn.physically_verified_by:

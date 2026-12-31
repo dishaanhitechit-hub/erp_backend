@@ -91,7 +91,7 @@ def _item_json(it, names):
         "id": it.id,
         "kind": it.kind,
         "bodyHtml": it.body_html,
-        "createdBy": it.created_by, "createdByName": names.get(it.created_by), "createdAt": _iso(it.created_at),
+        "createdBy": it.created_by, "createdByName": names.get(it.created_by), "createdAt": created_ts_db(it.created_at),
         "createdTs": created_ts_db(it.created_at),  # created_at is Postgres now() (DB time zone)
         "updatedBy": it.updated_by, "updatedByName": names.get(it.updated_by), "updatedAt": _iso(it.updated_at),
         "isDone": bool(it.is_done),

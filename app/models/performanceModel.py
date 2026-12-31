@@ -1,4 +1,5 @@
 from app.extensions import db
+from app.utils.date_utils import created_ts_db
 
 
 class PerformanceReview(db.Model):
@@ -36,7 +37,7 @@ class PerformanceReview(db.Model):
             "pip_active": self.pip_active,
             "next_review_date": str(self.next_review_date) if self.next_review_date else None,
             "notes": self.notes,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
         }
 
 
@@ -73,7 +74,7 @@ class DisciplineCase(db.Model):
             "action_taken": self.action_taken,
             "status": self.status,
             "description": self.description,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
         }
 
 

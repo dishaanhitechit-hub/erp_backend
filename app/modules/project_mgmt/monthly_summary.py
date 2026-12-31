@@ -19,7 +19,7 @@ from app.models.billingMaster import BillingMaster
 from app.utils.email_template import (
     stat_row, section_header, project_block_open, table, no_data_note, build_email
 )
-from app.utils.date_utils import month_label, period_label, last_month_range
+from app.utils.date_utils import month_label, period_label, last_month_range, ist_text
 from app.utils.email_service import monthly_recipients, send_monthly_report
 from flask import current_app
 
@@ -140,7 +140,7 @@ def _render_concrete(rows, proj_map):
         trows = [
             [
                 str(r.id),
-                str(r.created_at.date()) if r.created_at else "—",
+                ist_text(r.created_at, "%Y-%m-%d") or "—",
             ]
             for r in items
         ]

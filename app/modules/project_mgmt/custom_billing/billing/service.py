@@ -498,6 +498,15 @@ def _claim_to_certify(claim_id, project_code):
     return claim, None
 
 
+def certified_before_claim(cert_date, claim):
+    """Warning text when a certified bill is dated before its claim, else None. Only a warning: some
+    clients date both by the billing period."""
+    if not cert_date or not claim or not claim.billing_date or cert_date >= claim.billing_date:
+        return None
+    return (f"Certified bill date {cert_date:%d-%m-%Y} is before the date of its claim "
+            f"{claim.billing_no or claim.erp_no} ({claim.billing_date:%d-%m-%Y}). Please check the date.")
+
+
 def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
     """Build BillingItem or BillingBoqItem rows; returns (objects, total_basic, total_gst).
     source_lookup: {slNo: {itemName, itemCode, itemDescription, unit, rate, gstPercent}}
@@ -581,12 +590,12 @@ def _build_detail_payload(bill):
     pre_items_map, pre_boq_map = _get_certified_by_item(*order_ref, mode, bill.billing_date, bill.id)
     this_basic, this_gst = Decimal(str(bill.this_bill_claim or 0)), Decimal(str(bill.gst_amount or 0))
 
-    claim_bill_erp_no = claim_billing_no = None
+    claim_bill_erp_no = claim_billing_no = claim_date = None
     claim_qty_by_row = {}                 # BOQ and non-BOQ lines both number from 1
     if bill.claim_bill_id:
         cb = BillingMaster.query.get(bill.claim_bill_id)
         if cb:
-            claim_bill_erp_no, claim_billing_no = cb.erp_no, cb.billing_no
+            claim_bill_erp_no, claim_billing_no, claim_date = cb.erp_no, cb.billing_no, cb.billing_date
             claim_qty_by_row = _claim_qty_by_row(cb.id)
 
     claim_cert = (_certified_qty_by_row(bill.claim_bill_id, exclude_id=bill.id)
@@ -692,6 +701,7 @@ def _build_detail_payload(bill):
         "claimBillId":          bill.claim_bill_id,
         "claimErpNo":           claim_bill_erp_no,
         "claimBillingNo":       claim_billing_no,
+        "claimBillingDate":     _fmt_date(claim_date),
         "ogSaleOrderNo":        bill.og_sale_order_erp_no,
         "ogSaleOrderId":        bill.og_sale_order_id,
         "projectCode":          bill.project_code,
@@ -861,6 +871,7 @@ def get_order_lookup(data):
             return res("Claim bill found", {
                 "claimBillId":        claim_bill.id,
                 "claimErpNo":      claim_bill.erp_no,
+                "claimBillingDate":   _fmt_date(claim_bill.billing_date),
                 "ogSaleOrderId":      claim_bill.og_sale_order_id,
                 "ogSaleOrderNo":      claim_bill.og_sale_order_erp_no,
                 "orderTitle":         order_fin["orderTitle"]  if order_fin else None,

@@ -1,5 +1,55 @@
-from datetime import datetime, date, time
+"""
+Dates and times: the rules
+--------------------------
+* A plain day (bill date, entry date) is what the user typed. It is never converted.
+* datetime.utcnow() columns (created_at, submitted_at, final_approved_at ...) hold UTC, without a zone.
+* server_default=now() columns hold India time, because Postgres writes them (app/config.py fixes its clock).
+  Declare a new one as DbLocalDateTime, so Python always gets UTC; or send it with created_ts_db().
+* API answers: a time without a zone is UTC. The web app (src/lib/serverTime.js) and the phone app
+  convert it to India time. Send a time that is already India time with its zone.
+* Text made here (PDF, WhatsApp, e-mail): ist_text(). Never strftime a UTC time for people to read.
+"""
+from datetime import datetime, date, time, timedelta, timezone
 import calendar
+
+from sqlalchemy.types import DateTime, TypeDecorator
+
+IST = timezone(timedelta(hours=5, minutes=30), "IST")      # India has no summer time
+
+
+def to_ist(dt):
+    """A stored UTC time (or one with a zone) as India time."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST)
+
+
+def ist_text(dt, fmt="%d-%b-%Y; %H:%M") -> str:
+    """A stored UTC time as text in India time, "" when there is none."""
+    return to_ist(dt).strftime(fmt) if dt else ""
+
+
+class DbLocalDateTime(TypeDecorator):
+    """Column filled by Postgres now(), which writes India time without a zone. Python reads and
+    compares it as UTC, like every other time. Nothing changes in the database."""
+    impl = DateTime
+    cache_ok = True
+    _OFFSET = IST.utcoffset(None)
+
+    def process_bind_param(self, value, dialect):
+        if value is None or dialect.name != "postgresql":
+            return value
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value + self._OFFSET
+
+    def process_result_value(self, value, dialect):
+        if value is None or dialect.name != "postgresql":
+            return value
+        return value - self._OFFSET
+
 
 def parse_date(value, field_name="date"):
     """Parse and validate a date value before writing to the DB.
@@ -48,8 +98,7 @@ MAX_DAYS_AHEAD = 366
 
 
 def today_ist():
-    """Today in India. The server clock runs on UTC, where it is still yesterday
-    until 5:30 in the morning."""
+    """Today in India, whatever the server's clock is set to."""
     from zoneinfo import ZoneInfo
     return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
@@ -122,6 +171,11 @@ def parse_time(value, field_name="time"):
         raise ValueError(
             f"{field_name}: '{raw}' is not a valid time (hours 0-23, minutes 0-59)"
         )
+
+
+def fmt_time(dt) -> str | None:
+    """A stored time for an API answer (UTC, the apps convert it)."""
+    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
 
 
 def fmt_date(d) -> str | None:

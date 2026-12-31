@@ -4,6 +4,7 @@ from xhtml2pdf import pisa
 from jinja2 import Environment, FileSystemLoader
 from flask import current_app, make_response, send_from_directory
 
+from app.utils.date_utils import ist_text
 from app.extensions import db
 from app.models.indent_master import IndentMaster
 from app.models.companies import Company
@@ -60,7 +61,7 @@ def _build_signatures(indent_id):
 
     for h, username in history:
         name = username or "—"
-        at   = h.created_at.strftime("%d-%b-%Y") if h.created_at else ""
+        at   = ist_text(h.created_at, "%d-%b-%Y")
         if h.action == "SUBMIT":
             prepared_by = {"name": name, "at": at}
         elif h.action == "FINAL_APPROVE":
@@ -121,7 +122,7 @@ def generate_indent_pdf(indent_id):
 
         ctx = dict(
             logo_b64=logo_b64,
-            generated_at=datetime.utcnow().strftime("%d-%b-%Y %H:%M UTC"),
+            generated_at=ist_text(datetime.utcnow(), "%d-%b-%Y %H:%M IST"),
             company=company,
             indent=indent,
             items=items,

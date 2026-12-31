@@ -68,6 +68,7 @@ from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 # ── Flask / app ───────────────────────────────────────────────────────────────
 from flask import current_app, make_response, send_from_directory
 
+from app.utils.date_utils import ist_text
 from app.extensions import db
 from app.models.orderMaster import OrderMaster
 from app.models.companies import Company
@@ -1083,7 +1084,7 @@ def generate_order_pdf(order_id, base_url, force=False):
         )
         verify_url   = f"{base_url.rstrip('/')}/resource/order/verify/{token}"
         qr_bytes     = _qr_with_brackets(verify_url)
-        generated_at = datetime.utcnow().strftime("%d-%b-%Y %H:%M UTC")
+        generated_at = ist_text(datetime.utcnow(), "%d-%b-%Y %H:%M IST")
 
         # Vendor (use a fallback stub if not linked)
         vendor = order.vendor
@@ -1141,8 +1142,7 @@ def generate_order_pdf(order_id, base_url, force=False):
         authorised_by = None
         for h, username in history:
             name = username or "—"
-            at   = (h.created_at.strftime("%d-%b-%Y; %H:%M")
-                    if h.created_at else "")
+            at   = ist_text(h.created_at)
             if   h.action == "SUBMIT":        prepared_by   = {"name": name, "at": at}
             elif h.action == "FINAL_APPROVE": authorised_by = {"name": name, "at": at}
             elif h.action == "APPROVE":       checked_by.append({"name": name, "at": at})

@@ -153,9 +153,9 @@ class Employee(db.Model):
             "other_doc_urls": self.other_doc_urls,
             "reporting_manager_id": self.reporting_manager_id,
             "user_id": self.user_id,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
             "createdTs": created_ts_db(self.created_at),
-            "updated_at": str(self.updated_at) if self.updated_at else None,
+            "updated_at": created_ts_db(self.updated_at),
         })
         return d
 

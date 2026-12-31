@@ -158,7 +158,7 @@ def _load_parent(project_code, mode, typed, cache):
                     BillingMaster.claim_bill_id == cb.id, BillingMaster.mode == CERT,
                     BillingMaster.workflow_status != "Rejected").all()
                 out = ({"id": cb.id, "ref": cb.erp_no, "billNo": cb.billing_no,
-                        "saleOrderNo": cb.og_sale_order_erp_no, "jobLocation": cb.job_location,
+                        "claim": cb, "saleOrderNo": cb.og_sale_order_erp_no, "jobLocation": cb.job_location,
                         "note": cb.note, "existing": [a.erp_no for a in active],
                         "lines": _lines_from_lookup(body["data"])}, None)
     cache[k] = out
@@ -187,6 +187,7 @@ def _validate(rows_raw, project, mode):
     gcol, qcol = cfg["group"], cfg["qty"]
     locations = _use_locations(project.project_code)
     cache = {}
+    from app.modules.project_mgmt.custom_billing.billing.service import certified_before_claim
 
     # rows grouped by the group column, file order kept
     groups, orphans = {}, []
@@ -286,6 +287,9 @@ def _validate(rows_raw, project, mode):
                 d["orderTitle"] = parent.get("title")
             else:
                 d["claimBillNo"] = parent.get("billNo")
+                late = certified_before_claim(parse_date(d["billDate"]), parent["claim"])
+                if late:
+                    d["warnings"].append(late)
                 d["saleOrderNo"] = parent.get("saleOrderNo")
                 if not d["note"]:
                     d["note"] = parent.get("note") or ""

@@ -175,7 +175,7 @@ class JobOpening(db.Model):
             "show_salary": bool(self.show_salary),
             "website_live": self.website_live,
             "website_url": self.website_url if self.website_live else None,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
             "createdTs": created_ts_db(self.created_at),
         }
 
@@ -271,7 +271,7 @@ class Candidate(db.Model):
             "source": self.source,
             "offer_letter_generated": self.offer_letter_generated or False,
             "appointment_letter_generated": self.appointment_letter_generated or False,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
             "createdTs": created_ts_db(self.created_at),
         }
 
@@ -311,7 +311,7 @@ class Interview(db.Model):
             "score": self.score,
             "feedback": self.feedback,
             "decision": self.decision,
-            "created_at": str(self.created_at) if self.created_at else None,
+            "created_at": created_ts_db(self.created_at),
             "createdTs": created_ts_db(self.created_at),
         }
 

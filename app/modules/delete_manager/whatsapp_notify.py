@@ -10,6 +10,7 @@ Template names (must be created in Meta Business Manager):
   - erp_delete_completed    : notifies requester that deletion is done
 """
 
+from app.utils.date_utils import ist_text
 from app.modules.communication.whatsapp_service import send_template
 from .dependency_map import get_display_name
 
@@ -192,7 +193,7 @@ def notify_delete_completed(
             "module_name":  display_name,
             "doc_no":       record_no,
             "project_code": project_code or "",
-            "completed_at": datetime.utcnow().strftime("%d %b %Y %H:%M"),
+            "completed_at": ist_text(datetime.utcnow(), "%d %b %Y %H:%M"),
         },
         doc_no        = record_no,
         has_buttons   = False,

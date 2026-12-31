@@ -18,7 +18,7 @@ from app.models.manpower import ManpowerWorker
 from app.utils.email_template import (
     stat_row, section_header, project_block_open, table, no_data_note, build_email
 )
-from app.utils.date_utils import month_label, period_label, last_month_range
+from app.utils.date_utils import month_label, period_label, last_month_range, ist_text
 from app.utils.email_service import monthly_recipients, send_monthly_report
 from flask import current_app
 
@@ -100,7 +100,7 @@ def _render_manpower(rows):
         return html + no_data_note()
     html += stat_row([("Workers Logged", str(len(rows)))])
     trows = [
-        [r.full_name or "—", r.category or "—", str(r.created_at.date()) if r.created_at else "—"]
+        [r.full_name or "—", r.category or "—", ist_text(r.created_at, "%Y-%m-%d") or "—"]
         for r in rows
     ]
     html += table(["Worker Name", "Category", "Date"], trows)

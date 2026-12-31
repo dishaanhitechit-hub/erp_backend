@@ -1,4 +1,5 @@
 from app.extensions import db
+from app.utils.date_utils import DbLocalDateTime
 
 class ModuleMaster(db.Model):
 
@@ -155,7 +156,7 @@ class ApprovalHistory(db.Model):
     )
 
     created_at=db.Column(
-        db.DateTime,
+        DbLocalDateTime,        # written by Postgres, read as UTC
         server_default=db.func.now()
     )
 

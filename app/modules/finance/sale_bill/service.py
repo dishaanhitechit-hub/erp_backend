@@ -230,7 +230,8 @@ def get_orders_with_pending_bills(data):
         if not project_code:
             return res("projectCode required", [], 400)
 
-        orders = OgSaleOrderMaster.query.filter(
+        from sqlalchemy.orm import joinedload
+        orders = OgSaleOrderMaster.query.options(joinedload(OgSaleOrderMaster.debtor)).filter(
             OgSaleOrderMaster.project_code    == project_code,
             OgSaleOrderMaster.workflow_status  == "Approved",
         ).order_by(OgSaleOrderMaster.id.desc()).all()
@@ -251,6 +252,17 @@ def get_orders_with_pending_bills(data):
                 continue
             bills_by_erp_no.setdefault(erp, []).append(b)
 
+        # everything about these bills in one go: their lines, CC names and what is invoiced on them
+        billed_on = _billed_on([b.id for b in all_cert_bills], exclude_sale_bill_id)
+        lines_of = {BillingItem: {}, BillingBoqItem: {}}
+        for model, by_bill in lines_of.items():
+            for i in (model.query.filter(model.billing_id.in_([b.id for b in all_cert_bills]))
+                      .order_by(model.sl_no).all() if all_cert_bills else []):
+                by_bill.setdefault(i.billing_id, []).append(i)
+        codes = {i.cc_code for by_bill in lines_of.values() for rows in by_bill.values() for i in rows if i.cc_code}
+        cc_map = ({cc.cc_code: cc.cc_name for cc in CCCode.query.filter(CCCode.cc_code.in_(list(codes))).all()}
+                  if codes else {})
+
         result = []
         for order in orders:
             erp_no = order.erp_no
@@ -259,25 +271,15 @@ def get_orders_with_pending_bills(data):
             pending_bills = []
             for b in cert_bills:
                 original = Decimal(str(b.this_bill_claim or 0)) + Decimal(str(b.gst_amount or 0))
-                if exclude_sale_bill_id:
-                    already_billed = _get_cert_bill_total_billed_excluding(b.id, exclude_sale_bill_id)
-                else:
-                    already_billed = _get_cert_bill_total_billed(b.id)
+                already_billed = billed_on[b.id]["total"]
                 remaining = max(original - already_billed, Decimal("0"))
 
                 if remaining <= 0:
                     continue
 
                 # Collect all items (non-BOQ + BOQ) with their CC and GST
-                all_items = BillingItem.query.filter_by(billing_id=b.id).order_by(BillingItem.sl_no).all()
-                boq_items = BillingBoqItem.query.filter_by(billing_id=b.id).order_by(BillingBoqItem.sl_no).all()
-
-                item_cc_codes = list({i.cc_code for i in all_items if i.cc_code}
-                                   | {i.cc_code for i in boq_items if i.cc_code})
-                cc_map = {}
-                if item_cc_codes:
-                    for cc in CCCode.query.filter(CCCode.cc_code.in_(item_cc_codes)).all():
-                        cc_map[cc.cc_code] = cc.cc_name
+                all_items = lines_of[BillingItem].get(b.id, [])
+                boq_items = lines_of[BillingBoqItem].get(b.id, [])
 
                 # Determine GST percent from first item that has it
                 gst_pct = None
@@ -308,35 +310,10 @@ def get_orders_with_pending_bills(data):
                     })
 
                 # Per-CC already-billed amounts (for partial billing)
-                billed_by_cc = {}
-                if already_billed > 0:
-                    billed_rows = db.session.query(
-                        SaleBillItem.cc_code,
-                        func.sum(SaleBillItem.basic_amount),
-                    ).join(
-                        SaleBillSource, SaleBillSource.id == SaleBillItem.source_id
-                    ).join(
-                        SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
-                    ).filter(
-                        SaleBillSource.certified_bill_id == b.id,
-                        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
-                    ).group_by(SaleBillItem.cc_code).all()
-                    for cc, amt in billed_rows:
-                        if cc:
-                            billed_by_cc[cc] = float(amt or 0)
+                billed_by_cc = {cc: float(amt) for cc, amt in billed_on[b.id]["by_cc"].items()}
 
                 # Determine lock status (like purchase bills: Free/Pending/Booked)
-                lock_q = db.session.query(
-                    SaleBillMaster.workflow_status
-                ).join(
-                    SaleBillSource, SaleBillSource.sale_bill_id == SaleBillMaster.id
-                ).filter(
-                    SaleBillSource.certified_bill_id == b.id,
-                    SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
-                )
-                if exclude_sale_bill_id:
-                    lock_q = lock_q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
-                active_statuses = {r[0] for r in lock_q.all()}
+                active_statuses = billed_on[b.id]["statuses"]
 
                 if not active_statuses:
                     lock_status = "Free"
@@ -493,54 +470,53 @@ def _get_cert_bill_total_billed_excluding(cert_bill_id, exclude_sale_bill_id=Non
 
 
 def _calc_total_billed(cert_bill_id, exclude_sale_bill_id=None):
+    return _billed_on([cert_bill_id], exclude_sale_bill_id)[int(cert_bill_id)]["total"]
+
+
+def _billed_on(cert_bill_ids, exclude_sale_bill_id=None):
     """
-    Total (basic + GST) billed from a cert bill across active sale bills.
-    Basic is summed from actual SaleBillItems linked to this cert bill's sources.
-    GST is prorated: (source_basic / bill_basic) * bill_selected_gst.
+    What active tax invoices already billed on certified bills, for all of them in 2 queries:
+      {certified bill id: {"total": basic + GST, "by_cc": {cc: basic}, "statuses": {invoice status}}}
+    Basic is summed from the invoice items linked to the certified bill's sources.
+    GST is prorated per invoice: (basic of this certified bill / basic of the invoice) * invoice GST.
     """
-    # Find all active sale bills that reference this cert bill
-    q = db.session.query(
-        SaleBillSource.sale_bill_id,
-        SaleBillSource.id,
-    ).join(
-        SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id
-    ).filter(
-        SaleBillSource.certified_bill_id == cert_bill_id,
-        SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice(),
-    )
+    out = {int(i): {"total": Decimal("0"), "by_cc": {}, "statuses": set()} for i in cert_bill_ids}
+    if not out:
+        return out
+    q = (db.session.query(SaleBillSource.id, SaleBillSource.certified_bill_id, SaleBillMaster.id,
+                          SaleBillMaster.workflow_status, SaleBillMaster.basic_amount, SaleBillMaster.gst_amount)
+         .join(SaleBillMaster, SaleBillMaster.id == SaleBillSource.sale_bill_id)
+         .filter(SaleBillSource.certified_bill_id.in_(list(out)),
+                 SaleBillMaster.workflow_status.notin_(_DEAD_STATUSES), _tax_invoice()))
     if exclude_sale_bill_id:
         q = q.filter(SaleBillMaster.id != int(exclude_sale_bill_id))
-    source_rows = q.all()
+    sources = q.all()
+    if not sources:
+        return out
 
-    if not source_rows:
-        return Decimal("0")
-
-    total = Decimal("0")
-    seen_bills = {}
-
-    for sale_bill_id, source_id in source_rows:
-        # Basic billed for this source
-        src_basic = Decimal(str(
-            db.session.query(func.coalesce(func.sum(SaleBillItem.basic_amount), 0))
-            .filter(SaleBillItem.source_id == source_id).scalar()
-        ))
-        total += src_basic
-
-        # Accumulate per-bill info for GST proration
-        if sale_bill_id not in seen_bills:
-            bill = SaleBillMaster.query.get(sale_bill_id)
-            bill_basic = Decimal(str(bill.basic_amount or 0))
-            bill_gst = Decimal(str(bill.gst_amount or 0))
-            seen_bills[sale_bill_id] = {"bill_basic": bill_basic, "bill_gst": bill_gst, "src_basic": Decimal("0")}
-        seen_bills[sale_bill_id]["src_basic"] += src_basic
-
-    # Add prorated GST for each bill
-    for info in seen_bills.values():
-        if info["bill_basic"] > 0 and info["bill_gst"] > 0:
-            ratio = info["src_basic"] / info["bill_basic"]
-            total += (info["bill_gst"] * ratio).quantize(Decimal("0.01"))
-
-    return total
+    cert_of = {}                                  # source id -> certified bill id
+    invoices = {}                                 # (certified bill id, invoice id) -> [basic of it, invoice basic, GST]
+    invoice_of = {}                               # source id -> that key
+    for source_id, cert_id, invoice_id, status, basic, gst in sources:
+        cert_of[source_id] = cert_id
+        invoice_of[source_id] = (cert_id, invoice_id)
+        invoices.setdefault((cert_id, invoice_id),
+                            [Decimal("0"), Decimal(str(basic or 0)), Decimal(str(gst or 0))])
+        out[cert_id]["statuses"].add(status)
+    for source_id, cc, basic in (db.session.query(SaleBillItem.source_id, SaleBillItem.cc_code,
+                                                  func.sum(SaleBillItem.basic_amount))
+                                 .filter(SaleBillItem.source_id.in_(list(cert_of)))
+                                 .group_by(SaleBillItem.source_id, SaleBillItem.cc_code).all()):
+        basic = Decimal(str(basic or 0))
+        billed = out[cert_of[source_id]]
+        billed["total"] += basic
+        invoices[invoice_of[source_id]][0] += basic
+        if cc:
+            billed["by_cc"][cc] = billed["by_cc"].get(cc, Decimal("0")) + basic
+    for (cert_id, _invoice), (part, invoice_basic, gst) in invoices.items():
+        if invoice_basic > 0 and gst > 0:
+            out[cert_id]["total"] += (gst * (part / invoice_basic)).quantize(Decimal("0.01"))
+    return out
 
 
 def create_sale_bill(data, user_id):

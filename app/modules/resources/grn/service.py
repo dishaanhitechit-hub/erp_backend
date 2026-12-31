@@ -1310,7 +1310,7 @@ def get_grn_history(grn_id):
                     row.user.username if row.user else None
                 ),
                 "createdAt": (
-                    row.created_at.strftime("%Y%m%d %H:%M:%S")
+                    row.created_at.strftime("%Y-%m-%d %H:%M:%S")
                     if row.created_at else None
                 ),
             })

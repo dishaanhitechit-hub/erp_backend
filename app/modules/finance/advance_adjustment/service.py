@@ -30,7 +30,7 @@ Ledger (source_type "advance_adjustment"):
     Cr Vendor   total, untagged (the advance)
 Cancel → reversal (-REV); the record is kept as Cancelled.
 """
-from app.utils.date_utils import created_ts
+from app.utils.date_utils import created_ts, fmt_time
 from decimal import Decimal
 from datetime import datetime, date
 
@@ -528,9 +528,9 @@ def adjustment_payload(a, with_lines=True):
         "remarks":          a.remarks,
         "workflowStatus":   a.workflow_status,
         "createdBy":        a.creator.username if a.creator else None,
-        "createdAt":        _fmt(a.created_at),
+        "createdAt":        fmt_time(a.created_at),
         "cancelledBy":      a.canceller.username if a.canceller else None,
-        "cancelledAt":      _fmt(a.cancelled_at),
+        "cancelledAt":      fmt_time(a.cancelled_at),
         "cancelReason":     a.cancel_reason,
     }
     if with_lines:

@@ -25,6 +25,7 @@ from docx.shared import Inches, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from flask import current_app, make_response, send_from_directory
 
+from app.utils.date_utils import ist_text
 from app.extensions import db
 from app.models.indent_master import IndentMaster
 from app.models.approval_path import ApprovalHistory
@@ -115,7 +116,7 @@ def _build_signatures(indent_id):
     authorised_by = None
     for h, username in rows:
         name = username or "—"
-        at   = h.created_at.strftime("%d-%b-%Y; %H:%M") if h.created_at else ""
+        at   = ist_text(h.created_at)
         if   h.action == "SUBMIT":        prepared_by   = {"name": name, "at": at}
         elif h.action == "FINAL_APPROVE": authorised_by = {"name": name, "at": at}
         elif h.action == "APPROVE":       checked_by.append({"name": name, "at": at})
@@ -970,7 +971,7 @@ def generate_indent_pdf(indent_id, base_url, force=False):
 
         # ── build core data ───────────────────────────────────────────────────
         fp           = _fingerprint(indent)
-        generated_at = datetime.utcnow().strftime("%d-%b-%Y %H:%M UTC")
+        generated_at = ist_text(datetime.utcnow(), "%d-%b-%Y %H:%M IST")
         token        = _serializer().dumps(
             {"iid": indent.id, "ino": indent.indent_no, "fp": fp},
             salt=PDF_TOKEN_SALT,
