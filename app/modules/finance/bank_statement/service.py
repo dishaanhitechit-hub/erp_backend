@@ -582,7 +582,8 @@ def _column_sql():
     bank = (db.session.query(BankCash.bank_code).filter(BankCash.id == T.bank_account_id)
             .correlate(T).scalar_subquery())
     return {
-        "date": (func.to_char(T.transaction_date, "DD-MM-YYYY"), T.transaction_date),
+        # days are written as on the screen: 24 Nov 2026
+        "date": (func.to_char(T.transaction_date, "DD Mon YYYY"), T.transaction_date),
         "bankCode": (text(bank), func.lower(bank)),
         "byDr": (text(T.by_dr), func.lower(T.by_dr)),
         "toCr": (text(T.to_cr), func.lower(T.to_cr)),
@@ -595,7 +596,7 @@ def _column_sql():
                    case((mapped <= 0, 0), (mapped >= amount, 2), else_=1)),
         "mappedType": (linked, linked),
         # created_at is UTC; the day is the Indian one, as on the screen
-        "createdTs": (func.to_char(T.created_at + timedelta(hours=5, minutes=30), "DD-MM-YYYY"), T.created_at),
+        "createdTs": (func.to_char(T.created_at + timedelta(hours=5, minutes=30), "DD Mon YYYY"), T.created_at),
     }
 
 
