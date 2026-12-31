@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import time
+from urllib.parse import quote
 
 import requests
 
@@ -42,18 +43,22 @@ def _url(path):
     return (os.getenv("DRIVE_INTERNAL_URL") or "").rstrip("/") + path
 
 
-def headers(erp_user_id=None):
+def headers(erp_user_id=None, erp_name=None, erp_super=False):
     h = {"Authorization": f"ErpClient {secret()}"}
     if erp_user_id is not None:
         h["X-Erp-User"] = str(erp_user_id)
+    if erp_name is not None:                      # Document Register: works without a linked Drive account
+        h["X-Erp-Name"] = quote(erp_name)
+        h["X-Erp-Super"] = "1" if erp_super else "0"
     return h
 
 
-def call(method, path, erp_user_id=None, **kw):
+def call(method, path, erp_user_id=None, erp_name=None, erp_super=False, timeout=TIMEOUT, **kw):
     if not enabled():
         raise DriveError("Edox Drive is not set up for this ERP.", 409, "drive_off")
     try:
-        r = requests.request(method, _url(path), headers=headers(erp_user_id), timeout=TIMEOUT, **kw)
+        r = requests.request(method, _url(path), headers=headers(erp_user_id, erp_name, erp_super),
+                             timeout=timeout, **kw)
     except requests.RequestException:
         raise DriveError("Can't reach Edox Drive right now. Try again later.", 502, "drive_down")
     if kw.get("stream") and r.ok:
