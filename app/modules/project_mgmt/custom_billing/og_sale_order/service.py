@@ -158,7 +158,19 @@ def _serialize_rows(rows):
     ]
 
 
+def _order_lines(og_so):
+    """(items, boq items) as dicts; changedBy = amendments that changed the line's qty / rate."""
+    from .amendment import change_tags
+    items, boq = _serialize_rows(og_so.items), _serialize_rows(og_so.boq_items)
+    changed = change_tags(og_so)
+    for kind, rows in (("non-boq", items), ("boq", boq)):
+        for r in rows:
+            r["changedBy"] = changed.get((kind, r["slNo"]), [])
+    return items, boq
+
+
 def _build_detail_payload(og_so):
+    items, boq_items = _order_lines(og_so)
     return {
         "id":               og_so.id,
         "erpDocNumber":    og_so.erp_no,
@@ -189,8 +201,8 @@ def _build_detail_payload(og_so):
         "finalApprovedAt":  _fmt_date(og_so.final_approved_at),
         "rejectedBy":       og_so.rejector.username  if og_so.rejector  else None,
         "rejectedAt":       _fmt_date(og_so.rejected_at),
-        "items":            _serialize_rows(og_so.items),
-        "boqItems":         _serialize_rows(og_so.boq_items),
+        "items":            items,
+        "boqItems":         boq_items,
         "amendments": [
             {"id": a.id, "label": f"AMD-{a.amendment_seq}", "amendmentNo": a.amendment_no,
              "workflowStatus": a.workflow_status, "totalAmount": float(a.total_amount or 0),

@@ -163,9 +163,10 @@ class OgSaleOrderAmendment(db.Model):
     """One amendment (AMD-1, AMD-2 …) of an Approved Sale Order.
 
     The proposed lines live in og_sale_order_amendment_items until final
-    approval; then they are copied to the end of the order's item tables
-    (tagged with amendment_id) and the order totals go up. Nothing else on the
-    order changes, so bills already raised are untouched.
+    approval; then new items are copied to the end of the order's item tables
+    (tagged with amendment_id), changed items get their new qty / rate, and the
+    order totals follow. Bills keep their own qty and rate, so those already
+    raised are untouched.
     """
 
     __tablename__ = "og_sale_order_amendment"
@@ -186,7 +187,7 @@ class OgSaleOrderAmendment(db.Model):
     attachment     = db.Column(db.Text, nullable=True)
     project_code   = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
 
-    # amounts this amendment adds
+    # amounts this amendment adds (negative when it reduces the order)
     basic_amount = db.Column(db.Numeric(14, 2), default=0)
     gst_amount   = db.Column(db.Numeric(14, 2), default=0)
     total_amount = db.Column(db.Numeric(14, 2), default=0)
@@ -226,7 +227,12 @@ class OgSaleOrderAmendment(db.Model):
 
 
 class OgSaleOrderAmendmentItem(db.Model):
-    """A proposed line of an amendment (BOQ or Non-BOQ). Copied into the order on approval."""
+    """A proposed line of an amendment (BOQ or Non-BOQ).
+
+    change_sl_no empty: a new item, copied into the order on approval.
+    change_sl_no set:   new qty / rate for that line of the order; order_qty, rate and the
+                        amounts are the line's new figures, old_* what it had before.
+    """
 
     __tablename__ = "og_sale_order_amendment_items"
 
@@ -247,7 +253,12 @@ class OgSaleOrderAmendmentItem(db.Model):
     gst_percent = db.Column(db.Numeric(5, 2), default=0)
     gst_amount  = db.Column(db.Numeric(14, 2), default=0)
     cc_code     = db.Column(db.String(50), nullable=True)
-    # the order line it became (set on final approval)
+    change_sl_no   = db.Column(db.Integer, nullable=True)
+    old_qty        = db.Column(db.Numeric(17, 4), nullable=True)
+    old_rate       = db.Column(db.Numeric(17, 4), nullable=True)
+    old_amount     = db.Column(db.Numeric(14, 2), nullable=True)
+    old_gst_amount = db.Column(db.Numeric(14, 2), nullable=True)
+    # the order line it became / changed (set on final approval)
     so_item_id     = db.Column(db.Integer, nullable=True)
     so_item_sl_no  = db.Column(db.Integer, nullable=True)
 

@@ -63,6 +63,13 @@ def amendments_of_order(so_id):
     return list_amendments(so_id, get_jwt_identity())
 
 
+@og_sale_order_bp.route("/<int:so_id>/amendment/order-lines", methods=["GET"])
+@jwt_required()
+def amendment_order_lines(so_id):
+    from .amendment import get_order_lines
+    return get_order_lines(so_id)
+
+
 @og_sale_order_bp.route("/<int:so_id>/amendment/create", methods=["POST"])
 @jwt_required()
 def amendment_create(so_id):
