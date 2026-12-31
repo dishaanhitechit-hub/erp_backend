@@ -579,7 +579,11 @@ def _column_sql():
                                           (L.payment_id.isnot(None), "Payment"), else_="Contra")))
            .filter(L.transaction_id == T.id).correlate(T).scalar_subquery())
     linked = func.coalesce(doc, "-")
+    bank = (db.session.query(BankCash.bank_code).filter(BankCash.id == T.bank_account_id)
+            .correlate(T).scalar_subquery())
     return {
+        "date": (func.to_char(T.transaction_date, "DD-MM-YYYY"), T.transaction_date),
+        "bankCode": (text(bank), func.lower(bank)),
         "byDr": (text(T.by_dr), func.lower(T.by_dr)),
         "toCr": (text(T.to_cr), func.lower(T.to_cr)),
         "dr": (money(T.debit_amount), T.debit_amount),
@@ -643,7 +647,8 @@ def transaction_column_values(args, user_id):
         if q is None:
             return res("Values fetched", [], 200)
         shown, sort = columns[name]
-        sub = q.with_entities(shown.label("v"), sort.label("s")).subquery()
+        # the id keeps the lines in the query: a column made of a subquery alone drops them when nothing filters the list
+        sub = q.with_entities(BankTransaction.id, shown.label("v"), sort.label("s")).subquery()
         rows = db.session.query(sub.c.v).group_by(sub.c.v).order_by(func.min(sub.c.s).nulls_first(), sub.c.v).all()
         return res("Values fetched", [r[0] for r in rows], 200)
     except Exception as e:
@@ -671,6 +676,8 @@ def list_transactions(args, user_id):
         if sort_by is not None:
             order.insert(0, sort_by[1].desc().nulls_last() if args.get("sortDir") == "desc"
                          else sort_by[1].asc().nulls_first())
+            if args.get("sortBy") == "date" and args.get("sortDir") != "desc":
+                order = [BankTransaction.transaction_date.asc(), BankTransaction.id.asc()]   # oldest line first within a day too
         rows = (q.order_by(*order)
                 .offset((page - 1) * size).limit(size).all())
         set_pagination(total, page, size)  # standard top-level "pagination"

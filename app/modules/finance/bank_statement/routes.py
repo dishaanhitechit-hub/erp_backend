@@ -58,6 +58,7 @@ def api_bank_statement_revert(batch_id):
     return revert_batch(batch_id, _uid())
 
 
+# no bankAccountId = every account the user may see
 # ?bankAccountId&batchId&site&type&status&fromDate&toDate&search&page&pageSize
 # &colFilters={"byDr":["A","B"],…}&sortBy&sortDir=asc|desc — filters and sorting cover the whole list
 @bank_statement_bp.route("/transactions", methods=["GET"])
