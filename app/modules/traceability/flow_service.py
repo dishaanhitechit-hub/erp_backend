@@ -973,11 +973,11 @@ def _sales_financials(graph, visible):
             BillingMaster.claim_bill_id.in_(list(claim_og))).all()]
     for b in bills:
         if b.mode == "sale_claim_bill" and _live(b.workflow_status):
-            claimed[b.og_sale_order_id] += _d(b.total_claim)
+            claimed[b.og_sale_order_id] += _d(b.bill_total)
     for c in certs:
         og = c.og_sale_order_id or claim_og.get(c.claim_bill_id)
         if og and _live(c.workflow_status):
-            certified[og] += _d(c.total_claim)
+            certified[og] += _d(c.bill_total)
 
     # Uncertified statement: amount still held back (claim − certified) per order
     held = defaultdict(lambda: ZERO)

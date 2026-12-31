@@ -145,17 +145,18 @@ DOC_TYPES = {
         line=None, amount="total_amount",
     ),
     # Claim + Certified bills share billing_master; `row_filter` selects by mode.
-    # billing_no (manual ref, ~all rows) is the display number; amount is total_claim.
+    # billing_no (manual ref, ~all rows) is the display number; amount is this bill with GST
+    # (total_claim is a running total: adding it up counts earlier bills again).
     "CLAIM_BILL": dict(
         label="Claim Bill", model=BillingMaster, no="billing_no", date="billing_date",
         projects=("project_code",), pages=("sale_claim_bill",), stage="SALES_CLAIM", flow="SALES",
-        line=None, amount="total_claim",
+        line=None, amount="bill_total",
         row_filter=lambda m: m.mode == "sale_claim_bill",
     ),
     "CERTIFIED_BILL": dict(
         label="Certified Bill", model=BillingMaster, no="billing_no", date="billing_date",
         projects=("project_code",), pages=("sale_certified_bill",), stage="SALES_CERTIFIED", flow="SALES",
-        line=None, amount="total_claim",
+        line=None, amount="bill_total",
         row_filter=lambda m: m.mode == "sale_certified_bill",
     ),
     "SALE_BILL": dict(

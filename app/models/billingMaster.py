@@ -41,11 +41,18 @@ class BillingMaster(db.Model):
     job_location = db.Column(db.String(500), nullable=True)
     attachment   = db.Column(db.Text, nullable=True)
 
-    # Financials
+    # Financials. this_bill_claim (basic) and gst_amount are the bill.
+    # pre_certified_amount / total_claim (= pre certified + basic) are only what was true when the
+    # bill was last saved; the billing service works the real ones out. For the bill value: bill_total.
     pre_certified_amount = db.Column(db.Numeric(14, 2), default=0)
     this_bill_claim      = db.Column(db.Numeric(14, 2), default=0)
     gst_amount           = db.Column(db.Numeric(14, 2), default=0)
     total_claim          = db.Column(db.Numeric(14, 2), default=0)
+
+    @property
+    def bill_total(self):
+        """This bill with GST."""
+        return (self.this_bill_claim or 0) + (self.gst_amount or 0)
 
     # Workflow
     workflow_status = db.Column(db.String(30), default="Draft")

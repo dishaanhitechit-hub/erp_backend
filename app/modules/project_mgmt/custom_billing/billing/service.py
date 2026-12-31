@@ -1,6 +1,8 @@
-from app.utils.date_utils import created_ts
-from decimal import Decimal
-from sqlalchemy import func, text
+from app.utils.date_utils import created_ts, parse_entry_date
+from bisect import bisect_left
+from decimal import Decimal, ROUND_HALF_UP
+from sqlalchemy import and_, func, or_, text
+from sqlalchemy.orm import aliased
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from app.extensions import db
 from datetime import datetime
@@ -57,100 +59,113 @@ def _fmt_date(d):
     return d.strftime("%Y-%m-%d")
 
 
-def _get_prev_claimed_by_item(og_sale_order_no, project_code, exclude_id=None):
-    """Per-item sum of claim_qty/amount from Approved claim bills for the same order.
-    Returns {sl_no: {'qty': Decimal, 'amount': Decimal}} — same shape as
-    _get_certified_by_item_for_order."""
-    def _query_model(model_class):
-        q = (
-            db.session.query(
-                model_class.sl_no,
-                func.sum(model_class.amount),
-                func.sum(model_class.claim_qty),
-            )
-            .join(BillingMaster, BillingMaster.id == model_class.billing_id)
-            .filter(
-                BillingMaster.og_sale_order_erp_no == og_sale_order_no,
-                BillingMaster.project_code         == project_code,
-                BillingMaster.mode                 == "sale_claim_bill",
-                BillingMaster.workflow_status       == "Approved",
-            )
-            .group_by(model_class.sl_no)
-        )
-        if exclude_id:
-            q = q.filter(BillingMaster.id != exclude_id)
-        return {
-            row[0]: {"amount": Decimal(str(row[1] or 0)), "qty": Decimal(str(row[2] or 0))}
-            for row in q.all()
-        }
+# ── "Previous" figures of a running (RA) bill ─────────────────────
+# Bills of one sale order run in sequence: Bill Date, then id. What a bill shows as
+# "previous" / "pre certified" is what the client certified BEFORE it — never the bill
+# itself and never a later bill, so RA-01 stays 0 however many bills follow.
+#   certified bill  Approved certified bills placed before it
+#   claim bill      Approved certified bills whose CLAIM is placed before it
+# Always worked out from the bills. billing_master.pre_certified_amount / total_claim
+# are only what was true on the day the bill was saved: do not show or add them up.
 
-    return _query_model(BillingItem), _query_model(BillingBoqItem)
+def _placed_before(date_col, id_col, bill_date, bill_id):
+    """Filters: rows placed before (bill_date, bill_id). A bill not saved yet has no id and
+    comes after every bill of its date; with no date either, after every bill."""
+    out = [id_col != bill_id] if bill_id else []
+    if bill_date:
+        same_day = date_col == bill_date
+        out.append(or_(date_col < bill_date, and_(same_day, id_col < bill_id) if bill_id else same_day))
+    return out
 
 
-def _get_certified_by_item_for_order(
-    og_sale_order_no, project_code,
-    exclude_id=None, exclude_claim_bill_id=None,
-):
-    """Return (items_map, boq_map) {sl_no: {'amount', 'qty'}} summed across all
-    Approved certified bills for the order.
-    exclude_id: skip a specific cert bill (self, for certified bill detail).
-    exclude_claim_bill_id: skip cert bills whose parent is this claim bill
-                           (used in claim bill detail so own cert bills don't show as Previous)."""
-    def _query_model(model_class):
-        q = (
-            db.session.query(
-                model_class.sl_no,
-                func.sum(model_class.amount),
-                func.sum(model_class.claim_qty),
-            )
-            .join(BillingMaster, BillingMaster.id == model_class.billing_id)
-            .filter(
-                BillingMaster.og_sale_order_erp_no == og_sale_order_no,
-                BillingMaster.project_code     == project_code,
-                BillingMaster.mode             == "sale_certified_bill",
-                BillingMaster.workflow_status  == "Approved",
-            )
-            .group_by(model_class.sl_no)
-        )
-        if exclude_id:
-            q = q.filter(BillingMaster.id != exclude_id)
-        if exclude_claim_bill_id:
-            q = q.filter(BillingMaster.claim_bill_id != exclude_claim_bill_id)
-        return {
-            row[0]: {"amount": Decimal(str(row[1] or 0)), "qty": Decimal(str(row[2] or 0))}
-            for row in q.all()
-        }
-
-    return _query_model(BillingItem), _query_model(BillingBoqItem)
+def _certified_before_filter(q, og_sale_order_no, project_code, mode, bill_date, bill_id):
+    """Keep the Approved certified bills that count as previous. `q` selects from BillingMaster."""
+    q = q.filter(BillingMaster.og_sale_order_erp_no == og_sale_order_no,
+                 BillingMaster.project_code == project_code,
+                 BillingMaster.mode == "sale_certified_bill",
+                 BillingMaster.workflow_status == "Approved")
+    date_col, id_col = BillingMaster.billing_date, BillingMaster.id
+    if mode == "sale_claim_bill":
+        parent = aliased(BillingMaster)
+        q = q.outerjoin(parent, parent.id == BillingMaster.claim_bill_id)
+        date_col, id_col = func.coalesce(parent.billing_date, date_col), func.coalesce(parent.id, id_col)
+    return q.filter(*_placed_before(date_col, id_col, bill_date, bill_id))
 
 
-def _get_pre_certified_by_item(claim_bill_id, exclude_id=None):
-    """Return (items_map, boq_map) where each map is {sl_no: {'amount': Decimal, 'qty': Decimal}}
-    of Approved certified bills un the same claim_bill_id."""
-    def _query_model(model_class):
-        q = (
-            db.session.query(
-                model_class.sl_no,
-                func.sum(model_class.amount),
-                func.sum(model_class.claim_qty),
-            )
-            .join(BillingMaster, BillingMaster.id == model_class.billing_id)
-            .filter(
-                BillingMaster.claim_bill_id    == claim_bill_id,
-                BillingMaster.mode             == "sale_certified_bill",
-                BillingMaster.workflow_status  == "Approved",
-            )
-        )
-        if exclude_id:
-            q = q.filter(BillingMaster.id != exclude_id)
-        return {
-            row[0]: {"amount": Decimal(str(row[1] or 0)), "qty": Decimal(str(row[2] or 0))}
-            for row in q.group_by(model_class.sl_no).all()
-        }
+def _get_pre_certified(og_sale_order_no, project_code, mode, bill_date=None, bill_id=None):
+    """Basic amount certified on the order before this bill."""
+    q = _certified_before_filter(db.session.query(func.sum(BillingMaster.this_bill_claim)),
+                                 og_sale_order_no, project_code, mode, bill_date, bill_id)
+    return Decimal(str(q.scalar() or 0))
 
-    items_map = _query_model(BillingItem)
-    boq_map   = _query_model(BillingBoqItem)
-    return items_map, boq_map
+
+def _get_certified_by_item(og_sale_order_no, project_code, mode, bill_date=None, bill_id=None):
+    """The same per line: (items, boq), each {sl_no: {'amount', 'qty'}}."""
+    out = []
+    for model in (BillingItem, BillingBoqItem):
+        q = (db.session.query(model.sl_no, func.sum(model.amount), func.sum(model.claim_qty))
+             .join(BillingMaster, BillingMaster.id == model.billing_id))
+        q = _certified_before_filter(q, og_sale_order_no, project_code, mode, bill_date, bill_id)
+        out.append({sl: {"amount": Decimal(str(amt or 0)), "qty": Decimal(str(qty or 0))}
+                    for sl, amt, qty in q.group_by(model.sl_no).all()})
+    return tuple(out)
+
+
+def _get_claimed_before(og_sale_order_no, project_code, bill_date=None, bill_id=None):
+    """
+    Approved claims placed before this claim:
+      (basic amount of them the client has not certified, {sl_no: qty} items, {sl_no: qty} boq)
+    """
+    where = [BillingMaster.og_sale_order_erp_no == og_sale_order_no,
+             BillingMaster.project_code == project_code,
+             BillingMaster.mode == "sale_claim_bill",
+             BillingMaster.workflow_status == "Approved",
+             *_placed_before(BillingMaster.billing_date, BillingMaster.id, bill_date, bill_id)]
+    claims = {cid: Decimal(str(amt or 0)) for cid, amt in
+              db.session.query(BillingMaster.id, BillingMaster.this_bill_claim).filter(*where)}
+    if not claims:
+        return Decimal("0"), {}, {}
+    certified = {cid: Decimal(str(amt or 0)) for cid, amt in
+                 db.session.query(BillingMaster.claim_bill_id, func.sum(BillingMaster.this_bill_claim))
+                 .filter(BillingMaster.claim_bill_id.in_(list(claims)),
+                         BillingMaster.mode == "sale_certified_bill",
+                         BillingMaster.workflow_status == "Approved")
+                 .group_by(BillingMaster.claim_bill_id)}
+    waiting = sum((max(amt - certified.get(cid, Decimal("0")), Decimal("0")) for cid, amt in claims.items()),
+                  Decimal("0"))
+    qty = [{sl: Decimal(str(q or 0)) for sl, q in
+            db.session.query(model.sl_no, func.sum(model.claim_qty))
+            .join(BillingMaster, BillingMaster.id == model.billing_id).filter(*where).group_by(model.sl_no)}
+           for model in (BillingItem, BillingBoqItem)]
+    return waiting, qty[0], qty[1]
+
+
+def certified_before_by_bill(project_code):
+    """{bill id: _get_pre_certified of that bill} for every claim / certified bill of a project, in one query."""
+    B = BillingMaster
+    rows = db.session.query(B.id, B.mode, B.billing_date, B.og_sale_order_erp_no, B.claim_bill_id,
+                            B.this_bill_claim, B.workflow_status).filter(B.project_code == project_code).all()
+    place = {r.id: (r.billing_date, r.id) for r in rows}
+    certs = {}                                    # (order, mode asking) → [(place, amount)]
+    for r in rows:
+        if r.mode == "sale_certified_bill" and r.workflow_status == "Approved":
+            amt = Decimal(str(r.this_bill_claim or 0))
+            certs.setdefault((r.og_sale_order_erp_no, "sale_certified_bill"), []).append((place[r.id], amt))
+            certs.setdefault((r.og_sale_order_erp_no, "sale_claim_bill"), []).append(
+                (place.get(r.claim_bill_id) or place[r.id], amt))
+    running = {}
+    for key, lst in certs.items():
+        lst.sort()
+        total, sums = Decimal("0"), [Decimal("0")]
+        for _, amt in lst:
+            total += amt
+            sums.append(total)
+        running[key] = ([p for p, _ in lst], sums)
+    out = {}
+    for r in rows:
+        places, sums = running.get((r.og_sale_order_erp_no, r.mode), ([], [Decimal("0")]))
+        out[r.id] = sums[bisect_left(places, place[r.id])]
+    return out
 
 
 _INACTIVE_BILL = ("Rejected", "Cancelled", "Deleted")
@@ -295,23 +310,6 @@ def check_claim_not_below_certified(claim_bill_id, claim_rows):
         raise ValueError("Claim qty cannot be less than what is already certified — " + "; ".join(errors[:8]))
 
 
-def _get_pre_certified(og_sale_order_no, project_code, mode, exclude_id=None):
-    q = (
-        db.session.query(
-            func.coalesce(func.sum(BillingMaster.this_bill_claim), 0)
-        )
-        .filter(
-            BillingMaster.og_sale_order_erp_no == og_sale_order_no,
-            BillingMaster.project_code     == project_code,
-            BillingMaster.mode             == mode,
-            BillingMaster.workflow_status  == "Approved",
-        )
-    )
-    if exclude_id:
-        q = q.filter(BillingMaster.id != exclude_id)
-    return Decimal(str(q.scalar() or 0))
-
-
 def _get_billed_amount(og_sale_order_no, project_code, mode):
     return Decimal(str(
         db.session.query(
@@ -340,6 +338,7 @@ def _financials(og_so):
         "ogSaleOrderId":   og_so.id,
         "ogSaleOrderNo":   og_so.erp_no,
         "ogSaleOrderDate": _fmt_date(og_so.og_sale_order_date),
+        "orderNo":         og_so.order_no,
         "orderTitle":      og_so.order_title,
         "basicAmount":     float(og_so.basic_amount or 0),
         "gstAmount":       float(og_so.gst_amount   or 0),
@@ -474,6 +473,31 @@ def _items_to_lookup(items, desc_attr="item_description"):
     }
 
 
+def _q2(d):
+    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _bill_date(raw):
+    d = parse_entry_date(raw, "Bill Date")
+    if d is None:
+        raise ValueError("Bill Date is required")
+    return d
+
+
+def _claim_to_certify(claim_id, project_code):
+    """(claim bill locked for this transaction, None) or (None, error answer)."""
+    claim = BillingMaster.query.filter_by(id=int(claim_id)).with_for_update().first()
+    if not claim:
+        return None, res("Claim bill not found", [], 404)
+    if claim.mode != "sale_claim_bill":
+        return None, res("Referenced bill is not a sale claim bill", [], 400)
+    if claim.workflow_status != "Approved":
+        return None, res("Claim bill must be Approved before certifying", [], 400)
+    if claim.project_code != project_code:
+        return None, res("Claim bill does not belong to this project", [], 403)
+    return claim, None
+
+
 def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
     """Build BillingItem or BillingBoqItem rows; returns (objects, total_basic, total_gst).
     source_lookup: {slNo: {itemName, itemCode, itemDescription, unit, rate, gstPercent}}
@@ -517,8 +541,11 @@ def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
         claim_qty   = Decimal(str(row.get("claimQty") or 0))
         rate        = Decimal(str(rate    or 0))
         gst_pct     = Decimal(str(gst_pct or 0))
-        amount      = claim_qty * rate
-        gst_amount  = (amount * gst_pct) / 100
+        if claim_qty < 0:
+            raise ValueError(f"Item {idx}: quantity cannot be negative")
+        # rounded per line, so the bill total is exactly the sum of its lines
+        amount      = _q2(claim_qty * rate)
+        gst_amount  = _q2(amount * gst_pct / 100)
 
         obj = model_class(
             billing_id     = billing_id,
@@ -549,28 +576,18 @@ def _build_detail_payload(bill):
     order_basic = Decimal(str(order_fin["basicAmount"])) if order_fin else Decimal('0')
     job_balance = float(order_basic - billed)
 
-    # Compute dynamically so deleting a sibling bill reflects immediately
-    pre_certified_amount = _get_pre_certified(
-        bill.og_sale_order_erp_no, bill.project_code, mode, exclude_id=bill.id
-    )
+    order_ref = (bill.og_sale_order_erp_no, bill.project_code)
+    pre_certified_amount = _get_pre_certified(*order_ref, mode, bill.billing_date, bill.id)
+    pre_items_map, pre_boq_map = _get_certified_by_item(*order_ref, mode, bill.billing_date, bill.id)
+    this_basic, this_gst = Decimal(str(bill.this_bill_claim or 0)), Decimal(str(bill.gst_amount or 0))
 
-    claim_bill_erp_no = None
-    claim_qty_by_slno = {}
+    claim_bill_erp_no = claim_billing_no = None
+    claim_qty_by_row = {}                 # BOQ and non-BOQ lines both number from 1
     if bill.claim_bill_id:
         cb = BillingMaster.query.get(bill.claim_bill_id)
-        claim_bill_erp_no = cb.erp_no if cb else None
         if cb:
-            cb_items = BillingItem.query.filter_by(billing_id=cb.id).all()
-            cb_boq   = BillingBoqItem.query.filter_by(billing_id=cb.id).all()
-            for it in cb_items + cb_boq:
-                claim_qty_by_slno[it.sl_no] = float(it.claim_qty or 0)
-
-    pre_cert_items_map, pre_cert_boq_map = {}, {}
-    if bill.mode == "sale_certified_bill":
-        # Previous = all OTHER Approved certified bills for this order (any claim bill)
-        pre_cert_items_map, pre_cert_boq_map = _get_certified_by_item_for_order(
-            bill.og_sale_order_erp_no, bill.project_code, exclude_id=bill.id
-        )
+            claim_bill_erp_no, claim_billing_no = cb.erp_no, cb.billing_no
+            claim_qty_by_row = _claim_qty_by_row(cb.id)
 
     claim_cert = (_certified_qty_by_row(bill.claim_bill_id, exclude_id=bill.id)
                   if bill.mode == "sale_certified_bill" and bill.claim_bill_id else {})
@@ -587,7 +604,7 @@ def _build_detail_payload(bill):
                 "itemDescription":     item.item_name_desc,
                 "unit":                item.unit,
                 "orderQty":            float(item.order_qty   or 0),
-                "claimQty":            claim_qty_by_slno.get(item.sl_no, 0),
+                "claimQty":            float(claim_qty_by_row.get((typ, item.sl_no), (0, None))[0]),
                 "certifiedQty":        float(item.claim_qty   or 0),
                 "rate":                float(item.rate         or 0),
                 "amount":              float(item.amount       or 0),
@@ -602,37 +619,22 @@ def _build_detail_payload(bill):
             result.append(row)
         return result
 
-    boq_items = BillingBoqItem.query.filter_by(billing_id=bill.id).all()
+    boq_items = BillingBoqItem.query.filter_by(billing_id=bill.id).order_by(BillingBoqItem.sl_no).all()
+    uncertified_before = Decimal("0")
 
     if bill.mode == "sale_certified_bill":
         def serialize(rows, _boq=False):
             return _serialize_with_claim_qty(
-                rows, pre_cert_boq_map if _boq else pre_cert_items_map, "boq" if _boq else "item"
+                rows, pre_boq_map if _boq else pre_items_map, "boq" if _boq else "item"
             )
         items_serialized     = serialize(bill.items)
         boq_items_serialized = serialize(boq_items, _boq=True)
     elif bill.mode == "sale_claim_bill":
-        # "Previous": use certified qty if any certified bills exist, else prev claimed qty
-        # Only count cert bills from OTHER claim bills (not this one)
-        cert_exists = BillingMaster.query.filter(
-            BillingMaster.og_sale_order_erp_no == bill.og_sale_order_erp_no,
-            BillingMaster.project_code         == bill.project_code,
-            BillingMaster.mode                 == "sale_certified_bill",
-            BillingMaster.workflow_status      == "Approved",
-            BillingMaster.claim_bill_id        != bill.id,
-        ).first() is not None
+        uncertified_before, claimed_items, claimed_boq = _get_claimed_before(
+            *order_ref, bill.billing_date, bill.id
+        )
 
-        if cert_exists:
-            # exclude cert bills derived from THIS claim bill — they are not "previous"
-            prev_items_map, prev_boq_map = _get_certified_by_item_for_order(
-                bill.og_sale_order_erp_no, bill.project_code,
-                exclude_claim_bill_id=bill.id,
-            )
-        else:
-            prev_items_map, prev_boq_map = _get_prev_claimed_by_item(
-                bill.og_sale_order_erp_no, bill.project_code, exclude_id=bill.id
-            )
-        def _serialize_with_cert(rows, p_map):
+        def _serialize_with_cert(rows, p_map, claimed):
             cc_map = _cc_name_map([item.cc_code for item in rows])
             return [
                 {
@@ -650,13 +652,14 @@ def _build_detail_payload(bill):
                     "gstAmount":       float(item.gst_amount  or 0),
                     "certifiedQty":    float(p_map.get(item.sl_no, {}).get("qty", 0)),
                     "certifiedAmount": float(p_map.get(item.sl_no, {}).get("amount", 0)),
+                    "prevClaimedQty":  float(claimed.get(item.sl_no, 0)),
                     "ccCode":          item.cc_code,
                     "ccName":          cc_map.get(item.cc_code) if item.cc_code else None,
                 }
                 for item in rows
             ]
-        items_serialized     = _serialize_with_cert(bill.items, prev_items_map)
-        boq_items_serialized = _serialize_with_cert(boq_items, prev_boq_map)
+        items_serialized     = _serialize_with_cert(bill.items, pre_items_map, claimed_items)
+        boq_items_serialized = _serialize_with_cert(boq_items, pre_boq_map, claimed_boq)
     elif bill.claim_bill_id:
         items_serialized     = _serialize_with_claim_qty(bill.items)
         boq_items_serialized = _serialize_with_claim_qty(boq_items, typ="boq")
@@ -688,16 +691,20 @@ def _build_detail_payload(bill):
         "mode":                 bill.mode,
         "claimBillId":          bill.claim_bill_id,
         "claimErpNo":           claim_bill_erp_no,
+        "claimBillingNo":       claim_billing_no,
         "ogSaleOrderNo":        bill.og_sale_order_erp_no,
         "ogSaleOrderId":        bill.og_sale_order_id,
         "projectCode":          bill.project_code,
         "note":                 bill.note,
         "jobLocation":          bill.job_location,
         "attachment":           bill.attachment,
+        # basic: previous + this bill = cumulative.  totalClaim: this bill with its GST
         "preCertifiedAmount":   float(pre_certified_amount),
-        "thisBillClaim":        float(bill.this_bill_claim      or 0),
-        "gstAmount":            float(bill.gst_amount           or 0),
-        "totalClaim":           float(bill.total_claim          or 0),
+        "thisBillClaim":        float(this_basic),
+        "cumulativeAmount":     float(pre_certified_amount + this_basic),
+        "gstAmount":            float(this_gst),
+        "totalClaim":           float(this_basic + this_gst),
+        "uncertifiedClaimsBefore": float(uncertified_before),
         "workflowStatus":       bill.workflow_status,
         "currentLevel":         bill.current_level,
         "locked":               bill.locked,
@@ -705,7 +712,8 @@ def _build_detail_payload(bill):
         "orderBasicAmount":     order_fin["basicAmount"] if order_fin else 0,
         "orderGstAmount":       order_fin["gstAmount"]   if order_fin else 0,
         "orderTitle":           order_fin["orderTitle"]  if order_fin else None,
-        "billedAmount":         billed,
+        "orderNo":              order_fin["orderNo"]     if order_fin else None,
+        "billedAmount":         float(billed),
         "jobBalance":           job_balance,
         "createdBy":            bill.creator.username   if bill.creator   else None,
         "createdAt":            _fmt_date(bill.created_at),
@@ -772,6 +780,10 @@ def get_order_lookup(data):
         if mode not in VALID_MODES:
             return res(f"mode must be one of {VALID_MODES}", [], 400)
 
+        # where the bill being entered stands: its date, and its id once saved
+        bill_date = parse_entry_date(data.get("billingDate"), "Bill Date")
+        bill_id   = int(data.get("excludeBillId") or 0) or None
+
         # ── certified bill: pre-populate from approved claim bill ──
         if mode == "sale_certified_bill":
             claim_bill_id = data.get("claimBillId")
@@ -788,15 +800,15 @@ def get_order_lookup(data):
             if claim_bill.project_code != project_code:
                 return res("Claim bill does not belong to this project", [], 403)
 
-            claim_boq = BillingBoqItem.query.filter_by(billing_id=claim_bill.id).all()
+            claim_boq = BillingBoqItem.query.filter_by(billing_id=claim_bill.id).order_by(BillingBoqItem.sl_no).all()
 
-            # Previous = all approved certified bills for the SAME ORDER (not just this claim bill)
-            pre_cert_items_map, pre_cert_boq_map = _get_certified_by_item_for_order(
-                claim_bill.og_sale_order_erp_no, project_code
+            # Previous = approved certified bills of the SAME ORDER (not just this claim bill)
+            pre_cert_items_map, pre_cert_boq_map = _get_certified_by_item(
+                claim_bill.og_sale_order_erp_no, project_code, mode, bill_date, bill_id
             )
 
             # already certified on THIS claim (any non-rejected certified bill)
-            claim_cert = _certified_qty_by_row(claim_bill.id)
+            claim_cert = _certified_qty_by_row(claim_bill.id, exclude_id=bill_id)
             all_claim_rows = list(claim_bill.items) + list(claim_boq)
             cc_map = _cc_name_map([bi.cc_code for bi in all_claim_rows])
             claim_items = [
@@ -840,7 +852,7 @@ def get_order_lookup(data):
             _tag_amendment_rows(claim_bill.og_sale_order_id, claim_items, claim_boq_items)
 
             pre_certified = _get_pre_certified(
-                claim_bill.og_sale_order_erp_no, project_code, mode
+                claim_bill.og_sale_order_erp_no, project_code, mode, bill_date, bill_id
             )
             order_fin = _get_order_financials(
                 claim_bill.og_sale_order_erp_no, project_code
@@ -855,7 +867,7 @@ def get_order_lookup(data):
                 "basicAmount":        order_fin["basicAmount"] if order_fin else 0,
                 "gstAmount":          order_fin["gstAmount"]   if order_fin else 0,
                 "totalAmount":        order_fin["totalAmount"] if order_fin else 0,
-                "preCertifiedAmount": pre_certified,
+                "preCertifiedAmount": float(pre_certified),
                 "items":              claim_items,
                 "boqItems":           claim_boq_items,
             }, 200)
@@ -872,22 +884,12 @@ def get_order_lookup(data):
         if not og_so:
             return res("OG Sale Order not found in this project", [], 404)
 
-        # If certified bills exist use certified qty; else fall back to prev claimed qty
-        _cert_exists = BillingMaster.query.filter(
-            BillingMaster.og_sale_order_erp_no == og_sale_order_no,
-            BillingMaster.project_code         == project_code,
-            BillingMaster.mode                 == "sale_certified_bill",
-            BillingMaster.workflow_status      == "Approved",
-        ).first() is not None
-
-        if _cert_exists:
-            cert_items_map, cert_boq_map = _get_certified_by_item_for_order(
-                og_sale_order_no, project_code
-            )
-        else:
-            cert_items_map, cert_boq_map = _get_prev_claimed_by_item(
-                og_sale_order_no, project_code
-            )
+        cert_items_map, cert_boq_map = _get_certified_by_item(
+            og_sale_order_no, project_code, mode, bill_date, bill_id
+        )
+        uncertified_before, claimed_items, claimed_boq = _get_claimed_before(
+            og_sale_order_no, project_code, bill_date, bill_id
+        )
 
         og_items = [
             {
@@ -902,6 +904,7 @@ def get_order_lookup(data):
                 "gstPercent":        float(og_item.gst_percent or 0),
                 "certifiedAmount":   float(cert_items_map.get(og_item.sl_no, {}).get("amount", 0)),
                 "certifiedQty":      float(cert_items_map.get(og_item.sl_no, {}).get("qty", 0)),
+                "prevClaimedQty":    float(claimed_items.get(og_item.sl_no, 0)),
             }
             for og_item in og_so.items
         ]
@@ -918,12 +921,13 @@ def get_order_lookup(data):
                 "gstPercent":        float(og_item.gst_percent or 0),
                 "certifiedAmount":   float(cert_boq_map.get(og_item.sl_no, {}).get("amount", 0)),
                 "certifiedQty":      float(cert_boq_map.get(og_item.sl_no, {}).get("qty", 0)),
+                "prevClaimedQty":    float(claimed_boq.get(og_item.sl_no, 0)),
             }
             for og_item in og_so.boq_items
         ]
 
         _tag_amendment_rows(og_so.id, og_items, og_boq_items)
-        pre_certified = _get_pre_certified(og_sale_order_no, project_code, mode)
+        pre_certified = _get_pre_certified(og_sale_order_no, project_code, mode, bill_date, bill_id)
 
         return res("OG Sale Order found", {
             "ogSaleOrderId":      og_so.id,
@@ -934,11 +938,14 @@ def get_order_lookup(data):
             "basicAmount":        float(og_so.basic_amount or 0),
             "gstAmount":          float(og_so.gst_amount   or 0),
             "totalAmount":        float(og_so.total_amount  or 0),
-            "preCertifiedAmount": pre_certified,
+            "preCertifiedAmount": float(pre_certified),
+            "uncertifiedClaimsBefore": float(uncertified_before),
             "items":              og_items,
             "boqItems":           og_boq_items,
         }, 200)
 
+    except ValueError as e:
+        return res(str(e), [], 400)
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -966,6 +973,7 @@ def create_billing(req, user_id):
         boq_raw   = json.loads(req.form.get("boqItems", "[]"))
         if not items_raw and not boq_raw:
             return res("At least one BOQ item required", [], 400)
+        bill_date = _bill_date(req.form.get("billingDate"))
 
         # ── CERTIFIED BILL ────────────────────────────────────────
         if mode == "sale_certified_bill":
@@ -973,20 +981,9 @@ def create_billing(req, user_id):
             if not raw_claim_id:
                 return res("claimBillId required for certified bill", [], 400)
 
-            claim_bill = (
-                BillingMaster.query
-                .filter_by(id=int(raw_claim_id))
-                .with_for_update()
-                .first()
-            )
-            if not claim_bill:
-                return res("Claim bill not found", [], 404)
-            if claim_bill.mode != "sale_claim_bill":
-                return res("Referenced bill is not a sale claim bill", [], 400)
-            if claim_bill.workflow_status != "Approved":
-                return res("Claim bill must be Approved before certifying", [], 400)
-            if claim_bill.project_code != project_code:
-                return res("Claim bill does not belong to this project", [], 403)
+            claim_bill, err = _claim_to_certify(raw_claim_id, project_code)
+            if err:
+                return err
 
             check_certified_within_claim(claim_bill.id, _rows_qty(items_raw, boq_raw))
 
@@ -995,7 +992,7 @@ def create_billing(req, user_id):
             _assert_erp_no_unique(erp_no)
             billing_uuid  = str(_uuid.uuid4())
             pre_certified = _get_pre_certified(
-                claim_bill.og_sale_order_erp_no, project_code, mode
+                claim_bill.og_sale_order_erp_no, project_code, mode, bill_date
             )
             attachment_url = _upload_billing_attachment(
                 req.files.get("attachment"), erp_no
@@ -1005,7 +1002,7 @@ def create_billing(req, user_id):
                 erp_no           = erp_no,
                 billing_no       = claim_bill.billing_no,
                 billing_uuid         = billing_uuid,
-                billing_date         = req.form.get("billingDate"),
+                billing_date         = bill_date,
                 mode                 = mode,
                 claim_bill_id        = claim_bill.id,
                 og_sale_order_erp_no = claim_bill.og_sale_order_erp_no,
@@ -1062,6 +1059,9 @@ def create_billing(req, user_id):
         ).first()
         if not og_so:
             return res("OG Sale Order not found in this project", [], 404)
+        if og_so.workflow_status != "Approved":
+            return res(f"Sale Order {og_so.erp_no} is {og_so.workflow_status} — only Approved orders can be billed",
+                       [], 400)
 
         # system-generate the erp_no for claim bill; accept manual billing_no from form
         erp_no         = generate_billing_no(mode)
@@ -1070,7 +1070,7 @@ def create_billing(req, user_id):
         if not billing_no_val:
             return res("billingNo required", [], 400)
         billing_uuid   = str(_uuid.uuid4())
-        pre_certified  = _get_pre_certified(og_sale_order_no, project_code, mode)
+        pre_certified  = _get_pre_certified(og_sale_order_no, project_code, mode, bill_date)
         attachment_url = _upload_billing_attachment(
             req.files.get("attachment"), billing_no_val
         )
@@ -1079,7 +1079,7 @@ def create_billing(req, user_id):
             erp_no               = erp_no,
             billing_no           = billing_no_val,
             billing_uuid         = billing_uuid,
-            billing_date         = req.form.get("billingDate"),
+            billing_date         = bill_date,
             mode                 = mode,
             og_sale_order_erp_no = og_sale_order_no,
             og_sale_order_id     = og_so.id,
@@ -1187,6 +1187,7 @@ def get_billing_list(data):
             rows = kept
 
         figures, orders = _order_figures(project_code)
+        certified_before = certified_before_by_bill(project_code)
         result = []
         for row in rows:
             billed, bills = figures.get((row.og_sale_order_erp_no, row.mode), (Decimal("0"), []))
@@ -1194,6 +1195,8 @@ def get_billing_list(data):
 
             order_basic = Decimal(str(order_fin["basicAmount"])) if order_fin else Decimal('0')
             job_balance = float(order_basic - billed)
+            before      = certified_before.get(row.id, Decimal("0"))
+            basic, gst  = Decimal(str(row.this_bill_claim or 0)), Decimal(str(row.gst_amount or 0))
 
             result.append({
                 "id":                  row.id,
@@ -1204,13 +1207,14 @@ def get_billing_list(data):
                 "ogSaleOrderNo":       row.og_sale_order_erp_no,
                 "note":                row.note,
                 "jobLocation":         row.job_location,
-                "preCertifiedAmount":  float(row.pre_certified_amount or 0),
-                "thisBillClaim":       float(row.this_bill_claim      or 0),
-                "gstAmount":           float(row.gst_amount           or 0),
-                "totalClaim":          float(row.total_claim          or 0),
+                "preCertifiedAmount":  float(before),
+                "thisBillClaim":       float(basic),
+                "cumulativeAmount":    float(before + basic),
+                "gstAmount":           float(gst),
+                "totalClaim":          float(basic + gst),
                 "orderTotalAmount":    order_fin["totalAmount"] if order_fin else 0,
                 "orderBasicAmount":    order_fin["basicAmount"] if order_fin else 0,
-                "billedAmount":        billed,
+                "billedAmount":        float(billed),
                 "jobBalance":          job_balance,
                 "workflowStatus":      row.workflow_status,
                 "createdBy":           row.creator.username if row.creator else None,
@@ -1375,7 +1379,7 @@ def edit_billing(bill_id, req, user_id):
             return res("At least one BOQ item required", [], 400)
 
         if req.form.get("billingDate"):
-            bill.billing_date = req.form.get("billingDate")
+            bill.billing_date = _bill_date(req.form.get("billingDate"))
         if req.form.get("note") is not None:
             bill.note = req.form.get("note")
         if req.form.get("jobLocation") is not None:
@@ -1383,17 +1387,20 @@ def edit_billing(bill_id, req, user_id):
         if req.form.get("billingNo") and bill.mode == "sale_claim_bill":
             bill.billing_no = req.form.get("billingNo").strip()
 
-        if bill.mode == "sale_certified_bill" and req.form.get("claimBillId"):
-            new_claim_id = int(req.form.get("claimBillId"))
-            if new_claim_id != bill.claim_bill_id:
-                new_cb = BillingMaster.query.get(new_claim_id)
-                if not new_cb:
-                    return res("Claim bill not found", [], 400)
-                bill.claim_bill_id = new_claim_id
-                bill.billing_no    = new_cb.billing_no
-
-        if bill.mode == "sale_certified_bill" and bill.claim_bill_id:
-            check_certified_within_claim(bill.claim_bill_id, _rows_qty(items_raw, boq_raw), exclude_id=bill.id)
+        if bill.mode == "sale_certified_bill":
+            claim_id = req.form.get("claimBillId") or bill.claim_bill_id
+            if claim_id:
+                # same rules as a new bill, also when another claim is picked
+                claim, err = _claim_to_certify(claim_id, bill.project_code)
+                if err:
+                    db.session.rollback()
+                    return err
+                if claim.id != bill.claim_bill_id:
+                    bill.claim_bill_id        = claim.id
+                    bill.billing_no           = claim.billing_no
+                    bill.og_sale_order_erp_no = claim.og_sale_order_erp_no
+                    bill.og_sale_order_id     = claim.og_sale_order_id
+                check_certified_within_claim(claim.id, _rows_qty(items_raw, boq_raw), exclude_id=bill.id)
         elif bill.mode == "sale_claim_bill":
             check_claim_not_below_certified(bill.id, _rows_qty(items_raw, boq_raw))
 
@@ -1426,7 +1433,7 @@ def edit_billing(bill_id, req, user_id):
             db.session.add(obj)
 
         pre_certified = _get_pre_certified(
-            bill.og_sale_order_erp_no, bill.project_code, bill.mode, exclude_id=bill.id
+            bill.og_sale_order_erp_no, bill.project_code, bill.mode, bill.billing_date, bill.id
         )
 
         total_basic = basic_items + basic_boq
@@ -1480,6 +1487,17 @@ def submit_billing(bill_id, submitted_by):
         )
         if not has_items:
             return res("Billing record has no items", [], 400)
+        if Decimal(str(bill.this_bill_claim or 0)) <= 0:
+            return res("Enter the quantity on at least one line before submitting — this bill's amount is zero", [], 400)
+        if bill.mode == "sale_certified_bill" and bill.claim_bill_id:
+            # the claim may have been sent back or certified elsewhere since the draft was saved
+            _, err = _claim_to_certify(bill.claim_bill_id, bill.project_code)
+            if err:
+                db.session.rollback()
+                return err
+            check_certified_within_claim(
+                bill.claim_bill_id, {k: q for k, (q, _) in _claim_qty_by_row(bill.id).items()}, exclude_id=bill.id
+            )
 
         if bill.workflow_status == "Reback":
             bill.current_level = 0
@@ -1543,6 +1561,9 @@ def submit_billing(bill_id, submitted_by):
             "workflowStatus": bill.workflow_status,
         }, 200)
 
+    except ValueError as e:
+        db.session.rollback()
+        return res(str(e), [], 409)
     except SQLAlchemyError as e:
         db.session.rollback()
         return res(str(e), [], 500)

@@ -184,7 +184,7 @@ def create_certified_from_holds(ua_id, data, user_id):
 
             erp_no = generate_billing_no(mode)
             _assert_erp_no_unique(erp_no)
-            pre_cert = _get_pre_certified(claim.og_sale_order_erp_no, ua.project_code, mode)
+            pre_cert = _get_pre_certified(claim.og_sale_order_erp_no, ua.project_code, mode, billing_date)
             bill = BillingMaster(
                 erp_no=erp_no, billing_no=claim.billing_no, billing_uuid=str(_uuid.uuid4()),
                 billing_date=billing_date, mode=mode, claim_bill_id=claim.id,

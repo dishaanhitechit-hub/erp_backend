@@ -324,10 +324,10 @@ def _validate(rows_raw, project, mode):
             if "_line" in it and qty is not None and not err:
                 ln = lines[it["_line"]]
                 gst = gst if gst is not None else Decimal(str(ln["gstPercent"] or 0))
-                amount = qty * Decimal(str(ln["rate"] or 0))
+                amount = _q2(qty * Decimal(str(ln["rate"] or 0)))
                 it.update({"_qty": qty, "_gst": gst, qcol: float(qty), "gstPercent": float(gst),
-                           "amount": float(_q2(amount)), "gstAmount": float(_q2(amount * gst / 100)),
-                           "_amount": amount, "_gstAmount": amount * gst / 100})
+                           "amount": float(amount), "gstAmount": float(_q2(amount * gst / 100)),
+                           "_amount": amount, "_gstAmount": _q2(amount * gst / 100)})
                 if mode == CLAIM and ln["orderQty"] and qty > Decimal(str(ln["orderQty"])):
                     it["warnings"].append(f"Claim Qty {qty} is more than Order Qty {ln['orderQty']}")
                 if mode == CERT and qty > Decimal(str(ln["claimQty"] or 0)):

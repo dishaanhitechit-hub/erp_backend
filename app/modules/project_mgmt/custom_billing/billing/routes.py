@@ -30,6 +30,8 @@ def api_order_lookup():
         "projectCode":   request.args.get("projectCode"),
         "mode":          request.args.get("mode"),
         "claimBillId":   request.args.get("claimBillId"),
+        "billingDate":   request.args.get("billingDate"),
+        "excludeBillId": request.args.get("excludeBillId"),
     })
 
 

@@ -242,25 +242,22 @@ def get_orders_with_pending_bills(data):
             BillingMaster.workflow_status == "Approved",
         ).order_by(BillingMaster.id.asc()).all()
 
-        # Group by og_sale_order_erp_no, deduplicating by billing_no (keep latest)
+        # Group by og_sale_order_erp_no. Every certified bill counts: one claim can be certified in
+        # parts, and those bills all carry the claim's Bill No.
         bills_by_erp_no = {}
         for b in all_cert_bills:
             erp = b.og_sale_order_erp_no
             if not erp:
                 continue
-            if erp not in bills_by_erp_no:
-                bills_by_erp_no[erp] = {}
-            key = b.billing_no or b.erp_no or str(b.id)
-            if key not in bills_by_erp_no[erp] or b.id > bills_by_erp_no[erp][key].id:
-                bills_by_erp_no[erp][key] = b
+            bills_by_erp_no.setdefault(erp, []).append(b)
 
         result = []
         for order in orders:
             erp_no = order.erp_no
-            cert_map = bills_by_erp_no.get(erp_no, {})
+            cert_bills = bills_by_erp_no.get(erp_no, [])
 
             pending_bills = []
-            for b in cert_map.values():
+            for b in cert_bills:
                 original = Decimal(str(b.this_bill_claim or 0)) + Decimal(str(b.gst_amount or 0))
                 if exclude_sale_bill_id:
                     already_billed = _get_cert_bill_total_billed_excluding(b.id, exclude_sale_bill_id)

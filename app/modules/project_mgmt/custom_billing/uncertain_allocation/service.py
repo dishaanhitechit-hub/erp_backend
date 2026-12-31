@@ -425,12 +425,16 @@ def get_certified_bills_for_so(og_sale_order_id):
             .order_by(BillingMaster.id.desc())
             .all()
         )
-        # deduplicate by billing_no: keep only the latest (highest id) per billing_no
+        # one row per claim (its lines carry the total of all its certified bills): the latest bill.
+        # By claim, not by Bill No: two claims can carry the same number.
         latest_by_key = {}
         for b in bills:
-            key = b.billing_no or b.erp_no or str(b.id)
+            key = b.claim_bill_id or -b.id
             if key not in latest_by_key:
                 latest_by_key[key] = b
+
+        from app.modules.project_mgmt.custom_billing.billing.service import certified_before_by_bill
+        before = certified_before_by_bill(bills[0].project_code) if bills else {}
 
         result = [
             {
@@ -439,7 +443,7 @@ def get_certified_bills_for_so(og_sale_order_id):
                 "erpNo":               b.erp_no or "",
                 "note":                b.note or "",
                 "billingDate":         _fmt_date(b.billing_date),
-                "preCertifiedAmount":  float(b.pre_certified_amount or 0),
+                "preCertifiedAmount":  float(before.get(b.id, 0)),
             }
             for b in latest_by_key.values()
         ]
