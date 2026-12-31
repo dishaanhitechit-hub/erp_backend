@@ -6,7 +6,9 @@ from datetime import datetime
 from decimal import Decimal
 import uuid as _uuid_lib
 
-from app.models.uncertainAllocation import UncertainAllocationMaster, UncertainAllocationLine
+from app.models.uncertainAllocation import (
+    UncertainAllocationMaster, UncertainAllocationLine, UncertifiedHoldRelease,
+)
 from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.response import res
@@ -22,7 +24,7 @@ from app.modules.work_flow import (
     get_my_approval_status,
 )
 from app.alias_helper import get_approval_module
-from app.utils.date_utils import parse_date
+from app.utils.date_utils import parse_entry_date
 
 MODULE = "sale_claim_bill"
 
@@ -56,78 +58,14 @@ def _generate_ua_no():
     return str(last_serial + 1)
 
 
-def _approved_amounts(erp_doc_nos, project_code):
-    """{(erp doc no, mode): Approved amount} — mode is sale_claim_bill or sale_certified_bill."""
-    rows = (
-        db.session.query(BillingMaster.erp_no, BillingMaster.mode, func.sum(BillingMaster.this_bill_claim))
-        .filter(
-            BillingMaster.erp_no.in_(erp_doc_nos),
-            BillingMaster.project_code    == project_code,
-            BillingMaster.workflow_status == "Approved",
-        )
-        .group_by(BillingMaster.erp_no, BillingMaster.mode)
-    )
-    return {(no, mode): Decimal(str(amount or 0)) for no, mode, amount in rows}
-
-
-def _fetch_item_claim_amount(og_sale_order_id, item_code, item_type):
-    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-    result = (
-        db.session.query(func.coalesce(func.sum(ItemModel.amount), 0))
-        .join(BillingMaster, ItemModel.billing_id == BillingMaster.id)
-        .filter(
-            BillingMaster.og_sale_order_id == og_sale_order_id,
-            BillingMaster.mode             == "sale_claim_bill",
-            BillingMaster.workflow_status  == "Approved",
-            ItemModel.item_code            == item_code,
-        )
-        .scalar()
-    )
-    return Decimal(str(result or 0))
-
-
-def _fetch_item_certified_amount(og_sale_order_id, item_code, item_type):
-    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-    result = (
-        db.session.query(func.coalesce(func.sum(ItemModel.amount), 0))
-        .join(BillingMaster, ItemModel.billing_id == BillingMaster.id)
-        .filter(
-            BillingMaster.og_sale_order_id == og_sale_order_id,
-            BillingMaster.mode             == "sale_certified_bill",
-            BillingMaster.workflow_status  == "Approved",
-            ItemModel.item_code            == item_code,
-        )
-        .scalar()
-    )
-    return Decimal(str(result or 0))
-
-
-def _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type):
-    """Sum certified bill item amounts for all approved certified bills linked to billing_id."""
-    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-    result = (
-        db.session.query(func.coalesce(func.sum(ItemModel.amount), 0))
-        .join(BillingMaster, ItemModel.billing_id == BillingMaster.id)
-        .filter(
-            BillingMaster.claim_bill_id   == billing_id,
-            BillingMaster.mode            == "sale_certified_bill",
-            BillingMaster.workflow_status == "Approved",
-            ItemModel.item_code           == item_code,
-        )
-        .scalar()
-    )
-    return Decimal(str(result or 0))
-
-
 def _line_payload(line, cache=None):
     og = line.og_sale_order
-    # Certified values are read live from the bill: lines saved before the
-    # certified-bill fix stored 0 (the id was looked up as a claim bill).
+    # Certified values are read live: more of the claim may be certified after the statement
     cert_amt, cert_qty = Decimal(str(line.certified_amount or 0)), Decimal(str(line.certified_qty or 0))
-    if line.billing_id and line.item_code:
-        cert_amt, cert_qty = _resolve_certified(
-            line.billing_id, line.item_code, line.item_type,
-            Decimal(str(line.unit_rate or 0)), {"certifiedAmount": cert_amt}, cache)
+    bill = line.claim_bill
+    if bill and line.boq_sl_no:
+        cert_amt, cert_qty = (cache or _ClaimCertified()).get(
+            bill.claim_bill_id or bill.id, line.boq_sl_no, line.item_type)
     claim_amt = Decimal(str(line.claim_amount or 0))
     return {
         "id":                              line.id,
@@ -140,7 +78,9 @@ def _line_payload(line, cache=None):
         "ogSaleOrderDate":                 _fmt_date(og.og_sale_order_date) if og else None,
         # Claim bill reference
         "billingId":                       line.billing_id,
+        "claimId":                         (bill.claim_bill_id or bill.id) if bill else None,
         "billErpNo":                       line.bill_erp_no,
+        "billingNo":                       bill.billing_no if bill else None,      # the same on a claim and its certified bills
         # Item-level fields
         "ogSaleOrderItemId":               line.og_sale_order_item_id,
         "itemType":                        line.item_type,
@@ -194,23 +134,14 @@ def get_sale_orders_for_lookup(data):
 
         rows = query.order_by(OgSaleOrderMaster.id.desc()).all()
 
-        amounts = _approved_amounts([r.erp_no for r in rows], project_code)
-        result = []
-        for r in rows:
-            claim_amt = amounts.get((r.erp_no, "sale_claim_bill"), Decimal("0"))
-            cert_amt  = amounts.get((r.erp_no, "sale_certified_bill"), Decimal("0"))
-            diff      = claim_amt - cert_amt
-            result.append({
-                "ogSaleOrderId":   r.id,
-                "erpDocNumber":   r.erp_no,
-                "ogSaleOrderDate": _fmt_date(r.og_sale_order_date),
-                "orderTitle":      r.order_title,
-                "orderNo":         r.order_no,
-                "orderDate":       _fmt_date(r.order_validity),
-                "claimAmount":     float(claim_amt),
-                "certifiedAmount": float(cert_amt),
-                "difference":      float(diff),
-            })
+        result = [{
+            "ogSaleOrderId":   r.id,
+            "erpDocNumber":    r.erp_no,
+            "ogSaleOrderDate": _fmt_date(r.og_sale_order_date),
+            "orderTitle":      r.order_title,
+            "orderNo":         r.order_no,
+            "orderDate":       _fmt_date(r.order_validity),
+        } for r in rows]
 
         return res("Sale orders fetched", result, 200)
 
@@ -222,316 +153,120 @@ def get_sale_orders_for_lookup(data):
 
 
 # ══════════════════════════════════════════════════════════════════
-# 1b. SALE ORDER ITEMS LOOKUP (item-level, for table population)
+# 1b. CLAIM BILLS OF AN ORDER
+#     The statement explains a CLAIM: claimed − everything the client
+#     certified on it, so the claim is picked and its certified bills shown.
 # ══════════════════════════════════════════════════════════════════
 
-def get_sale_order_items_for_ua(og_sale_order_id, project_code):
-    try:
-        og_so = OgSaleOrderMaster.query.get(og_sale_order_id)
-        if not og_so:
-            return res("Sale order not found", [], 404)
-
-        result = []
-
-        # Regular items
-        for item in og_so.items:
-            claim_amt = _fetch_item_claim_amount(og_sale_order_id, item.item_code, "item")
-            cert_amt  = _fetch_item_certified_amount(og_sale_order_id, item.item_code, "item")
-            result.append({
-                "ogSaleOrderItemId": item.id,
-                "itemType":          "item",
-                "boqSlNo":           item.sl_no,
-                "itemCode":          item.item_code,
-                "itemName":          item.item_name,
-                "itemNameDesc":      item.item_name_desc,
-                "unit":              item.unit,
-                "boqQty":            float(item.order_qty or 0),
-                "unitRate":          float(item.rate      or 0),
-                "claimAmount":       float(claim_amt),
-                "certifiedAmount":   float(cert_amt),
-                "difference":        float(claim_amt - cert_amt),
-            })
-
-        # BOQ items
-        for item in og_so.boq_items:
-            claim_amt = _fetch_item_claim_amount(og_sale_order_id, item.item_code, "boq_item")
-            cert_amt  = _fetch_item_certified_amount(og_sale_order_id, item.item_code, "boq_item")
-            result.append({
-                "ogSaleOrderItemId": item.id,
-                "itemType":          "boq_item",
-                "boqSlNo":           item.sl_no,
-                "itemCode":          item.item_code,
-                "itemName":          item.item_name,
-                "itemNameDesc":      item.item_name_desc,
-                "unit":              item.unit,
-                "boqQty":            float(item.order_qty or 0),
-                "unitRate":          float(item.rate      or 0),
-                "claimAmount":       float(claim_amt),
-                "certifiedAmount":   float(cert_amt),
-                "difference":        float(claim_amt - cert_amt),
-            })
-
-        return res("Sale order items fetched", {
-            "ogSaleOrderId":   og_so.id,
-            "erpDocNumber":   og_so.erp_no,
-            "orderTitle":      og_so.order_title,
-            "orderNo":         og_so.order_no,
-            "orderDate":       _fmt_date(og_so.order_validity),
-            "items":           result,
-        }, 200)
-
-    except ValueError as e:
-        db.session.rollback()
-        return res(str(e), [], 400)
-    except Exception as e:
-        return res(str(e), [], 500)
+_INACTIVE = ("Rejected", "Cancelled", "Deleted")
 
 
-# ══════════════════════════════════════════════════════════════════
-# 1c. CLAIM BILL LOOKUP (for a given sale order)
-# ══════════════════════════════════════════════════════════════════
+def _certified_claims():
+    """Query of the claim ids that have an approved certified bill. Before that a claim only waits for
+    the client: nobody knows yet what he accepts or holds, so there is no gap to explain."""
+    return db.session.query(BillingMaster.claim_bill_id).filter(
+        BillingMaster.mode == "sale_certified_bill", BillingMaster.workflow_status == "Approved",
+        BillingMaster.claim_bill_id.isnot(None))
+
+
+def _check_certified(claim):
+    if not _certified_claims().filter(BillingMaster.claim_bill_id == claim.id).first():
+        raise ValueError(f"Claim {claim.billing_no or claim.erp_no} has no approved certified bill yet. The "
+                         "uncertified statement is made after the client certifies the claim")
+
+
+def _claims_payload(claims):
+    """Claims with their certified bills and the statement they are already on: 2 queries for any number."""
+    if not claims:
+        return []
+    ids = [c.id for c in claims]
+    certified = {}
+    for b in (BillingMaster.query
+              .filter(BillingMaster.claim_bill_id.in_(ids), BillingMaster.mode == "sale_certified_bill",
+                      BillingMaster.workflow_status.notin_(_INACTIVE),
+                      ~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.bill_id)))
+              .order_by(BillingMaster.billing_date, BillingMaster.id)):
+        certified.setdefault(b.claim_bill_id, []).append(b)
+    M, L = UncertainAllocationMaster, UncertainAllocationLine
+    claim_id = func.coalesce(BillingMaster.claim_bill_id, BillingMaster.id)
+    in_statement = dict(
+        db.session.query(claim_id, func.max(M.ua_no)).join(L, L.billing_id == BillingMaster.id)
+        .join(M, M.id == L.ua_id)
+        .filter(claim_id.in_(ids), M.workflow_status.notin_(_INACTIVE)).group_by(claim_id).all())
+    out = []
+    for c in claims:
+        bills = certified.get(c.id, [])
+        claimed = Decimal(str(c.this_bill_claim or 0))
+        done = sum((Decimal(str(b.this_bill_claim or 0)) for b in bills if b.workflow_status == "Approved"),
+                   Decimal("0"))
+        out.append({
+            "billingId":       c.id,
+            "billingNo":       c.billing_no or "",
+            "erpNo":           c.erp_no or "",
+            "billingDate":     _fmt_date(c.billing_date),
+            "ogSaleOrderId":   c.og_sale_order_id,
+            "claimAmount":     float(claimed),
+            "certifiedAmount": float(done),
+            "difference":      float(claimed - done),
+            "inStatement":     in_statement.get(c.id),
+            "certifiedBills":  [{"id": b.id, "erpNo": b.erp_no, "billingDate": _fmt_date(b.billing_date),
+                                 "amount": float(b.this_bill_claim or 0), "workflowStatus": b.workflow_status}
+                                for b in bills],
+        })
+    return out
+
 
 def get_claim_bills_for_so(og_sale_order_id):
     try:
-        bills = (
-            BillingMaster.query
-            .filter(
-                BillingMaster.og_sale_order_id == og_sale_order_id,
-                BillingMaster.mode             == "sale_claim_bill",
-                BillingMaster.workflow_status  == "Approved",
-            )
-            .order_by(BillingMaster.id.desc())
-            .all()
-        )
-        result = [
-            {
-                "billingId":     b.id,
-                "erpNo":         b.erp_no,
-                "note":          b.note or "",
-                "billingDate":   _fmt_date(b.billing_date),
-                "thisBillClaim": float(b.this_bill_claim or 0),
-            }
-            for b in bills
-        ]
-        return res("Claim bills fetched", result, 200)
-    except ValueError as e:
-        db.session.rollback()
-        return res(str(e), [], 400)
+        claims = (BillingMaster.query
+                  .filter(BillingMaster.og_sale_order_id == og_sale_order_id,
+                          BillingMaster.mode == "sale_claim_bill",
+                          BillingMaster.workflow_status == "Approved",
+                          BillingMaster.id.in_(_certified_claims()))
+                  .order_by(BillingMaster.billing_date.desc(), BillingMaster.id.desc()).all())
+        return res("Claim bills fetched", _claims_payload(claims), 200)
     except Exception as e:
         return res(str(e), [], 500)
 
 
 # ══════════════════════════════════════════════════════════════════
-# 1d. CLAIM BILL ITEMS (item-level, for table population)
+# 1c. LINES OF A CLAIM BILL (item-level, for table population)
 # ══════════════════════════════════════════════════════════════════
 
-def get_claim_bill_items_for_ua(billing_id):
+def get_claim_bill_items(claim_id):
     try:
-        bill = BillingMaster.query.get(billing_id)
-        if not bill:
+        claim = BillingMaster.query.get(claim_id)
+        if not claim or claim.mode != "sale_claim_bill":
             return res("Claim bill not found", [], 404)
-
-        og_so = bill.og_so
-
+        _check_certified(claim)
+        og_so = claim.og_so
+        certified = _ClaimCertified()          # all certified totals of the claim, 2 queries
         result = []
-
-        def _cert_qty(cert_amt, rate):
-            r = Decimal(str(rate or 0))
-            return float(cert_amt / r) if r else 0.0
-
-        # Regular items
-        for item in bill.items:
-            cert_amt = _fetch_item_certified_amount_for_bill(billing_id, item.item_code, "item")
-            claim_qty   = float(item.claim_qty  or 0)
-            order_qty   = float(item.order_qty  or 0)
-            unit_rate   = float(item.rate       or 0)
-            claim_amt   = float(item.amount     or 0)
-            cert_qty    = _cert_qty(cert_amt, item.rate)
-            cert_amt_f  = float(cert_amt)
+        for typ, item in _bill_rows(claim):
+            cert_amt, cert_qty = certified.get(claim.id, item.sl_no, typ)
+            if not item.claim_qty and not cert_qty:
+                continue                       # an order line this claim did not claim
             result.append({
                 "billingItemId":   item.id,
-                "itemType":        "item",
+                "itemType":        typ,
                 "boqSlNo":         item.sl_no,
                 "itemCode":        item.item_code,
                 "itemName":        item.item_name,
                 "itemNameDesc":    item.item_name_desc,
                 "unit":            item.unit,
-                "orderQty":        order_qty,
-                "claimQty":        claim_qty,
-                "certifiedQty":    round(cert_qty, 4),
-                "unitRate":        unit_rate,
-                "claimAmount":     claim_amt,
-                "certifiedAmount": cert_amt_f,
-                "difference":      round(claim_amt - cert_amt_f, 2),
-            })
-
-        # BOQ items
-        boq_items = BillingBoqItem.query.filter_by(billing_id=billing_id).order_by(BillingBoqItem.sl_no).all()
-        for item in boq_items:
-            cert_amt = _fetch_item_certified_amount_for_bill(billing_id, item.item_code, "boq_item")
-            claim_qty   = float(item.claim_qty  or 0)
-            order_qty   = float(item.order_qty  or 0)
-            unit_rate   = float(item.rate       or 0)
-            claim_amt   = float(item.amount     or 0)
-            cert_qty    = _cert_qty(cert_amt, item.rate)
-            cert_amt_f  = float(cert_amt)
-            result.append({
-                "billingItemId":   item.id,
-                "itemType":        "boq_item",
-                "boqSlNo":         item.sl_no,
-                "itemCode":        item.item_code,
-                "itemName":        item.item_name,
-                "itemNameDesc":    item.item_name_desc,
-                "unit":            item.unit,
-                "orderQty":        order_qty,
-                "claimQty":        claim_qty,
-                "certifiedQty":    round(cert_qty, 4),
-                "unitRate":        unit_rate,
-                "claimAmount":     claim_amt,
-                "certifiedAmount": cert_amt_f,
-                "difference":      round(claim_amt - cert_amt_f, 2),
+                "orderQty":        float(item.order_qty or 0),
+                "claimQty":        float(item.claim_qty or 0),
+                "certifiedQty":    float(cert_qty),
+                "unitRate":        float(item.rate or 0),
+                "claimAmount":     float(item.amount or 0),
+                "certifiedAmount": float(cert_amt),
+                "difference":      float(Decimal(str(item.amount or 0)) - cert_amt),
             })
 
         return res("Claim bill items fetched", {
-            "billingId":     bill.id,
-            "erpNo":         bill.erp_no,
-            "ogSaleOrderId": og_so.id   if og_so else None,
-            "erpDocNumber":  og_so.erp_no if og_so else None,
-            "orderTitle":    og_so.order_title if og_so else None,
-            "orderNo":       og_so.order_no    if og_so else None,
-            "items":         result,
-        }, 200)
-
-    except ValueError as e:
-        db.session.rollback()
-        return res(str(e), [], 400)
-    except Exception as e:
-        return res(str(e), [], 500)
-
-
-# ══════════════════════════════════════════════════════════════════
-# 1e. CERTIFIED BILLS FOR UA LOOKUP
-# ══════════════════════════════════════════════════════════════════
-
-def get_certified_bills_for_so(og_sale_order_id):
-    try:
-        bills = (
-            BillingMaster.query
-            .filter(
-                BillingMaster.og_sale_order_id == og_sale_order_id,
-                BillingMaster.mode             == "sale_certified_bill",
-                BillingMaster.workflow_status  == "Approved",
-            )
-            .order_by(BillingMaster.id.desc())
-            .all()
-        )
-        # one row per claim (its lines carry the total of all its certified bills): the latest bill.
-        # By claim, not by Bill No: two claims can carry the same number.
-        latest_by_key = {}
-        for b in bills:
-            key = b.claim_bill_id or -b.id
-            if key not in latest_by_key:
-                latest_by_key[key] = b
-
-        from app.modules.project_mgmt.custom_billing.billing.service import certified_before_by_bill
-        before = certified_before_by_bill(bills[0].project_code) if bills else {}
-
-        result = [
-            {
-                "billingId":           b.id,
-                "billingNo":           b.billing_no or "",
-                "erpNo":               b.erp_no or "",
-                "note":                b.note or "",
-                "billingDate":         _fmt_date(b.billing_date),
-                "preCertifiedAmount":  float(before.get(b.id, 0)),
-            }
-            for b in latest_by_key.values()
-        ]
-        return res("Certified bills fetched", result, 200)
-    except Exception as e:
-        return res(str(e), [], 500)
-
-
-# ══════════════════════════════════════════════════════════════════
-# 1f. CERTIFIED BILL ITEMS (item-level, for table population)
-# ══════════════════════════════════════════════════════════════════
-
-def get_certified_bill_items_for_ua(billing_id):
-    try:
-        bill = BillingMaster.query.get(billing_id)
-        if not bill:
-            return res("Certified bill not found", [], 404)
-
-        og_so = bill.og_so
-
-        pick_cache = _ClaimCertified()          # all certified totals of the claim, 2 queries
-        # Build claim qty lookup from the parent claim bill so Claim Qty ≠ Certified Qty
-        claim_qty_map = {}  # (item_type, item_code) -> claim_qty
-        if bill.claim_bill_id:
-            cb = BillingMaster.query.get(bill.claim_bill_id)
-            if cb:
-                for ci in cb.items:
-                    claim_qty_map[("item", ci.item_code)] = float(ci.claim_qty or 0)
-                for ci in BillingBoqItem.query.filter_by(billing_id=cb.id).all():
-                    claim_qty_map[("boq_item", ci.item_code)] = float(ci.claim_qty or 0)
-
-        result = []
-
-        for item in bill.items:
-            # claim_qty in a cert bill's BillingItem stores the CERTIFIED qty
-            cert_amt_d, cert_qty_d = (pick_cache.get(bill.claim_bill_id, item.item_code, "item")
-                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
-            cert_qty   = float(cert_qty_d)
-            cert_amt_f = float(cert_amt_d)
-            claim_qty  = claim_qty_map.get(("item", item.item_code), cert_qty)
-            rate       = float(item.rate      or 0)
-            claim_amt  = round(claim_qty * rate, 2)
-            result.append({
-                "billingItemId":   item.id,
-                "itemType":        "item",
-                "boqSlNo":         item.sl_no,
-                "itemCode":        item.item_code,
-                "itemName":        item.item_name,
-                "itemNameDesc":    item.item_name_desc,
-                "unit":            item.unit,
-                "orderQty":        float(item.order_qty or 0),
-                "claimQty":        claim_qty,
-                "certifiedQty":    round(cert_qty, 4),
-                "unitRate":        rate,
-                "claimAmount":     claim_amt,
-                "certifiedAmount": cert_amt_f,
-                "difference":      round(claim_amt - cert_amt_f, 2),
-            })
-
-        boq_items = BillingBoqItem.query.filter_by(billing_id=billing_id).order_by(BillingBoqItem.sl_no).all()
-        for item in boq_items:
-            cert_amt_d, cert_qty_d = (pick_cache.get(bill.claim_bill_id, item.item_code, "boq_item")
-                                      if bill.claim_bill_id else (Decimal(str(item.amount or 0)), Decimal(str(item.claim_qty or 0))))
-            cert_qty   = float(cert_qty_d)
-            cert_amt_f = float(cert_amt_d)
-            claim_qty  = claim_qty_map.get(("boq_item", item.item_code), cert_qty)
-            rate       = float(item.rate      or 0)
-            claim_amt  = round(claim_qty * rate, 2)
-            result.append({
-                "billingItemId":   item.id,
-                "itemType":        "boq_item",
-                "boqSlNo":         item.sl_no,
-                "itemCode":        item.item_code,
-                "itemName":        item.item_name,
-                "itemNameDesc":    item.item_name_desc,
-                "unit":            item.unit,
-                "orderQty":        float(item.order_qty or 0),
-                "claimQty":        claim_qty,
-                "certifiedQty":    round(cert_qty, 4),
-                "unitRate":        rate,
-                "claimAmount":     claim_amt,
-                "certifiedAmount": cert_amt_f,
-                "difference":      round(claim_amt - cert_amt_f, 2),
-            })
-
-        return res("Certified bill items fetched", {
-            "billingId":     bill.id,
-            "erpNo":         bill.erp_no,
+            "billingId":     claim.id,
+            "billingNo":     claim.billing_no,
+            "erpNo":         claim.erp_no,
             "ogSaleOrderId": og_so.id          if og_so else None,
             "erpDocNumber":  og_so.erp_no      if og_so else None,
             "orderTitle":    og_so.order_title if og_so else None,
@@ -539,6 +274,8 @@ def get_certified_bill_items_for_ua(billing_id):
             "items":         result,
         }, 200)
 
+    except ValueError as e:
+        return res(str(e), [], 400)
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -549,93 +286,48 @@ def get_certified_bill_items_for_ua(billing_id):
 
 class _ClaimCertified:
     """
-    Per-request cache of "total certified on a claim item": the first lookup
-    for a claim loads ALL its items in 2 queries, so a statement with
+    Per-request cache of "total certified on a claim line": the first lookup
+    for a claim loads ALL its lines in 2 queries, so a statement with
     hundreds of lines costs 2 queries per claim, not one per line.
     """
     def __init__(self):
-        self._data = {}          # claim_id → {(item_type, item_code): (amt, qty)}
+        self._data = {}          # claim_id → {(item_type, sl_no): (amt, qty)}
 
-    def get(self, claim_bill_id, item_code, item_type):
+    def get(self, claim_bill_id, sl_no, item_type):
         if claim_bill_id not in self._data:
             self._data[claim_bill_id] = _claim_certified_all(claim_bill_id)
-        return self._data[claim_bill_id].get((item_type or "item", item_code),
-                                              (Decimal("0"), Decimal("0")))
+        return self._data[claim_bill_id].get((item_type or "item", sl_no), (Decimal("0"), Decimal("0")))
 
 
-def _claim_certified_all(claim_bill_id):
-    """{(item_type, item_code): (amount, qty)} certified on a claim — see _claim_certified."""
-    from app.modules.finance.accounting.posting_rules import _release_table_ready
+def _claim_certified_all(claim_bill_id, pending=False):
+    """
+    {(item_type, sl_no): (amount, qty)} certified on a CLAIM across all its APPROVED certified
+    (pending=True: submitted, not approved yet)
+    bills — one claim is often certified in several bills, so the statement's difference must be
+    claim − TOTAL certified. Bills certified straight from statement holds (before 31-12-2026) are
+    left out: they certified holds, not the open part of the claim.
+    By line number: two lines of an order can carry the same item code.
+    """
     out = {}
     for typ, ItemModel in (("item", BillingItem), ("boq_item", BillingBoqItem)):
-        q = (db.session.query(ItemModel.item_code, func.coalesce(func.sum(ItemModel.amount), 0),
+        q = (db.session.query(ItemModel.sl_no, func.coalesce(func.sum(ItemModel.amount), 0),
                               func.coalesce(func.sum(ItemModel.claim_qty), 0))
              .join(BillingMaster, BillingMaster.id == ItemModel.billing_id)
              .filter(BillingMaster.claim_bill_id == claim_bill_id,
                      BillingMaster.mode == "sale_certified_bill",
-                     BillingMaster.workflow_status == "Approved"))
-        if _release_table_ready():
-            from app.models.uncertainAllocation import UncertifiedHoldRelease
-            q = q.filter(~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.certified_bill_id)))
-        for code, amt, qty in q.group_by(ItemModel.item_code).all():
-            out[(typ, code)] = (Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001")))
+                     BillingMaster.workflow_status.like("Pending%") if pending
+                     else BillingMaster.workflow_status == "Approved",
+                     ~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.bill_id))))
+        for sl, amt, qty in q.group_by(ItemModel.sl_no).all():
+            out[(typ, sl)] = (Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001")))
     return out
 
 
-def _claim_certified(claim_bill_id, item_code, item_type):
-    """
-    (amount, qty) certified on a CLAIM item across all its APPROVED certified
-    bills — one claim is often certified in several bills, so the statement's
-    difference must be claim − TOTAL certified. Bills raised from statement
-    holds are left out: they certify holds, not the open part of the claim.
-    """
-    ItemModel = BillingBoqItem if item_type == "boq_item" else BillingItem
-    q = (db.session.query(func.coalesce(func.sum(ItemModel.amount), 0),
-                          func.coalesce(func.sum(ItemModel.claim_qty), 0))
-         .join(BillingMaster, BillingMaster.id == ItemModel.billing_id)
-         .filter(BillingMaster.claim_bill_id == claim_bill_id,
-                 BillingMaster.mode == "sale_certified_bill",
-                 BillingMaster.workflow_status == "Approved",
-                 ItemModel.item_code == item_code))
-    from app.modules.finance.accounting.posting_rules import _release_table_ready
-    if _release_table_ready():
-        from app.models.uncertainAllocation import UncertifiedHoldRelease
-        q = q.filter(~BillingMaster.id.in_(db.session.query(UncertifiedHoldRelease.certified_bill_id)))
-    amt, qty = q.one()
-    return Decimal(str(amt or 0)), Decimal(str(qty or 0)).quantize(Decimal("0.0001"))
-
-
-def _claim_of(billing_id):
-    """Claim bill id behind a statement line's bill (certified → its claim)."""
-    bill = BillingMaster.query.get(billing_id) if billing_id else None
-    if not bill:
-        return None
-    return bill.claim_bill_id if bill.mode == "sale_certified_bill" else bill.id
-
-
-def _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cache=None):
-    """
-    (certified_amount, certified_qty) for one statement line.
-
-    The line's billing_id is the bill it was picked from:
-      • a CERTIFIED bill (the usual picker) → the TOTAL certified on that
-        bill's claim item, across all approved certified bills of the claim
-        (a certified bill stores certified qty in claim_qty)
-      • a CLAIM bill → the approved certified bills raised against it
-    Without a bill, the values sent by the screen are kept.
-    """
-    bill = BillingMaster.query.get(billing_id) if billing_id else None
-    if bill and item_code and bill.mode == "sale_certified_bill" and bill.claim_bill_id:
-        # total certified on the claim item (all its approved certified bills)
-        if cache is not None:
-            return cache.get(bill.claim_bill_id, item_code, item_type)
-        return _claim_certified(bill.claim_bill_id, item_code, item_type)
-    if bill and item_code:
-        amt = _fetch_item_certified_amount_for_bill(billing_id, item_code, item_type)
-    else:
-        amt = Decimal(str(row.get("certifiedAmount") or 0))
-    qty = (amt / unit_rate).quantize(Decimal("0.0001")) if unit_rate else Decimal("0")
-    return amt, qty
+def _bill_rows(bill):
+    """[(item_type, row)] of a bill, non-BOQ lines first."""
+    return ([("item", r) for r in bill.items]
+            + [("boq_item", r) for r in BillingBoqItem.query.filter_by(billing_id=bill.id)
+               .order_by(BillingBoqItem.sl_no)])
 
 
 _JUSTIFY_FIELDS = (
@@ -645,6 +337,10 @@ _JUSTIFY_FIELDS = (
     ("holdWork",                      "Hold work"),
     ("holdForFullWorkNotCompleted",   "Hold – full work not completed"),
 )
+
+
+_REASON_COLUMNS = ("over_billing_calculation_mistake", "certified_hold_amendment_pending", "non_boq_items_rate",
+                   "hold_work", "hold_for_full_work_not_completed")
 
 
 def _check_justification(idx, row, claim_qty, cert_qty):
@@ -679,37 +375,137 @@ def _check_justification(idx, row, claim_qty, cert_qty):
             raise ValueError(f"{label}: over-billing qty {float(ob):g} must be between {float(diff):g} and 0")
 
 
-def _check_lines_not_in_other_statement(lines_data, ua_id=None):
+def _check_lines_not_in_other_statement(keys, ua_id=None):
     """
-    A claim line (claim + item) may be explained by ONE active
-    uncertified statement only — its holds post to the ledger, so a second
-    statement for the same line would count them twice. To change it, reback
-    the existing statement and edit it.
+    A claim line may be explained by ONE active uncertified statement only — its
+    holds post to the ledger, so a second statement for the same line would count
+    them twice. To change it, reback the existing statement and edit it.
+    keys: {(claim id, item type, sl no)} — by the CLAIM line, not by the certified
+    bill it was picked from: a claim can have several.
     """
-    # keyed by the CLAIM line: the statement explains claim − total certified,
-    # so two statements on bills of the same claim would explain it twice
-    keys = {(_claim_of(row.get("billingId")), row.get("itemType") or "item", row.get("itemCode"))
-            for row in lines_data if row.get("billingId") and row.get("itemCode")}
-    keys = {k for k in keys if k[0]}
-    if not keys:
-        return
-    claim_ids = {k[0] for k in keys}
-    bill_claim = {claim_id: claim_id for claim_id in claim_ids}          # the claims themselves
-    for b in BillingMaster.query.filter(BillingMaster.claim_bill_id.in_(list(claim_ids))).all():
-        bill_claim[b.id] = b.claim_bill_id                                # their certified bills
-    q = (db.session.query(UncertainAllocationLine.billing_id, UncertainAllocationLine.item_type,
+    claim_id = func.coalesce(BillingMaster.claim_bill_id, BillingMaster.id)
+    q = (db.session.query(claim_id, UncertainAllocationLine.item_type, UncertainAllocationLine.boq_sl_no,
                           UncertainAllocationLine.item_code, UncertainAllocationMaster.ua_no)
          .join(UncertainAllocationMaster, UncertainAllocationMaster.id == UncertainAllocationLine.ua_id)
-         .filter(UncertainAllocationLine.billing_id.in_(list(bill_claim)),
+         .join(BillingMaster, BillingMaster.id == UncertainAllocationLine.billing_id)
+         .filter(claim_id.in_({k[0] for k in keys}),
                  UncertainAllocationMaster.workflow_status.notin_(("Rejected", "Cancelled", "Deleted"))))
     if ua_id:
         q = q.filter(UncertainAllocationMaster.id != ua_id)
-    clashes = sorted({f"{code} (in {ua_no})" for bid, typ, code, ua_no in q.all()
-                      if (bill_claim.get(bid), typ or "item", code) in keys})
+    clashes = sorted({f"{code} (in {ua_no})" for cid, typ, sl, code, ua_no in q.all()
+                      if (cid, typ or "item", sl) in keys})
     if clashes:
         raise ValueError("Already in another uncertified statement: " + ", ".join(clashes[:10])
                          + (" …" if len(clashes) > 10 else "")
                          + ". Reback and edit that statement instead.")
+
+
+def _claim_of_bill(bill_id, project_code, seen):
+    """(bill, its claim) a statement line was picked from. Both must be approved and of this project."""
+    if bill_id not in seen:
+        bill = BillingMaster.query.get(bill_id) if bill_id else None
+        if not bill or bill.project_code != project_code:
+            raise ValueError("Pick the claim bill of every line — its bill was not found in this project")
+        claim = BillingMaster.query.get(bill.claim_bill_id) if bill.claim_bill_id else bill
+        for b in (bill, claim):
+            if b.workflow_status != "Approved":
+                raise ValueError(f"Bill {b.erp_no} is {b.workflow_status} — only approved bills can be explained")
+        _check_certified(claim)
+        seen[bill_id] = (bill, claim, {(typ, r.sl_no): r for typ, r in _bill_rows(claim)})
+    return seen[bill_id]
+
+
+def _save_lines(ua, lines_data):
+    """
+    Lines of a statement. Only the bill, the line and the reasons come from the screen: claim qty,
+    rate and certified qty are read from the bills, because the holds are booked at qty × rate.
+    """
+    # A line keeps the CLAIM it explains (saved before 31-12-2026: one of its certified bills).
+    seen, keys, cache = {}, set(), _ClaimCertified()      # queries per claim, not per line
+    total_claim = total_cert = Decimal("0")
+    orders = {}
+    for idx, row in enumerate(lines_data, start=1):
+        _, claim, claim_rows = _claim_of_bill(row.get("billingId"), ua.project_code, seen)
+        typ = "boq_item" if row.get("itemType") == "boq_item" else "item"
+        item = claim_rows.get((typ, int(row.get("boqSlNo") or 0)))
+        if item is None:
+            raise ValueError(f"Line {idx} ({row.get('itemCode') or ''}) is not on claim bill "
+                             f"{claim.billing_no or claim.erp_no}")
+        key = (claim.id, typ, item.sl_no)
+        if key in keys:
+            raise ValueError(f"Line {idx} ({item.item_code or ''}) is in this statement twice")
+        keys.add(key)
+        if claim.og_sale_order_id not in orders:
+            orders[claim.og_sale_order_id] = (OgSaleOrderMaster.query.get(claim.og_sale_order_id)
+                                              if claim.og_sale_order_id else None)
+        og_so = orders[claim.og_sale_order_id]
+
+        claim_qty, rate = Decimal(str(item.claim_qty or 0)), Decimal(str(item.rate or 0))
+        claim_amt = Decimal(str(item.amount or 0))
+        cert_amt, cert_qty = cache.get(claim.id, item.sl_no, typ)
+        _check_justification(idx, {**row, "itemCode": item.item_code}, claim_qty, cert_qty)
+        db.session.add(UncertainAllocationLine(
+            ua_id=ua.id, sl_no=idx,
+            og_sale_order_id=claim.og_sale_order_id, erp_no=claim.og_sale_order_erp_no,
+            order_title=og_so.order_title if og_so else None, order_no=og_so.order_no if og_so else None,
+            order_date=og_so.og_sale_order_date if og_so else None,
+            billing_id=claim.id, bill_erp_no=claim.erp_no,
+            og_sale_order_item_id=row.get("ogSaleOrderItemId"),
+            item_type=typ, boq_sl_no=item.sl_no, item_code=item.item_code, item_name=item.item_name,
+            item_name_desc=item.item_name_desc, unit=item.unit, og_boq_qty=item.order_qty,
+            boq_qty=claim_qty, certified_qty=cert_qty, unit_rate=rate,
+            claim_amount=claim_amt, certified_amount=cert_amt, difference=claim_amt - cert_amt,
+            # reasons, stored as QTY
+            over_billing_calculation_mistake=Decimal(str(row.get("overBillingCalculationMistake") or 0)),
+            certified_hold_amendment_pending=Decimal(str(row.get("certifiedHoldAmendmentPending") or 0)),
+            non_boq_items_rate=Decimal(str(row.get("nonBoqItemsRate") or 0)),
+            hold_work=Decimal(str(row.get("holdWork") or 0)),
+            hold_for_full_work_not_completed=Decimal(str(row.get("holdForFullWorkNotCompleted") or 0)),
+            remarks=row.get("remarks"),
+        ))
+        total_claim += claim_amt
+        total_cert += cert_amt
+    _check_lines_not_in_other_statement(keys, ua.id)
+    ua.total_claim, ua.total_certified, ua.total_difference = total_claim, total_cert, total_claim - total_cert
+
+
+def _refresh_before_booking(ua):
+    """
+    Before a statement moves on: the client may have certified more since it was saved. Reads the
+    certified figures again and refuses holds that are more than what is still not certified. A
+    certified bill waiting for approval counts here: approved later, its qty would be held as well.
+    """
+    claim_ids, seen, cache = set(), {}, _ClaimCertified()
+    for bill_id in {ln.billing_id for ln in ua.lines}:
+        claim_ids.add(_claim_of_bill(bill_id, ua.project_code, seen)[1].id)
+    # locked, so no certified bill of these claims is saved between this check and the booking
+    BillingMaster.query.filter(BillingMaster.id.in_(claim_ids)).order_by(BillingMaster.id).with_for_update().all()
+    total_cert, waiting = Decimal("0"), {}
+    for ln in ua.lines:
+        claim = seen[ln.billing_id][1]
+        cert_amt, cert_qty = cache.get(claim.id, ln.boq_sl_no, ln.item_type)
+        try:
+            _check_justification(ln.sl_no, {
+                "itemCode": ln.item_code,
+                "overBillingCalculationMistake": ln.over_billing_calculation_mistake,
+                "certifiedHoldAmendmentPending": ln.certified_hold_amendment_pending,
+                "nonBoqItemsRate": ln.non_boq_items_rate, "holdWork": ln.hold_work,
+                "holdForFullWorkNotCompleted": ln.hold_for_full_work_not_completed,
+            }, Decimal(str(ln.boq_qty or 0)), cert_qty)
+        except ValueError as e:
+            raise ValueError(f"{e}. The certified quantity changed since this statement was saved — correct it first")
+        if claim.id not in waiting:
+            waiting[claim.id] = _claim_certified_all(claim.id, pending=True)
+        soon = waiting[claim.id].get((ln.item_type or "item", ln.boq_sl_no), (0, Decimal("0")))[1]
+        reasons = sum((Decimal(str(getattr(ln, c) or 0)) for c in _REASON_COLUMNS), Decimal("0"))
+        if soon > 0 and reasons > Decimal(str(ln.boq_qty or 0)) - cert_qty - soon + Decimal("0.0001"):
+            raise ValueError(f"Line {ln.sl_no} ({ln.item_code or ''}): {soon.normalize():f} is on a certified bill of "
+                             f"claim {claim.billing_no or claim.erp_no} that waits for approval. Approve it or send it "
+                             "back first, then explain what is left")
+        ln.certified_qty, ln.certified_amount = cert_qty, cert_amt
+        ln.difference = Decimal(str(ln.claim_amount or 0)) - cert_amt
+        total_cert += cert_amt
+    ua.total_certified, ua.total_difference = total_cert, Decimal(str(ua.total_claim or 0)) - total_cert
 
 
 def create_ua(data, user_id):
@@ -721,14 +517,16 @@ def create_ua(data, user_id):
         if not is_creator(project_code, get_approval_module(MODULE), user_id):
             return res("You are not authorised to create uncertain allocation", [], 403)
 
-        lines_data = data.get("lines", [])
+        lines_data = data.get("lines") or []
         if not lines_data:
             return res("At least one line is required", [], 400)
-        _check_lines_not_in_other_statement(lines_data)
+        ua_date = parse_entry_date(data.get("uaDate"), "Statement Date")
+        if not ua_date:
+            return res("Statement Date is required", [], 400)
 
         ua = UncertainAllocationMaster(
             ua_no        = _generate_ua_no(),
-            ua_date      = parse_date(data.get("uaDate"), "uaDate"),
+            ua_date      = ua_date,
             ua_uuid      = str(_uuid_lib.uuid4()),
             project_code = project_code,
             remarks      = data.get("remarks"),
@@ -739,70 +537,7 @@ def create_ua(data, user_id):
         )
         db.session.add(ua)
         db.session.flush()
-
-        total_claim = Decimal('0')
-        total_cert  = Decimal('0')
-        cert_cache  = _ClaimCertified()     # 2 queries per claim, not per line
-
-        for idx, row in enumerate(lines_data, start=1):
-            og_so_id   = row.get("ogSaleOrderId")
-            billing_id = row.get("billingId")
-            og_so      = OgSaleOrderMaster.query.get(og_so_id) if og_so_id else None
-            og_so_no   = og_so.erp_no if og_so else row.get("erpDocNumber")
-            bill       = BillingMaster.query.get(billing_id) if billing_id else None
-
-            item_type = row.get("itemType")
-            item_code = row.get("itemCode")
-
-            unit_rate  = Decimal(str(row.get("unitRate") or 0))
-            claim_qty  = Decimal(str(row.get("boqQty")  or 0))   # claim qty from claim bill
-            og_boq_qty = Decimal(str(row.get("ogBOQQty") or 0))  # original sale order ordered qty
-            claim_amt  = claim_qty * unit_rate
-
-            # Re-compute certified from DB to stay fresh
-            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cert_cache)
-            diff     = claim_amt - cert_amt
-            _check_justification(idx, row, claim_qty, cert_qty)
-
-            line = UncertainAllocationLine(
-                ua_id                 = ua.id,
-                sl_no                 = idx,
-                og_sale_order_id      = og_so_id,
-                erp_no      = og_so_no,
-                order_title           = og_so.order_title        if og_so else row.get("orderTitle"),
-                order_no              = og_so.order_no           if og_so else row.get("orderNo"),
-                order_date            = og_so.og_sale_order_date if og_so else None,
-                billing_id            = billing_id,
-                bill_erp_no           = bill.erp_no if bill else row.get("billErpNo"),
-                og_sale_order_item_id = row.get("ogSaleOrderItemId"),
-                item_type             = item_type,
-                boq_sl_no             = row.get("boqSlNo"),
-                item_code             = item_code,
-                item_name             = row.get("itemName"),
-                item_name_desc        = row.get("itemNameDesc"),
-                unit                  = row.get("unit"),
-                og_boq_qty            = og_boq_qty,
-                boq_qty               = claim_qty,
-                certified_qty         = cert_qty,
-                unit_rate             = unit_rate,
-                claim_amount          = claim_amt,
-                certified_amount      = cert_amt,
-                difference            = diff,
-                # Justification stored as QTY
-                over_billing_calculation_mistake = Decimal(str(row.get("overBillingCalculationMistake") or 0)),
-                certified_hold_amendment_pending = Decimal(str(row.get("certifiedHoldAmendmentPending") or 0)),
-                non_boq_items_rate               = Decimal(str(row.get("nonBoqItemsRate")               or 0)),
-                hold_work                        = Decimal(str(row.get("holdWork")                      or 0)),
-                hold_for_full_work_not_completed = Decimal(str(row.get("holdForFullWorkNotCompleted")    or 0)),
-                remarks                          = row.get("remarks"),
-            )
-            db.session.add(line)
-            total_claim += claim_amt
-            total_cert  += cert_amt
-
-        ua.total_claim      = total_claim
-        ua.total_certified  = total_cert
-        ua.total_difference = total_claim - total_cert
+        _save_lines(ua, lines_data)
 
         db.session.commit()
 
@@ -871,45 +606,48 @@ def get_ua_list(data):
 # 4. DETAILS
 # ══════════════════════════════════════════════════════════════════
 
+def _details(ua):
+    lines = [_line_payload(ln, _cc) for _cc in [_ClaimCertified()] for ln in ua.lines]
+    # the claims it explains, with the certified bills each figure comes from
+    claim_ids = {b.claim_bill_id or b.id for b in {ln.claim_bill for ln in ua.lines if ln.claim_bill}}
+    claims = (BillingMaster.query.filter(BillingMaster.id.in_(claim_ids)).order_by(BillingMaster.id).all()
+              if claim_ids else [])
+    claimed = round(sum(ln["claimAmount"] for ln in lines), 2)
+    certified = round(sum(ln["certifiedAmount"] for ln in lines), 2)
+    return {
+        "id":              ua.id,
+        "uaNo":            ua.ua_no,
+        "uaDate":          _fmt_date(ua.ua_date),
+        "uaUuid":          ua.ua_uuid,
+        "projectCode":     ua.project_code,
+        "remarks":         ua.remarks,
+        # totals follow the (live) line values
+        "totalClaim":      claimed,
+        "totalCertified":  certified,
+        "totalDifference": round(claimed - certified, 2),
+        "workflowStatus":  ua.workflow_status,
+        "currentLevel":    ua.current_level,
+        "locked":          ua.locked,
+        "createdBy":       ua.creator.username  if ua.creator  else None,
+        "createdAt":       _fmt_date(ua.created_at),
+        "submittedBy":     ua.submitter.username if ua.submitter else None,
+        "submittedAt":     _fmt_date(ua.submitted_at),
+        "approvedBy":      ua.approver.username  if ua.approver  else None,
+        "finalApprovedAt": _fmt_date(ua.final_approved_at),
+        "claims":          _claims_payload(claims),
+        "lines":           lines,
+    }
+
+
+def _details_answer(ua):
+    if not ua:
+        return res("Uncertain allocation not found", [], 404)
+    return res("Uncertain allocation details fetched", _details(ua), 200)
+
+
 def get_ua_details(ua_id):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
-        if not ua:
-            return res("Uncertain allocation not found", [], 404)
-
-        data = {
-            "id":              ua.id,
-            "uaNo":            ua.ua_no,
-            "uaDate":          _fmt_date(ua.ua_date),
-            "uaUuid":          ua.ua_uuid,
-            "projectCode":     ua.project_code,
-            "remarks":         ua.remarks,
-            "totalClaim":      float(ua.total_claim      or 0),
-            "totalCertified":  float(ua.total_certified  or 0),
-            "totalDifference": float(ua.total_difference or 0),
-            "workflowStatus":  ua.workflow_status,
-            "currentLevel":    ua.current_level,
-            "locked":          ua.locked,
-            "createdBy":       ua.creator.username  if ua.creator  else None,
-            "createdAt":       _fmt_date(ua.created_at),
-            "submittedBy":     ua.submitter.username if ua.submitter else None,
-            "submittedAt":     _fmt_date(ua.submitted_at),
-            "approvedBy":      ua.approver.username  if ua.approver  else None,
-            "finalApprovedAt": _fmt_date(ua.final_approved_at),
-            "lines":           [_line_payload(ln, _cc) for _cc in [_ClaimCertified()] for ln in ua.lines],
-        }
-        from .hold_certification import certified_bills_for
-        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
-        # totals follow the (live) line values
-        data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
-        data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
-        data["totalDifference"] = round(data["totalClaim"] - data["totalCertified"], 2)
-
-        return res("Uncertain allocation details fetched", data, 200)
-
-    except ValueError as e:
-        db.session.rollback()
-        return res(str(e), [], 400)
+        return _details_answer(UncertainAllocationMaster.query.get(ua_id))
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -933,88 +671,26 @@ def edit_ua(ua_id, data, user_id):
         if not is_creator(ua.project_code, get_approval_module(MODULE), user_id):
             return res("You are not authorised to edit uncertain allocation", [], 403)
 
-        lines_data = data.get("lines", [])
+        lines_data = data.get("lines") or []
         if not lines_data:
             return res("At least one line is required", [], 400)
-        _check_lines_not_in_other_statement(lines_data, ua.id)
-        from .hold_certification import certified_bills_for
-        active = [b["erpNo"] for b in certified_bills_for(ua.id)
-                  if b["workflowStatus"] not in ("Rejected", "Cancelled", "Deleted")]
+        from .held_work import bills_from_holds
+        active = [b["erpNo"] for b in bills_from_holds(ua.id, active_only=True)]
         if active:
-            return res("Holds of this statement are already certified in " + ", ".join(active)
-                       + " — reject / cancel those certified bills before editing it", [], 400)
+            return res("Held work of this statement is already on bill " + ", ".join(active)
+                       + " — reject or delete that bill before editing the statement", [], 400)
 
         if data.get("uaDate") is not None:
-            ua.ua_date = parse_date(data.get("uaDate"), "uaDate")
+            ua.ua_date = parse_entry_date(data.get("uaDate"), "Statement Date") or ua.ua_date
         if data.get("remarks") is not None:
             ua.remarks = data.get("remarks")
 
-        # Replace all lines
+        # Replace all lines (with what rejected bills once took from them)
+        UncertifiedHoldRelease.query.filter_by(ua_id=ua.id).delete()
         UncertainAllocationLine.query.filter_by(ua_id=ua.id).delete()
         db.session.flush()
-
-        total_claim = Decimal('0')
-        total_cert  = Decimal('0')
-        cert_cache  = _ClaimCertified()     # 2 queries per claim, not per line
-
-        for idx, row in enumerate(lines_data, start=1):
-            og_so_id   = row.get("ogSaleOrderId")
-            billing_id = row.get("billingId")
-            og_so      = OgSaleOrderMaster.query.get(og_so_id) if og_so_id else None
-            og_so_no   = og_so.erp_no if og_so else row.get("erpDocNumber")
-            bill       = BillingMaster.query.get(billing_id) if billing_id else None
-
-            item_type = row.get("itemType")
-            item_code = row.get("itemCode")
-
-            unit_rate  = Decimal(str(row.get("unitRate") or 0))
-            claim_qty  = Decimal(str(row.get("boqQty")  or 0))
-            og_boq_qty = Decimal(str(row.get("ogBOQQty") or 0))
-            claim_amt  = claim_qty * unit_rate
-
-            # Re-compute certified from DB to stay fresh
-            cert_amt, cert_qty = _resolve_certified(billing_id, item_code, item_type, unit_rate, row, cert_cache)
-            diff     = claim_amt - cert_amt
-            _check_justification(idx, row, claim_qty, cert_qty)
-
-            line = UncertainAllocationLine(
-                ua_id                 = ua.id,
-                sl_no                 = idx,
-                og_sale_order_id      = og_so_id,
-                erp_no      = og_so_no,
-                order_title           = og_so.order_title        if og_so else row.get("orderTitle"),
-                order_no              = og_so.order_no           if og_so else row.get("orderNo"),
-                order_date            = og_so.og_sale_order_date if og_so else None,
-                billing_id            = billing_id,
-                bill_erp_no           = bill.erp_no if bill else row.get("billErpNo"),
-                og_sale_order_item_id = row.get("ogSaleOrderItemId"),
-                item_type             = item_type,
-                boq_sl_no             = row.get("boqSlNo"),
-                item_code             = item_code,
-                item_name             = row.get("itemName"),
-                item_name_desc        = row.get("itemNameDesc"),
-                unit                  = row.get("unit"),
-                og_boq_qty            = og_boq_qty,
-                boq_qty               = claim_qty,
-                certified_qty         = cert_qty,
-                unit_rate             = unit_rate,
-                claim_amount          = claim_amt,
-                certified_amount      = cert_amt,
-                difference            = diff,
-                over_billing_calculation_mistake = Decimal(str(row.get("overBillingCalculationMistake") or 0)),
-                certified_hold_amendment_pending = Decimal(str(row.get("certifiedHoldAmendmentPending") or 0)),
-                non_boq_items_rate               = Decimal(str(row.get("nonBoqItemsRate")               or 0)),
-                hold_work                        = Decimal(str(row.get("holdWork")                      or 0)),
-                hold_for_full_work_not_completed = Decimal(str(row.get("holdForFullWorkNotCompleted")    or 0)),
-                remarks                          = row.get("remarks"),
-            )
-            db.session.add(line)
-            total_claim += claim_amt
-            total_cert  += cert_amt
-
-        ua.total_claim      = total_claim
-        ua.total_certified  = total_cert
-        ua.total_difference = total_claim - total_cert
+        db.session.expire(ua, ["lines"])
+        _save_lines(ua, lines_data)
 
         if ua.workflow_status == "Reback":
             ua.correction_sent_at = None
@@ -1047,6 +723,7 @@ def submit_ua(ua_id, submitted_by=None):
             return res("Already submitted", [], 400)
         if not ua.lines:
             return res("No lines found", [], 400)
+        _refresh_before_booking(ua)
 
         if ua.workflow_status == "Reback":
             ua.current_level = 0
@@ -1130,6 +807,7 @@ def approve_ua(ua_id, approved_by=None, comments=None):
             ua.locked            = True
             ua.approved_by       = approved_by
             ua.final_approved_at = datetime.utcnow()
+            _refresh_before_booking(ua)
 
             from app.modules.finance.accounting import post_or_error
             err = post_or_error("uncertified_statement", ua.id, approved_by)
@@ -1297,41 +975,7 @@ def get_ua_my_approval_status(ua_id, user_id):
 
 def get_ua_by_uuid(ua_uuid):
     try:
-        ua = UncertainAllocationMaster.query.filter_by(ua_uuid=ua_uuid).first()
-        if not ua:
-            return res("Uncertain allocation not found", [], 404)
-
-        data = {
-            "id":              ua.id,
-            "uaNo":            ua.ua_no,
-            "uaDate":          _fmt_date(ua.ua_date),
-            "uaUuid":          ua.ua_uuid,
-            "projectCode":     ua.project_code,
-            "remarks":         ua.remarks,
-            "totalClaim":      float(ua.total_claim      or 0),
-            "totalCertified":  float(ua.total_certified  or 0),
-            "totalDifference": float(ua.total_difference or 0),
-            "workflowStatus":  ua.workflow_status,
-            "createdBy":       ua.creator.username  if ua.creator  else None,
-            "createdAt":       _fmt_date(ua.created_at),
-            "submittedBy":     ua.submitter.username if ua.submitter else None,
-            "submittedAt":     _fmt_date(ua.submitted_at),
-            "approvedBy":      ua.approver.username  if ua.approver  else None,
-            "finalApprovedAt": _fmt_date(ua.final_approved_at),
-            "lines":           [_line_payload(ln, _cc) for _cc in [_ClaimCertified()] for ln in ua.lines],
-        }
-        from .hold_certification import certified_bills_for
-        data["certifiedBillsFromHolds"] = certified_bills_for(ua.id)
-        # totals follow the (live) line values
-        data["totalClaim"] = round(sum(l["claimAmount"] for l in data["lines"]), 2)
-        data["totalCertified"] = round(sum(l["certifiedAmount"] for l in data["lines"]), 2)
-        data["totalDifference"] = round(data["totalClaim"] - data["totalCertified"], 2)
-
-        return res("Uncertain allocation details fetched", data, 200)
-
-    except ValueError as e:
-        db.session.rollback()
-        return res(str(e), [], 400)
+        return _details_answer(UncertainAllocationMaster.query.filter_by(ua_uuid=ua_uuid).first())
     except Exception as e:
         return res(str(e), [], 500)
 
@@ -1348,6 +992,7 @@ def delete_uncertain_allocation(ua_id):
         can_delete, msg = check_posted_before_delete("UncertainAllocationMaster", ua_id, ua)
         if not can_delete:
             return res(msg, [], 400)
+        UncertifiedHoldRelease.query.filter_by(ua_id=ua.id).delete()
         UncertainAllocationLine.query.filter_by(ua_id=ua.id).delete()
         db.session.delete(ua)
         db.session.commit()

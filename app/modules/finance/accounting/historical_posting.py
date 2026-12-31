@@ -15,6 +15,7 @@ from sqlalchemy import inspect as sa_inspect
 from app.extensions import db
 from app.models.accounting import AccountingLedger
 from .posting_engine import post_document, PostingError
+from .revenue_policy import revenue_at_certification
 
 logger = logging.getLogger(__name__)
 
@@ -338,7 +339,12 @@ def get_posting_status():
             # pending  = should be in the ledger but is not
             posted_count = approved_q.filter(Model.id.in_(posted_ids_q)).count()
             not_posted = approved_q.filter(~Model.id.in_(posted_ids_q))
-            if source_type in _NO_GL_SOURCE_TYPES():
+            if source_type == "sale_claim_bill" and revenue_at_certification():
+                # only a claim made from held work posts (it takes the hold off)
+                from app.models.uncertainAllocation import UncertifiedHoldRelease
+                pending_count = not_posted.filter(db.exists().where(db.and_(
+                    UncertifiedHoldRelease.bill_id == Model.id, UncertifiedHoldRelease.qty > 0))).count()
+            elif source_type in _NO_GL_SOURCE_TYPES():
                 pending_count = 0
             elif source_type == "journal_entry":
                 # single entry (Dr only) is booked by its payment, not by itself

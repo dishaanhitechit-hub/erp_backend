@@ -5,12 +5,13 @@ One row = one justification line. Rows are grouped into statements by
 UA Ref (any text the user picks; it is not saved), with UA Date and Remarks
 repeated on the rows of a statement.
 
-Each row names an Approved Certified Bill (ERP No like CRT001, or its Bill No)
-and points at one of that bill's lines (SL No / Item Code / Item Name, Item
+Each row names an Approved Claim Bill (ERP No like CLM001, or its Bill No; the
+ERP No of one of its certified bills works too, as in older files) and points at
+one of that claim's lines (SL No / Item Code / Item Name, Item
 Type for BOQ vs Non-BOQ). It fills the columns the form lets the user edit:
 the five justification quantities (can be negative, like the form) and Remarks.
-Every line of each certified bill named in a statement is saved — lines not in
-the file get 0 — exactly like picking that bill in the form.
+Every line of each claim named in a statement is saved — lines not in the file
+get 0 — exactly like picking that claim in the form.
 
 Saving goes through the normal `create_ua` with the payload the form posts.
 Statements are saved as Draft, each in its own transaction; a statement with
@@ -18,7 +19,7 @@ any bad row is not saved. Justifications that don't add up to the difference
 are a warning, as in the form.
 
 Endpoints (see routes.py):
-  GET  /project-mgmt/uncertain-allocation/bulk/reference?projectCode → certified bills
+  GET  /project-mgmt/uncertain-allocation/bulk/reference?projectCode → claim bills
   POST /project-mgmt/uncertain-allocation/bulk/validate              → dry run
   POST /project-mgmt/uncertain-allocation/bulk/import                → create Drafts
 """
@@ -38,7 +39,7 @@ from app.modules.project_mgmt.custom_billing.bulk_common import (
 )
 
 MODULE = "sale_claim_bill"          # same creator check as create_ua
-CERT = "sale_certified_bill"
+CLAIM = "sale_claim_bill"
 MAX_ROWS = 5000
 _TWO = Decimal("0.01")
 
@@ -56,40 +57,39 @@ def _q2(d):
     return d.quantize(_TWO, rounding=ROUND_HALF_UP)
 
 
-# ── certified bill + its lines (as the form loads them) ──────────
+# ── claim bill + its lines (as the form loads them) ──────────────
 
-def _find_cert_bill(project_code, typed):
-    """→ (bill | None, error | None, warning | None)."""
+def _find_claim(project_code, typed):
+    """→ (approved claim bill | None, error | None). Also takes the ERP No of one of its certified bills."""
     t = _s(typed).upper()
-    base = BillingMaster.query.filter(BillingMaster.project_code == project_code, BillingMaster.mode == CERT)
+    base = BillingMaster.query.filter(BillingMaster.project_code == project_code)
     b = base.filter(func.upper(func.trim(BillingMaster.erp_no)) == t).first()
-    warn = None
+    if b and b.claim_bill_id:
+        b = BillingMaster.query.get(b.claim_bill_id)
     if not b:
-        hits = base.filter(func.upper(func.trim(BillingMaster.billing_no)) == t) \
-                   .order_by(BillingMaster.id.desc()).all()
+        hits = base.filter(BillingMaster.mode == CLAIM, func.upper(func.trim(BillingMaster.billing_no)) == t).all()
         approved = [h for h in hits if h.workflow_status == "Approved"]
-        if len(approved) > 1:     # the form's dropdown also keeps only the latest per Bill No
-            warn = f"Bill No '{typed}' has {len(approved)} approved certified bills — using the latest, {approved[0].erp_no}"
+        if len(approved) > 1:
+            return None, (f"Bill No '{typed}' is on {len(approved)} claim bills "
+                          f"({', '.join(h.erp_no for h in approved)}) — use the ERP No")
         b = (approved or hits or [None])[0]
     if not b:
-        return None, f"Certified Bill '{typed}' is not in this project", None
+        return None, f"Claim Bill '{typed}' is not in this project"
     if b.workflow_status != "Approved":
-        return None, f"Certified Bill {b.erp_no} is {b.workflow_status} — only Approved bills can be used", None
-    return b, None, warn
+        return None, f"Claim Bill {b.erp_no} is {b.workflow_status} — only Approved bills can be used"
+    return b, None
 
 
 def _load_bill(project_code, typed, cache):
     k = _s(typed).upper()
     if k in cache:
         return cache[k]
-    from app.modules.project_mgmt.custom_billing.uncertain_allocation.service import (
-        get_certified_bill_items_for_ua,
-    )
-    b, err, warn = _find_cert_bill(project_code, typed)
+    from app.modules.project_mgmt.custom_billing.uncertain_allocation.service import get_claim_bill_items
+    b, err = _find_claim(project_code, typed)
     if err:
         out = (None, err)
     else:
-        body, code = get_certified_bill_items_for_ua(b.id)
+        body, code = get_claim_bill_items(b.id)
         if code != 200:
             out = (None, body.get("message"))
         else:
@@ -101,7 +101,7 @@ def _load_bill(project_code, typed, cache):
                 "itemName":        (it.get("itemName") or "").strip(),
                 "raw":             it,
             } for it in d.get("items") or []]
-            out = ({"id": b.id, "erpNo": b.erp_no, "billNo": b.billing_no, "warning": warn,
+            out = ({"id": b.id, "erpNo": b.erp_no, "billNo": b.billing_no,
                     "ogSaleOrderId": d.get("ogSaleOrderId"), "erpDocNumber": d.get("erpDocNumber") or "",
                     "orderTitle": d.get("orderTitle") or "", "orderNo": d.get("orderNo") or "",
                     "lines": lines}, None)
@@ -143,7 +143,7 @@ def _form_line(bill, ln, row=None):
 def _row_out(raw):
     r = {
         "rowNo":         raw.get("rowNo"),
-        "certifiedBill": _ref(raw.get("certifiedBill")),
+        "claimBill":     _ref(raw.get("claimBill")),
         "itemType":      _s(raw.get("itemType")),
         "slNo":          _ref(raw.get("slNo")),
         "itemCode":      _s(raw.get("itemCode")),
@@ -208,21 +208,19 @@ def _validate(rows_raw, project):
                 it["errorFields"].append(field)
 
             bill = None
-            if not it["certifiedBill"]:
-                ibad("certifiedBill", "Certified Bill is required")
+            if not it["claimBill"]:
+                ibad("claimBill", "Claim Bill is required")
             else:
-                bill, err = _load_bill(project.project_code, it["certifiedBill"], cache)
+                bill, err = _load_bill(project.project_code, it["claimBill"], cache)
                 if err:
-                    ibad("certifiedBill", err)
+                    ibad("claimBill", err)
                 else:
                     if all(b["id"] != bill["id"] for b in bills):
                         bills.append(bill)
-                        if bill["warning"]:
-                            d["warnings"].append(bill["warning"])
-                    it["certifiedBill"] = bill["erpNo"]
+                    it["claimBill"] = bill["erpNo"]
 
             if bill:
-                idx, err, field = match_line(raw, bill["lines"], "certified bill")
+                idx, err, field = match_line(raw, bill["lines"], "claim bill")
                 if err:
                     ibad(field, err)
                 elif (bill["id"], idx) in taken:
@@ -266,7 +264,7 @@ def _validate(rows_raw, project):
             "items":           items,
             "itemCount":       len(items),
             "lineCount":       all_lines,
-            "certifiedBills":  [b["erpNo"] for b in bills],
+            "claimBills":      [b["erpNo"] for b in bills],
             "totalClaim":      round(sum(float(ln["raw"].get("claimAmount") or 0) for b in bills for ln in b["lines"]), 2),
             "totalCertified":  round(sum(float(ln["raw"].get("certifiedAmount") or 0) for b in bills for ln in b["lines"]), 2),
             "_bills":          bills,
@@ -325,13 +323,15 @@ def _precheck(data, user_id, need_rows=True):
 
 def get_bulk_ua_reference(data, user_id):
     try:
+        from app.modules.project_mgmt.custom_billing.uncertain_allocation.service import _certified_claims
         project, _, err = _precheck(data, user_id, need_rows=False)
         if err:
             return err
         bills = (BillingMaster.query
-                 .filter_by(project_code=project.project_code, mode=CERT, workflow_status="Approved")
+                 .filter_by(project_code=project.project_code, mode=CLAIM, workflow_status="Approved")
+                 .filter(BillingMaster.id.in_(_certified_claims()))
                  .order_by(BillingMaster.id.desc()).all())
-        return res("Reference data fetched", {"certifiedBills": [
+        return res("Reference data fetched", {"claimBills": [
             {"erpNo": b.erp_no, "billNo": b.billing_no, "saleOrderNo": b.og_sale_order_erp_no,
              "date": fmt_date(b.billing_date)}
             for b in bills
@@ -390,7 +390,7 @@ def import_bulk_ua(data, user_id):
                 "id":             r.get("uaId"),
                 "uaNo":           r.get("uaNo"),
                 "uaDate":         d["uaDate"],
-                "certifiedBills": d["certifiedBills"],
+                "claimBills":     d["claimBills"],
                 "lineCount":      len(lines),
                 "totalDifference": d["totalDifference"],
                 "workflowStatus": "Draft",

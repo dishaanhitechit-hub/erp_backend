@@ -1214,10 +1214,17 @@ def _post_petty_cash_docket(source_id):
 # ---------------------------------------------------------------------------
 
 def _post_sale_claim_bill(source_id):
-    from .revenue_policy import REVENUE_RECOGNITION_EVENT
+    from .revenue_policy import REVENUE_RECOGNITION_EVENT, revenue_at_certification
+    from app.models.billingMaster import BillingMaster, BillingBoqItem
+    if revenue_at_certification():
+        # a claim is not revenue. One made from an uncertified statement takes its work off
+        # the hold: from here it waits for the client like any other claim.
+        bill = BillingMaster.query.get(source_id)
+        lines = _hold_release_lines(bill, "Held work claimed again") if bill else []
+        return ({"posting_date": bill.billing_date, "voucher_no": bill.erp_no, "project_code": bill.project_code,
+                 "remarks": bill.note}, lines) if lines else (None, [])
     if REVENUE_RECOGNITION_EVENT != "claim_bill":
         return None, []
-    from app.models.billingMaster import BillingMaster, BillingBoqItem
 
     bill = BillingMaster.query.get(source_id)
     if not bill:
@@ -1332,57 +1339,46 @@ def _certified_revenue_rows(bill):
     return [(cc, amt) for cc, amt in out.items() if amt > 0]
 
 
-_RELEASE_TABLE_READY = None
-
-
-def _release_table_ready():
-    """The release table comes with migration c5e1a9d3b7f2; until it runs,
-    no certified bill can carry released holds."""
-    global _RELEASE_TABLE_READY
-    if _RELEASE_TABLE_READY is None:
-        from sqlalchemy import inspect
-        from app.extensions import db
-        try:
-            _RELEASE_TABLE_READY = inspect(db.engine).has_table("uncertified_hold_release")
-        except Exception:
-            return False
-    return _RELEASE_TABLE_READY
-
-
 def _hold_releases_for_bill(bill):
     """
-    {hold cc: amount} released by this certified bill. Each release row is
-    scaled by the bill row's LIVE qty (so editing the bill keeps it in step):
-    scale = min(1, bill qty for the item ÷ released qty recorded for it).
+    {hold cc: amount} this bill takes off the held work. A row is never released for more
+    than the bill's own qty of that line (certified bills made the old way could be edited).
     """
-    if not _release_table_ready():
-        return {}
-    from app.models.uncertainAllocation import UncertifiedHoldRelease
+    from app.models.uncertainAllocation import UncertainAllocationLine, UncertifiedHoldRelease
     from app.models.billingMaster import BillingBoqItem
     from .revenue_policy import UA_HOLD_FIELDS
-    rels = UncertifiedHoldRelease.query.filter_by(certified_bill_id=bill.id).all()
+    rels = (UncertifiedHoldRelease.query.filter_by(bill_id=bill.id)
+            .join(UncertainAllocationLine, UncertainAllocationLine.id == UncertifiedHoldRelease.ua_line_id)
+            .with_entities(UncertifiedHoldRelease, UncertainAllocationLine.boq_sl_no)
+            .order_by(UncertifiedHoldRelease.id).all())
     if not rels:
         return {}
-    live = {}
-    for i in bill.items:
-        k = ("item", i.item_code)
-        live[k] = live.get(k, Decimal("0")) + _d(i.claim_qty)
-    for i in BillingBoqItem.query.filter_by(billing_id=bill.id).all():
-        k = ("boq_item", i.item_code)
-        live[k] = live.get(k, Decimal("0")) + _d(i.claim_qty)
-    recorded = {}
-    for r in rels:
-        k = (r.item_type or "item", r.item_code)
-        recorded[k] = recorded.get(k, Decimal("0")) + _d(r.qty)
+    left = {}
+    for typ, rows in (("item", bill.items), ("boq_item", BillingBoqItem.query.filter_by(billing_id=bill.id).all())):
+        for i in rows:
+            left[(typ, i.sl_no)] = left.get((typ, i.sl_no), Decimal("0")) + _d(i.claim_qty)
     out = {}
-    for r in rels:
-        k = (r.item_type or "item", r.item_code)
-        scale = min(Decimal("1"), live.get(k, Decimal("0")) / recorded[k]) if recorded[k] else Decimal("0")
-        amt = (_d(r.qty) * scale * _d(r.rate)).quantize(Decimal("0.01"))
+    for r, sl_no in rels:
+        k = (r.item_type or "item", sl_no)
+        qty = min(_d(r.qty), left.get(k, Decimal("0")))
+        left[k] = left.get(k, Decimal("0")) - qty
+        amt = (qty * _d(r.rate)).quantize(Decimal("0.01"))
         cc = UA_HOLD_FIELDS.get(r.hold_field)
         if cc and amt > 0:
             out[cc] = out.get(cc, Decimal("0")) + amt
     return out
+
+
+def _hold_release_lines(bill, why):
+    """Dr hold CCs / Cr UHLD: the held work on this bill is no longer on hold."""
+    from .revenue_policy import UNCERTIFIED_HELD_CC
+    released = _hold_releases_for_bill(bill)
+    if not released:
+        return []
+    return [_cc_line(cc, "Dr", amt, project_code=bill.project_code, narration=f"{why}: {bill.erp_no}")
+            for cc, amt in released.items()] + [
+        _cc_line(UNCERTIFIED_HELD_CC, "Cr", sum(released.values(), Decimal("0")), project_code=bill.project_code,
+                 narration=f"Uncertified hold released: {bill.erp_no}")]
 
 
 def _post_sale_certified_bill(source_id):
@@ -1409,23 +1405,10 @@ def _post_sale_certified_bill(source_id):
             narration=f"Revenue on certification: {bill.erp_no}",
         ))
 
-    # Raised from an uncertified statement: the held amounts were already
-    # revenue (Uncertified Sale). Release them so the revenue MOVES to
-    # certified sale instead of being booked twice:  Dr hold CC / Cr UHLD
-    released = _hold_releases_for_bill(bill)
-    if released:
-        from .revenue_policy import UNCERTIFIED_HELD_CC
-        rel_total = Decimal("0")
-        for cc, amt in released.items():
-            lines.append(_cc_line(
-                cc, "Dr", amt, project_code=bill.project_code,
-                narration=f"Hold certified (moves to certified sale): {bill.erp_no}",
-            ))
-            rel_total += amt
-        lines.append(_cc_line(
-            UNCERTIFIED_HELD_CC, "Cr", rel_total, project_code=bill.project_code,
-            narration=f"Uncertified hold released on certification: {bill.erp_no}",
-        ))
+    # Certified straight from an uncertified statement's holds (before 31-12-2026): the held
+    # amounts were already revenue (Uncertified Sale), so it MOVES to certified sale.
+    # Held work now comes back on a new claim, which releases the hold itself.
+    lines += _hold_release_lines(bill, "Hold certified (moves to certified sale)")
     header = {
         "posting_date": bill.billing_date,
         "voucher_no": bill.erp_no,
