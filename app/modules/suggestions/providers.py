@@ -8,7 +8,7 @@ per-row lookups.
 
 from datetime import date, timedelta
 
-from sqlalchemy import func, desc, or_
+from sqlalchemy import and_, func, desc, or_
 
 from app.extensions import db
 from app.models.item import Item
@@ -565,6 +565,8 @@ def item_sale(params, access):
     proj = project_condition(M.project_code, access, P_SALE_ORDER, params)
     exclude = M.id != params.exclude_id if params.exclude_id else None
     debtor = M.debtor_id == params.vendor_id if (params.vendor_only and params.vendor_id) else None
+
+    match = and_(match, L.removed_by_amendment_id.is_(None))
 
     rows = apply(
         db.session.query(M.id, M.erp_no, M.order_no, M.og_sale_order_date, M.project_code, Vendor.ledger_name,

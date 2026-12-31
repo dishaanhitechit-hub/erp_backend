@@ -62,12 +62,16 @@ class OgSaleOrderMaster(db.Model):
     debtor    = db.relationship("Vendor", foreign_keys=[debtor_id], lazy=True)
     items     = db.relationship(
         "OgSaleOrderItem",
+        primaryjoin="and_(OgSaleOrderMaster.id == OgSaleOrderItem.og_sale_order_id, "
+                    "OgSaleOrderItem.removed_by_amendment_id.is_(None))",
         backref="og_sale_order",
         cascade="all,delete-orphan",
         order_by="OgSaleOrderItem.sl_no",
     )
     boq_items = db.relationship(
         "OgSaleOrderBoqItem",
+        primaryjoin="and_(OgSaleOrderMaster.id == OgSaleOrderBoqItem.og_sale_order_id, "
+                    "OgSaleOrderBoqItem.removed_by_amendment_id.is_(None))",
         backref="og_sale_order",
         cascade="all,delete-orphan",
         order_by="OgSaleOrderBoqItem.sl_no",
@@ -92,7 +96,8 @@ class OgSaleOrderItem(db.Model):
         nullable=False
     )
 
-    sl_no            = db.Column(db.Integer,      nullable=False)
+    sl_no            = db.Column(db.Integer,      nullable=False)   # inside this table; bills match by it
+    position         = db.Column(db.Numeric(20, 10), nullable=True) # place among all lines, see order_serials()
     item_code        = db.Column(db.String(50),   nullable=True)
     item_name        = db.Column(db.String(2000), nullable=True)
     item_description = db.Column(db.Text,         nullable=True)
@@ -113,6 +118,12 @@ class OgSaleOrderItem(db.Model):
         nullable=True, index=True,
     )
     amendment = db.relationship("OgSaleOrderAmendment", foreign_keys=[amendment_id])
+    # deleted by an approved amendment: kept with qty and amount 0, and left out of the order's
+    # items / boq_items. place_taken: another item was put in its place and has its number
+    removed_by_amendment_id = db.Column(
+        db.Integer, db.ForeignKey("og_sale_order_amendment.id", ondelete="SET NULL"), nullable=True)
+    removed_by  = db.relationship("OgSaleOrderAmendment", foreign_keys=[removed_by_amendment_id])
+    place_taken = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -130,7 +141,8 @@ class OgSaleOrderBoqItem(db.Model):
         nullable=False
     )
 
-    sl_no            = db.Column(db.Integer,      nullable=False)
+    sl_no            = db.Column(db.Integer,      nullable=False)   # inside this table; bills match by it
+    position         = db.Column(db.Numeric(20, 10), nullable=True) # place among all lines, see order_serials()
     item_code        = db.Column(db.String(50),   nullable=True)
     item_name        = db.Column(db.String(2000), nullable=True)
     item_description = db.Column(db.Text,         nullable=True)
@@ -151,6 +163,12 @@ class OgSaleOrderBoqItem(db.Model):
         nullable=True, index=True,
     )
     amendment = db.relationship("OgSaleOrderAmendment", foreign_keys=[amendment_id])
+    # deleted by an approved amendment: kept with qty and amount 0, and left out of the order's
+    # items / boq_items. place_taken: another item was put in its place and has its number
+    removed_by_amendment_id = db.Column(
+        db.Integer, db.ForeignKey("og_sale_order_amendment.id", ondelete="SET NULL"), nullable=True)
+    removed_by  = db.relationship("OgSaleOrderAmendment", foreign_keys=[removed_by_amendment_id])
+    place_taken = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -230,8 +248,8 @@ class OgSaleOrderAmendmentItem(db.Model):
     """A proposed line of an amendment (BOQ or Non-BOQ).
 
     change_sl_no empty: a new item, copied into the order on approval.
-    change_sl_no set:   new qty / rate for that line of the order; order_qty, rate and the
-                        amounts are the line's new figures, old_* what it had before.
+    change_sl_no set:   new qty / rate / item details for that line of the order; this row holds
+                        the line's new values, old_* what it had before.
     """
 
     __tablename__ = "og_sale_order_amendment_items"
@@ -258,6 +276,11 @@ class OgSaleOrderAmendmentItem(db.Model):
     old_rate       = db.Column(db.Numeric(17, 4), nullable=True)
     old_amount     = db.Column(db.Numeric(14, 2), nullable=True)
     old_gst_amount = db.Column(db.Numeric(14, 2), nullable=True)
+    old_details    = db.Column(db.JSON, nullable=True)     # code, name, description, unit, GST %
+    remove_line    = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())  # delete change_sl_no
+    # a new item goes right under this order line, or in its place when that line is deleted (empty = at the end)
+    place_type     = db.Column(db.String(10), nullable=True)
+    place_sl_no    = db.Column(db.Integer, nullable=True)
     # the order line it became / changed (set on final approval)
     so_item_id     = db.Column(db.Integer, nullable=True)
     so_item_sl_no  = db.Column(db.Integer, nullable=True)

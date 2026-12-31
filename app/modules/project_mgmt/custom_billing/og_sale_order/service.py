@@ -86,6 +86,44 @@ def _amendment_id(row, allowed):
     return aid if aid and aid in allowed else None
 
 
+def lines_in_sequence(og_so):
+    """[(kind, line)] of the whole order in the sequence they were entered, BOQ and Non-BOQ together,
+    with the ones an amendment deleted. Lines saved without a position come first: Non-BOQ, then
+    BOQ, then the ones added by amendments."""
+    rows = [(kind, r) for kind, lines in (("non-boq", og_so.items), ("boq", og_so.boq_items)) for r in lines]
+    rows += removed_lines(og_so)
+    rows.sort(key=lambda x: (x[1].position is not None, x[1].position or 0,
+                             (x[1].amendment_id or 0) if x[1].position is None else 0, x[0] == "boq", x[1].sl_no))
+    return rows
+
+
+def removed_lines(og_so):
+    """[(kind, line)] deleted by amendments."""
+    return [(kind, r) for kind, model in (("non-boq", OgSaleOrderItem), ("boq", OgSaleOrderBoqItem))
+            for r in model.query.filter(model.og_sale_order_id == og_so.id,
+                                        model.removed_by_amendment_id.isnot(None))]
+
+
+def order_serials(og_so):
+    """{('non-boq'|'boq', sl_no): 1, 2, 3 …} — the line's place in the whole order. A deleted line keeps
+    its number, unless another item was put in its place: then that one has it."""
+    out, n = {}, 0
+    for kind, r in lines_in_sequence(og_so):
+        if r.removed_by_amendment_id and r.place_taken:
+            out[(kind, r.sl_no)] = n + 1
+            continue
+        n += 1
+        out[(kind, r.sl_no)] = n
+    return out
+
+
+def _position(row):
+    try:
+        return int(row.get("position") or 0) or None
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_rows(raw_rows, og_sale_order_id, model_class, allowed_amendment_ids=()):
     """
     Build ORM rows from raw frontend dicts.
@@ -109,6 +147,7 @@ def _build_rows(raw_rows, og_sale_order_id, model_class, allowed_amendment_ids=(
         rows.append(model_class(
             og_sale_order_id = og_sale_order_id,
             sl_no            = row.get("slNo") or idx,
+            position         = _position(row),
             item_code        = str(row.get("itemCode") or "").strip() or None,
             item_name        = row.get("itemName"),
             item_description = row.get("itemDescription"),
@@ -159,14 +198,29 @@ def _serialize_rows(rows):
 
 
 def _order_lines(og_so):
-    """(items, boq items) as dicts; changedBy = amendments that changed the line's qty / rate."""
+    """(items, boq items) as dicts; serial = place in the whole order,
+    changedBy = amendments that changed the line."""
     from .amendment import change_tags
     items, boq = _serialize_rows(og_so.items), _serialize_rows(og_so.boq_items)
-    changed = change_tags(og_so)
+    changed, serials = change_tags(og_so), order_serials(og_so)
     for kind, rows in (("non-boq", items), ("boq", boq)):
         for r in rows:
             r["changedBy"] = changed.get((kind, r["slNo"]), [])
+            r["serial"] = serials[(kind, r["slNo"])]
     return items, boq
+
+
+def _removed_payload(og_so):
+    """Lines deleted by amendments, to show crossed out at their number."""
+    rows = [(k, r) for k, r in removed_lines(og_so) if not r.place_taken]
+    if not rows:
+        return []
+    serials = order_serials(og_so)
+    return sorted(({
+        "type": k, "slNo": r.sl_no, "serial": serials[(k, r.sl_no)], "itemCode": r.item_code,
+        "itemName": r.item_name, "itemDescription": r.item_description, "unit": r.unit,
+        "removedBy": f"AMD-{r.removed_by.amendment_seq}",
+    } for k, r in rows), key=lambda x: x["serial"])
 
 
 def _build_detail_payload(og_so):
@@ -203,6 +257,7 @@ def _build_detail_payload(og_so):
         "rejectedAt":       _fmt_date(og_so.rejected_at),
         "items":            items,
         "boqItems":         boq_items,
+        "removedLines":     _removed_payload(og_so),
         "amendments": [
             {"id": a.id, "label": f"AMD-{a.amendment_seq}", "amendmentNo": a.amendment_no,
              "workflowStatus": a.workflow_status, "totalAmount": float(a.total_amount or 0),
