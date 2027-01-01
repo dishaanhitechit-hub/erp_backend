@@ -58,7 +58,7 @@ def payments_on_bills(bill_ids, exclude_id=None):
     was paid against a proforma of the same BRR."""
     ids = {int(i) for i in bill_ids if i}
     paid, inprog = _own_payments(ids, exclude_id)
-    proforma_of = _proformas_behind(ids)            # {tax bill: [proforma bills]}
+    proforma_of = proformas_behind(ids)            # {tax bill: [proforma bills]}
     if proforma_of:
         p_paid, p_prog = _own_payments({p for ps in proforma_of.values() for p in ps}, exclude_id)
         for bill_id, ps in proforma_of.items():
@@ -80,7 +80,7 @@ def _bills_by_brr(brr_ids):
     return out
 
 
-def _proformas_behind(ids):
+def proformas_behind(ids):
     if not ids:
         return {}
     brr_ids = {b for (b,) in db.session.query(PurchaseBillMaster.brr_id)
@@ -102,43 +102,51 @@ def replaced_proformas(bills):
 
 def _own_payments(ids, exclude_id=None):
     """({bill id: approved}, {bill id: in progress}) from the bill's own payment rows."""
+    paid, inprog = {}, {}
+    for bill_id, _, status, amount in payment_parts(ids, exclude_id):
+        box = paid if status == "Approved" else inprog
+        box[bill_id] = box.get(bill_id, 0.0) + amount
+    return ({k: round(v, 2) for k, v in paid.items()}, {k: round(v, 2) for k, v in inprog.items()})
+
+
+def payment_parts(ids, exclude_id=None):
+    """[(bill id, payment id, status, amount)]: what each live payment pays on each of these bills (basic and
+    GST rows apart)."""
+    ids = {int(i) for i in ids if i}
     if not ids:
-        return {}, {}
+        return []
     M, I, G = BillPaymentReceiptMaster, BillPaymentReceiptItem, BillPaymentReceiptGst
     live = [M.workflow_status.notin_(DEAD), func.coalesce(M.payment_type, "bill") != "advance"]
     if exclude_id:
         live.append(M.id != exclude_id)
-    paid, inprog = {}, {}
+    out = []
 
-    def add(bill_id, status, amount):
+    def add(bill_id, payment_id, status, amount):
         if bill_id in ids and amount:
-            box = paid if status == "Approved" else inprog
-            box[bill_id] = box.get(bill_id, 0.0) + float(amount)
+            out.append((bill_id, payment_id, status, float(amount)))
 
     # basic rows: by the bill each row belongs to
-    for bill_id, status, amount in (
-            db.session.query(PurchaseBillItem.purchase_bill_id, M.workflow_status, func.sum(I.current_amount))
-            .join(I, I.pb_item_id == PurchaseBillItem.id).join(M, M.id == I.receipt_id)
-            .filter(PurchaseBillItem.purchase_bill_id.in_(ids), *live)
-            .group_by(PurchaseBillItem.purchase_bill_id, M.workflow_status)):
-        add(bill_id, status, amount)
+    for row in (db.session.query(PurchaseBillItem.purchase_bill_id, M.id, M.workflow_status, func.sum(I.current_amount))
+                .join(I, I.pb_item_id == PurchaseBillItem.id).join(M, M.id == I.receipt_id)
+                .filter(PurchaseBillItem.purchase_bill_id.in_(ids), *live)
+                .group_by(PurchaseBillItem.purchase_bill_id, M.id, M.workflow_status)):
+        add(*row)
     # old rows that carry no bill row: they belong to the payment's own bill
-    for bill_id, status, amount in (
-            db.session.query(M.purchase_bill_id, M.workflow_status, func.sum(I.current_amount))
-            .join(I, I.receipt_id == M.id)
-            .filter(M.purchase_bill_id.in_(ids), I.pb_item_id.is_(None), I.je_line_id.is_(None), *live)
-            .group_by(M.purchase_bill_id, M.workflow_status)):
-        add(bill_id, status, amount)
+    for row in (db.session.query(M.purchase_bill_id, M.id, M.workflow_status, func.sum(I.current_amount))
+                .join(I, I.receipt_id == M.id)
+                .filter(M.purchase_bill_id.in_(ids), I.pb_item_id.is_(None), I.je_line_id.is_(None), *live)
+                .group_by(M.purchase_bill_id, M.id, M.workflow_status)):
+        add(*row)
     # GST rows: "<bill id>:IGST" on a multi-bill payment, plain "IGST" on a single one
     prefixed = db.or_(*[G.gst_type.like(f"{i}:%") for i in ids])
-    for gst_type, own_bill, status, amount in (
-            db.session.query(G.gst_type, M.purchase_bill_id, M.workflow_status, G.current_amount)
+    for gst_type, own_bill, payment_id, status, amount in (
+            db.session.query(G.gst_type, M.purchase_bill_id, M.id, M.workflow_status, G.current_amount)
             .join(M, M.id == G.receipt_id)
             .filter(G.is_selected.is_(True), *live,
                     db.or_(db.and_(M.purchase_bill_id.in_(ids), ~G.gst_type.contains(":")), prefixed))):
         head = (gst_type or "").split(":", 1)[0] if ":" in (gst_type or "") else None
-        add(int(head) if head and head.isdigit() else own_bill, status, amount)
-    return ({k: round(v, 2) for k, v in paid.items()}, {k: round(v, 2) for k, v in inprog.items()})
+        add(int(head) if head and head.isdigit() else own_bill, payment_id, status, amount)
+    return out
 
 
 def _is_proforma(mode):
@@ -201,7 +209,7 @@ def take_off_cuts(bill, item_rows, gst_rows):
     take(item_rows + gst_rows, left)
     take(item_rows + gst_rows, journals_on_bills([bill]).get(bill.id, 0), "journalAmount")
 
-    pro = _proformas_behind({bill.id}).get(bill.id)
+    pro = proformas_behind({bill.id}).get(bill.id)
     if pro:
         paid, inprog = _own_payments(set(pro))
         take(item_rows + gst_rows, sum(paid.values()) + sum(inprog.values()), "paidAmount")

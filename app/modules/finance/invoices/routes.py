@@ -2,7 +2,7 @@
 from flask import Blueprint, request
 
 from app.middleware.auth_middleware import login_required
-from . import service
+from . import service, track
 
 invoices_bp = Blueprint("finance_invoices", __name__)
 
@@ -29,3 +29,15 @@ def api_invoice():
 @login_required
 def api_reasons():
     return service.reason_list(request.args.to_dict())
+
+
+@invoices_bp.route("/track", methods=["GET"])
+@login_required
+def api_track():
+    return track.track(request.args.to_dict())
+
+
+@invoices_bp.route("/reconcile", methods=["GET"])
+@login_required
+def api_reconcile():
+    return track.reconcile(request.args.to_dict())

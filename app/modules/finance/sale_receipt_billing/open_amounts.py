@@ -55,7 +55,7 @@ def received_on(project_code):
     return done, waiting
 
 
-def _certified_of(bills):
+def certified_of(bills):
     """{sale bill id: {certified bill ids behind it}}"""
     out = {b.id: ({b.certified_bill_id} if b.certified_bill_id else set()) for b in bills}
     if out:
@@ -78,7 +78,7 @@ def open_invoices(project_code, exclude_id=None):
     ids = [b.id for b in bills]
     notes = {k: v["total"] for k, v in notes_on("sale", ids).items()}
     journals = journal_cuts("sale", ids)
-    certs = _certified_of(bills)
+    certs = certified_of(bills)
     received = {b.id: got.get(b.sale_bill_no, ZERO) for b in bills}
 
     def due(b):

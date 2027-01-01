@@ -58,9 +58,20 @@ def journal_cuts(kind, bill_ids, exclude_id=None):
 
 def journal_split(kind, bill_ids, exclude_id=None):
     """journal_cuts in two: ({invoice id: approved}, {invoice id: not approved yet})."""
+    done, waiting = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    for bill_id, _, status, net in journal_nets(kind, bill_ids, exclude_id):
+        if status == "Approved":
+            done[bill_id] += net
+        elif net > 0:
+            waiting[bill_id] += net
+    return dict(done), dict(waiting)
+
+
+def journal_nets(kind, bill_ids, exclude_id=None):
+    """[(invoice id, journal id, status, amount it takes off the invoice)]"""
     ids = {int(i) for i in bill_ids if i}
     if not ids:
-        return {}, {}
+        return []
     q = _linked(kind, ids, exclude_id, func.sum(_sign(kind)))
     if kind == "purchase":
         q = (q.join(PurchaseBillMaster, PurchaseBillMaster.id == JournalEntryMaster.ref_bill_id)
@@ -69,14 +80,8 @@ def journal_split(kind, bill_ids, exclude_id=None):
         q = (q.join(SaleBillMaster, SaleBillMaster.id == JournalEntryMaster.ref_bill_id)
              .join(OgSaleOrderMaster, OgSaleOrderMaster.id == SaleBillMaster.sale_order_id)
              .filter(JournalEntryLine.vendor_id == OgSaleOrderMaster.debtor_id))
-    done, waiting = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
-    for bill_id, _, status, net in q.group_by(JournalEntryMaster.ref_bill_id, JournalEntryMaster.id,
-                                              JournalEntryMaster.workflow_status):
-        if status == "Approved":
-            done[bill_id] += d2(net)
-        elif d2(net) > 0:
-            waiting[bill_id] += d2(net)
-    return dict(done), dict(waiting)
+    return [(b, j, s, d2(net)) for b, j, s, net in q.group_by(
+        JournalEntryMaster.ref_bill_id, JournalEntryMaster.id, JournalEntryMaster.workflow_status)]
 
 
 def journal_effect(kind, je, party_id):
