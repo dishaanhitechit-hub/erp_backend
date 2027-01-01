@@ -2,10 +2,12 @@ from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime
 
+from app.utils.pagination import MAX_LIMIT, get_page_params
 from app.response import res
 from app.utils.date_utils import parse_date
 from app.modules.resources.stock.service import (
     get_stock_list,
+    get_stock_item_movements,
     get_stock_item_detail,
     get_stock_ledger_summary,
     get_stock_batches,
@@ -92,6 +94,30 @@ def stock_item_detail():
         gin_page=gin_page,
         entries_limit=entries_limit,
     )
+
+
+# ══════════════════════════════════════════════════════════════════
+# GET /resource/stock/item-movements
+# ?project_code & item_code [& is_asset & from_date & to_date & page & limit]
+# Receipts and issues of one item in one list, newest first, page by page
+# ══════════════════════════════════════════════════════════════════
+
+@stock_bp.route("/item-movements", methods=["GET"])
+@jwt_required()
+def stock_item_movements():
+    project_code = request.args.get("project_code", "").strip()
+    item_code = request.args.get("item_code", "").strip()
+    if not project_code or not item_code:
+        return res("project_code and item_code are required", [], 400)
+    try:
+        from_date = parse_date(request.args.get("from_date", "").strip() or None, "from_date")
+        to_date = parse_date(request.args.get("to_date", "").strip() or None, "to_date")
+    except ValueError as e:
+        return res(str(e), [], 400)
+    page, limit = get_page_params(default_limit=50) or (1, 50)
+    return get_stock_item_movements(
+        project_code, item_code, request.args.get("is_asset", "false").strip().lower() == "true",
+        from_date, to_date, page, limit or MAX_LIMIT)
 
 
 # ══════════════════════════════════════════════════════════════════
