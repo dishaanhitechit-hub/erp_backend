@@ -119,6 +119,11 @@ class CCCode(db.Model):
 
     gst_account_type = db.Column(db.String(20), nullable=True)
 
+    # Offered first when a journal adjusts an invoice: 'sales' (TDS on sale, retention, client
+    # deduction …) | 'purchase' (TDS on service, payment hold …) | 'both' | 'none'.
+    # NULL = as its sub group / group says (master/journal_adjust.py)
+    adjust_with = db.Column(db.String(10), nullable=True)
+
     # =====================================
     # SYSTEM-ONLY FLAG
     # True → auto-posted by the engine only (hidden from manual entry dropdowns)

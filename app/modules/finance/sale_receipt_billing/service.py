@@ -257,7 +257,7 @@ def get_available_invoices(params):
                        .filter(OgSaleOrderMaster.id.in_({b.sale_order_id for b in bills if b.sale_order_id}))}
 
         result = []
-        for bill, received, credit_note, balance in rows:
+        for bill, received, credit_note, journals, balance in rows:
             booked = Decimal(str(bill.total_invoice_amount or 0))
 
             # Fully received — skip
@@ -294,6 +294,7 @@ def get_available_invoices(params):
                 "bookedAmount":     float(booked),
                 "receivedAmount":   float(received),
                 "creditNoteAmount": float(credit_note),
+                "journalAmount":    float(journals),
                 "balanceAmount":    float(balance),
                 "totalInvoiceAmount": float(bill.total_invoice_amount or 0),
                 "receiptStatus":    receipt_status,
@@ -485,6 +486,8 @@ def _add_srb(parent, sale_bill, data, user_id):
     round_off = Decimal(str(data.get("roundOff")  or 0))
     total     = basic_total + gst_total - discount + round_off
 
+    # locked: a credit note, journal or other receipt can't take the same balance meanwhile
+    SaleBillMaster.query.filter_by(id=sale_bill.id).with_for_update().first()
     problem = save_problem(parent, project_code, invoice_no, basic_total + gst_total, total)
     if problem:
         raise ValueError(problem)

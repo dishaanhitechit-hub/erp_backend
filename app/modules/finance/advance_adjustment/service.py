@@ -284,9 +284,10 @@ def bill_payment_totals(bill_ids):
     return payments_on_bills(bill_ids)
 
 
-def _bill_debit_notes(bills):
-    from app.modules.finance.bill_payment.open_amounts import debit_notes_on_bills
-    return debit_notes_on_bills(bills)
+def _bill_cuts(bills):
+    """{bill id: debit notes + journals made on it}."""
+    from app.modules.finance.bill_payment.open_amounts import cuts_on_bills
+    return cuts_on_bills(bills)
 
 
 def _order_no(bill):
@@ -325,8 +326,8 @@ def purchase_bill_rows(bill, exclude_id=None):
             "bookedAmount": round(booked, 2), "paidAmount": round(paid, 2), "adjustedAmount": round(adj, 2),
             "balanceAmount": round(max(booked - paid - adj, 0), 2), "amount": 0.0,
         })
-    from app.modules.finance.bill_payment.open_amounts import take_off_debit_notes
-    take_off_debit_notes(bill, [r for r in rows if r["lineType"] == "item"], [r for r in rows if r["lineType"] == "gst"])
+    from app.modules.finance.bill_payment.open_amounts import take_off_cuts
+    take_off_cuts(bill, [r for r in rows if r["lineType"] == "item"], [r for r in rows if r["lineType"] == "gst"])
     return rows
 
 
@@ -363,8 +364,9 @@ def fill_rows(rows, amount):
 
 
 def _journal_vendor_bill(je_id, vendor_id):
+    from app.modules.finance.invoices.journal_link import paid_through_invoice
     return _D(db.session.query(func.coalesce(func.sum(JournalEntryLine.credit_amount), 0)).filter(
-        JournalEntryLine.journal_id == je_id, JournalEntryLine.dr_cr == "Cr",
+        JournalEntryLine.journal_id == je_id, JournalEntryLine.dr_cr == "Cr", ~paid_through_invoice(),
         JournalEntryLine.vendor_id == vendor_id).scalar())
 
 
@@ -395,7 +397,7 @@ def bill_caps(pr, link_type, bill=None, je=None, exclude_id=None):
             if adj and adj.purchase_bill_id == bill.id and adj.workflow_status == _ACTIVE:
                 adjusted -= float(adj.amount or 0)
         open_bal = _D(max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0)
-                          - inprog.get(bill.id, 0) - adjusted - _bill_debit_notes([bill]).get(bill.id, 0), 0))
+                          - inprog.get(bill.id, 0) - adjusted - _bill_cuts([bill]).get(bill.id, 0), 0))
         room = _requested_left_brr(bill.brr_id, exclude_id) if bill.brr_id else None
         return rows, open_bal, room
     rows = journal_rows(je, exclude_id, pr.vendor_id)
@@ -662,7 +664,7 @@ def get_adjustable_bills(data, user_id=None):
             ids = [b.id for b in bills]
             paid, inprog = bill_payment_totals(ids)
             adj = adjusted_by_bill(ids)
-            notes = _bill_debit_notes(bills)
+            notes = _bill_cuts(bills)
             for b in bills:
                 booked = float(b.total_invoice_amount or 0) - notes.get(b.id, 0)
                 bal = max(booked - paid.get(b.id, 0) - inprog.get(b.id, 0) - adj.get(b.id, 0), 0)
@@ -717,7 +719,7 @@ def get_bill_advances(data, user_id=None):
             paid, inprog = bill_payment_totals([bill.id])
             open_bal = max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0) - inprog.get(bill.id, 0)
                            - adjusted_by_bill([bill.id]).get(bill.id, 0)
-                           - _bill_debit_notes([bill]).get(bill.id, 0), 0)
+                           - _bill_cuts([bill]).get(bill.id, 0), 0)
             adjusted_here = adjusted_by_bill([bill.id]).get(bill.id, 0)
             adj_q = AdvanceAdjustmentMaster.query.filter_by(purchase_bill_id=bill.id)
             approved = bill.workflow_status == "Approved"

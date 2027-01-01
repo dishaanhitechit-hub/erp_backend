@@ -13,7 +13,6 @@ from app.modules.finance.journal_entry.service import (
     get_journal_entry_history,
     get_journal_entry_my_approval_status,
     get_approved_dockets,
-    get_ref_bills,
 )
 
 journal_entry_bp = Blueprint("journal_entry", __name__)
@@ -115,12 +114,6 @@ def api_approved_dockets():
 
 
 # ── 15. REF BILLS (unified list for adjustment mode) ──────────────
-@journal_entry_bp.route("/ref-bills", methods=["GET"])
-@login_required
-def api_ref_bills():
-    return get_ref_bills(request.args.to_dict())
-
-
 # ── 16. BULK UPLOAD (Excel / CSV) ─────────────────────────────────
 from app.modules.finance.journal_entry.bulk_import import (  # noqa: E402
     validate_bulk_journal,

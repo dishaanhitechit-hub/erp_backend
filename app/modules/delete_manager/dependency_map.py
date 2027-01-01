@@ -383,6 +383,8 @@ DEPENDENCY_MAP = {
         "model_class":  PurchaseBillMaster,
         "doc_no_field": "purchase_bill_no",
         "project_field": "project_code",
+        # also payments over several bills, debit notes and journals made on the invoice
+        "special_checks": ["purchase_invoice_used"],
         "children": [
             {
                 "child_model":  BillPaymentReceiptMaster,
@@ -432,15 +434,9 @@ DEPENDENCY_MAP = {
         "model_class":  SaleBillMaster,
         "doc_no_field": "sale_bill_no",
         "project_field": "project_code",
-        "children": [
-            {
-                "child_model":  SaleReceiptBillingMaster,
-                "fk_column":    "certified_bill_id",    # SRB links via certified_bill_id
-                "doc_no_field": "srb_no",
-                "module_code":  "SALE_RECEIPT_BILLING",
-                "label":        "Sale Receipt Billing",
-            },
-        ],
+        "children": [],
+        # receipts (linked by invoice no), credit notes and journals made on the invoice
+        "special_checks": ["sale_invoice_used"],
     },
 
     "SALE_RECEIPT": {
@@ -524,6 +520,8 @@ DEPENDENCY_MAP = {
                 "label":        "Advance Adjustment",
             },
         ],
+        # a hold given back on an invoice and already paid, or held here and given back later
+        "special_checks": ["journal_on_invoice"],
         # Bulk-docket journals (JB…) are built FROM approved petty-cash journal
         # vouchers, which get linked_journal_id = this journal ("already used").
         # Deleting the journal releases them back to the picker — they are its

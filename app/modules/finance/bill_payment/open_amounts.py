@@ -3,11 +3,12 @@ What is still payable on a purchase bill / journal — one rule for every screen
 (payment picker, payment rows, advance adjustment, payment history).
 
 Purchase bill
-    open = invoice total − paid − in progress − advance adjusted − debit notes
+    open = invoice total − paid − in progress − advance adjusted − debit notes − journals
   * paid / in progress come from the bill's OWN rows, so one payment covering
     several bills is counted on each of them, not only on the first.
   * a Cancelled or Rejected payment holds nothing.
-  * an Approved debit note made on the bill's BRR lowers what is payable.
+  * a debit note, or a journal made on the bill (TDS, hold …), lowers what is payable
+    from the day it is saved (finance/invoices): two documents can't use the same amount.
   * money already paid against a PROFORMA of the same BRR counts on the vendor's
     tax bill (the ledger has it as a debit on the vendor), so it is not asked twice.
 
@@ -144,40 +145,34 @@ def _is_proforma(mode):
     return "proforma" in (mode or "").lower()
 
 
-def _notes_by_bill(bills):
-    """{bill id: [approved debit notes]} — a note is made on the BRR; when a BRR
-    has more than one approved bill the note is taken off the first tax bill."""
-    from app.models.debitNote import DebitNoteMaster
-    brr_ids = {b.brr_id for b in bills if b.brr_id}
-    if not brr_ids:
-        return {}
-    owner = {brr: tax[0] for brr, (tax, _) in _bills_by_brr(brr_ids).items() if tax}
-    vendor_of = {b.id: b.vendor_id for b in bills}
-    out = {}
-    for dn in DebitNoteMaster.query.filter(DebitNoteMaster.brr_id.in_(brr_ids),
-                                           DebitNoteMaster.workflow_status == "Approved"):
-        bid = owner.get(dn.brr_id)
-        if bid in vendor_of and dn.vendor_id == vendor_of[bid]:
-            out.setdefault(bid, []).append(dn)
-    return out
-
-
 def debit_notes_on_bills(bills):
-    """{bill id: approved debit note total}."""
-    return {bid: float(sum((d2(n.total_amount) for n in notes), ZERO))
-            for bid, notes in _notes_by_bill(bills).items()}
+    """{bill id: debit note total}."""
+    from app.modules.finance.invoices.balance import notes_on
+    return {i: float(n["total"]) for i, n in notes_on("purchase", [b.id for b in bills]).items()}
 
 
-def take_off_debit_notes(bill, item_rows, gst_rows):
+def journals_on_bills(bills):
+    """{bill id: amount journals made on the bill take off it}."""
+    from app.modules.finance.invoices.journal_link import journal_cuts
+    return {i: float(v) for i, v in journal_cuts("purchase", [b.id for b in bills]).items()}
+
+
+def cuts_on_bills(bills):
+    """{bill id: debit notes + journals}."""
+    notes, journals = debit_notes_on_bills(bills), journals_on_bills(bills)
+    return {i: round(notes.get(i, 0.0) + journals.get(i, 0.0), 2) for i in {*notes, *journals}}
+
+
+def take_off_cuts(bill, item_rows, gst_rows):
     """
-    Lower `balanceAmount` of a bill's rows by its approved debit notes and show
-    it as `debitNoteAmount`: first the rows of the same CC / GST type, any
-    amount left over on the remaining rows. Money paid against a proforma of the
-    same BRR is taken off the same way and shown in `paidAmount`.
+    Lower `balanceAmount` of a bill's rows by its debit notes (`debitNoteAmount`: first the rows of
+    the same CC / GST type, what is left over on the others) and journals (`journalAmount`).
+    Money paid against a proforma of the same BRR is taken off the same way and shown in `paidAmount`.
     """
+    from app.models.debitNote import DebitNoteMaster
     for r in item_rows + gst_rows:
         r.setdefault("debitNoteAmount", 0.0)
-    notes = _notes_by_bill([bill]).get(bill.id) or []
+        r.setdefault("journalAmount", 0.0)
 
     def take(rows, amount, field="debitNoteAmount"):
         amount = d2(amount)
@@ -191,7 +186,8 @@ def take_off_debit_notes(bill, item_rows, gst_rows):
         return amount
 
     left = ZERO
-    for n in notes:
+    for n in DebitNoteMaster.query.filter(DebitNoteMaster.purchase_bill_id == bill.id,
+                                          DebitNoteMaster.workflow_status.notin_(DEAD)):
         got = ZERO
         for i in n.items:
             left += take([r for r in item_rows if r.get("ccCode") == i.cc_code], i.basic_amount)
@@ -203,6 +199,7 @@ def take_off_debit_notes(bill, item_rows, gst_rows):
                 got += d2(g.gst_amount)
         left += max(d2(n.total_amount) - got, ZERO)
     take(item_rows + gst_rows, left)
+    take(item_rows + gst_rows, journals_on_bills([bill]).get(bill.id, 0), "journalAmount")
 
     pro = _proformas_behind({bill.id}).get(bill.id)
     if pro:
@@ -219,11 +216,14 @@ def is_single_entry(je):
 
 def journal_payable(je, vendor_id=None):
     """Amount a voucher payment can settle: the vendor's Cr lines (every vendor
-    when none is given); the whole voucher for single entry."""
+    when none is given); the whole voucher for single entry. A hold given back on an
+    invoice is paid through that invoice, not here."""
+    from app.modules.finance.invoices.journal_link import is_paid_through_invoice
     if is_single_entry(je):
         return d2(sum((d2(l.debit_amount) for l in je.lines), ZERO))
     return d2(sum((d2(l.credit_amount) for l in je.lines
-                   if l.dr_cr == "Cr" and l.vendor_id and (not vendor_id or l.vendor_id == int(vendor_id))), ZERO))
+                   if l.dr_cr == "Cr" and l.vendor_id and (not vendor_id or l.vendor_id == int(vendor_id))
+                   and not is_paid_through_invoice(je, l)), ZERO))
 
 
 def journal_shares(je, vendor_id=None):

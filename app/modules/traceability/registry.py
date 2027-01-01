@@ -346,7 +346,7 @@ EXT_HEADER_LINKS = [
     ("LOG_BOOK", "party_order_id", "PW_ORDER", "ORDER_LEVEL", "Machinery logged"),
     ("BATCHING", "pw_order_id", "PW_ORDER", "ORDER_LEVEL", "Concrete supplied"),
     ("ASSET_LOAN", "gin_id", "GIN", "HEADER", "Lent"),
-    ("DEBIT_NOTE", "brr_id", "BRR", "HEADER", "Debit note"),
+    ("DEBIT_NOTE", "purchase_bill_id", "PURCHASE_BILL", "HEADER", "Debit note"),
     ("PAYMENT_REQUEST", "brr_id", "BRR", "HEADER", "Payment requested"),
     ("PAYMENT_REQUEST", "journal_id", "JOURNAL_ENTRY", "HEADER", "Payment requested"),
     ("BILL_PAYMENT", "payment_request_id", "PAYMENT_REQUEST", "HEADER", "Paid"),

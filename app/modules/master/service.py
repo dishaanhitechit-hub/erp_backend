@@ -10,6 +10,7 @@ from flask import g
 from app.response import res
 from app.utils.pagination import paginate_query
 from app.models.vendor import Vendor, VendorProject
+from app.modules.master import journal_adjust
 from app.models.item import Item
 from app.models.asset import *
 from app.models.cc_code import *
@@ -709,6 +710,8 @@ def _cc_row(cc):
         "isNonLedger": cc.is_non_ledger,
         "isSystem": bool(cc.is_system),
         "gstAccountType": cc.gst_account_type,
+        "adjustWith": cc.adjust_with,                       # its own setting
+        "journalAdjust": journal_adjust.effective(cc),      # what applies, also from its group
         **_sub_group_fields(cc),
         **_pl_fields(cc),
         **_audit(cc),
@@ -750,6 +753,7 @@ def create_cc_code(data, createdBy=None):
         # head_under=head_under,
         is_non_ledger=is_non_ledger,
         gst_account_type=data.get("gstAccountType") or None,
+        adjust_with=journal_adjust.clean(data.get("adjustWith")),
         pl_linked=pl[0],
         pl_group_id=pl[1],
         pl_sub_group_id=pl[2],
@@ -994,6 +998,8 @@ def update_cc_code(ccId, data):
     cc.is_non_ledger = new_is_non_ledger
     if "gstAccountType" in data:
         cc.gst_account_type = data.get("gstAccountType") or None
+    if "adjustWith" in data:
+        cc.adjust_with = journal_adjust.clean(data.get("adjustWith"))
     cc.pl_linked, cc.pl_group_id, cc.pl_sub_group_id = pl
 
     try:
@@ -1052,6 +1058,7 @@ def create_group(data):
         group_name=data.get("groupName"),
         head_under=head_under,
         pl_section=pl_section,
+        adjust_with=journal_adjust.clean(data.get("adjustWith")),
         created_by=createdBy
     )
 
@@ -1066,6 +1073,7 @@ def create_group(data):
             "headUnder": group.head_under,
             "plSection": group.pl_section,
             "budgetSection": group.budget_section,
+            "adjustWith": group.adjust_with,
         }],
         200
     )
@@ -1151,6 +1159,8 @@ def update_group(groupId, data):
         # budget_section is read-only (system-set); never taken from the request
     else:
         group.pl_section = None
+    if "adjustWith" in data:
+        group.adjust_with = journal_adjust.clean(data.get("adjustWith"))
 
     db.session.commit()
 
@@ -1162,6 +1172,7 @@ def update_group(groupId, data):
             "headUnder": group.head_under,
             "plSection": group.pl_section,
             "budgetSection": group.budget_section,
+            "adjustWith": group.adjust_with,
         }],
         200
     )
@@ -1269,6 +1280,7 @@ def _load_group_rows():
             "headUnder": group.head_under,
             "plSection": group.pl_section,
             "budgetSection": group.budget_section,
+            "adjustWith": group.adjust_with,
             "sortOrder": group.sort_order,
             "status": group.status
         })

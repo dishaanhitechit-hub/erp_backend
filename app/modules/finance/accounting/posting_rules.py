@@ -941,6 +941,11 @@ def _post_journal_entry(source_id):
     lines = []
 
     is_bulk_docket = je.entry_mode == "bulk_docket"
+    from app.modules.finance.invoices.balance import get_invoice, invoice_no
+    from app.modules.finance.invoices.journal_link import KIND
+    kind = KIND.get(je.ref_bill_type)
+    invoice = get_invoice(kind, je.ref_bill_id) if kind and je.ref_bill_id else None
+    what = f"JE: {je.voucher_no}" + (f", invoice {invoice_no(kind, invoice)}" if invoice else "")
 
     for jel in je.lines:
         if is_bulk_docket and jel.account_type == "CC" and jel.cc_id:
@@ -963,7 +968,7 @@ def _post_journal_entry(source_id):
                     "amount": _d(jel.debit_amount),
                     "project_code": je.project_code,
                     "source_line_id": jel.id,
-                    "narration": f"JE: {je.voucher_no}",
+                    "narration": what,
                 })
             if _d(jel.credit_amount) > 0:
                 lines.append({
@@ -973,7 +978,7 @@ def _post_journal_entry(source_id):
                     "amount": _d(jel.credit_amount),
                     "project_code": je.project_code,
                     "source_line_id": jel.id,
-                    "narration": f"JE: {je.voucher_no}",
+                    "narration": what,
                 })
 
         elif jel.account_type == "Vendor" and jel.vendor_id:
@@ -982,14 +987,14 @@ def _post_journal_entry(source_id):
                     jel.vendor_id, "Dr", _d(jel.debit_amount),
                     project_code=je.project_code,
                     source_line_id=jel.id,
-                    narration=f"JE: {je.voucher_no}",
+                    narration=what,
                 ))
             if _d(jel.credit_amount) > 0:
                 lines.append(_vendor_line(
                     jel.vendor_id, "Cr", _d(jel.credit_amount),
                     project_code=je.project_code,
                     source_line_id=jel.id,
-                    narration=f"JE: {je.voucher_no}",
+                    narration=what,
                 ))
 
         else:
@@ -1067,7 +1072,8 @@ def _post_debit_note(source_id):
         lines.append(_vendor_line(
             dn.vendor_id, "Dr", total,
             project_code=dn.project_code,
-            narration=f"DN vendor adjustment: {dn.debit_note_no}",
+            narration=f"Debit note {dn.debit_note_no}"
+                      + (f", invoice {dn.purchase_bill.purchase_bill_no}" if dn.purchase_bill else ""),
         ))
 
     # Cr CC-code (expense reversal) per item
@@ -1078,7 +1084,7 @@ def _post_debit_note(source_id):
                 item.cc_code, "Cr", amt,
                 project_code=dn.project_code,
                 source_line_id=item.id,
-                narration=f"DN expense reversal: {item.cc_code}",
+                narration=f"Debit note {dn.debit_note_no}: {item.reason or item.cc_code}",
             ))
 
     # Cr GST Input reversal
@@ -1124,7 +1130,7 @@ def _post_credit_note(source_id):
                 item.cc_code, "Dr", amt,
                 project_code=cn.project_code,
                 source_line_id=item.id,
-                narration=f"CN revenue reversal: {item.cc_code}",
+                narration=f"Credit note {cn.credit_note_no}: {item.reason or item.cc_code}",
             ))
 
     # Dr GST Output reversal
@@ -1145,7 +1151,8 @@ def _post_credit_note(source_id):
         lines.append(_vendor_line(
             cn.vendor_id, "Cr", total,
             project_code=cn.project_code,
-            narration=f"CN customer adjustment: {cn.credit_note_no}",
+            narration=f"Credit note {cn.credit_note_no}"
+                      + (f", invoice {cn.sale_bill.sale_bill_no}" if cn.sale_bill else ""),
         ))
 
     header = {

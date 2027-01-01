@@ -11,6 +11,7 @@ from app.models.cc_code import CCCode
 from app.models.vendor import Vendor
 from app.models.journalVoucher import PettyCashJournalVoucher, PettyCashJournalLine
 from app.response import res
+from app.modules.finance.invoices.journal_link import check_link, check_saved
 from app.utils.date_utils import parse_entry_date, today_ist
 
 def _resolve_ref_bill_doc_no(ref_bill_type, ref_bill_id):
@@ -70,7 +71,15 @@ _MODE_PREFIX = {
 
 
 def _generate_voucher_no(mode="new_voucher"):
+    return next_voucher_nos(mode, 1)[0]
+
+
+def next_voucher_nos(mode, count):
+    """The next `count` free numbers. One transaction at a time takes numbers, so two people saving
+    together never get the same one."""
     prefix = _MODE_PREFIX.get(mode, "JV")
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(db.text("SELECT pg_advisory_xact_lock(470000)"))
     last = (
         db.session.query(JournalEntryMaster.voucher_no)
         .filter(JournalEntryMaster.voucher_no.like(f"{prefix}%"))
@@ -84,7 +93,17 @@ def _generate_voucher_no(mode="new_voucher"):
             num = int(last[0][len(prefix):])
         except Exception:
             num = 0
-    return prefix + str(num + 1).zfill(5)
+    return [prefix + str(num + n).zfill(5) for n in range(1, count + 1)]
+
+
+def _ref_invoice(entry):
+    """The invoice a journal is made on, with what remains on it without this journal."""
+    from app.modules.finance.invoices.balance import get_invoice
+    from app.modules.finance.invoices.journal_link import KIND
+    from app.modules.finance.invoices.service import invoice_detail
+    kind = KIND.get(entry.ref_bill_type)
+    bill = get_invoice(kind, entry.ref_bill_id) if kind and entry.ref_bill_id else None
+    return invoice_detail(kind, bill, exclude_journal=entry.id) if bill else None
 
 
 SINGLE_ENTRY_MODES = ("new_voucher", "bulk_docket")
@@ -161,6 +180,7 @@ def _build_line_payload(line):
         "vendorId":       line.vendor_id,
         "vendorCode":     vendor_code,
         "vendorName":     vendor_name,
+        "isDebtor":       bool(line.vendor and line.vendor.is_debtor),
         "customerRef":    line.customer_ref,
         "accountCode":    account_code,
         "accountName":    account_name,
@@ -195,6 +215,7 @@ def _build_detail_payload(entry):
         "refBillType":     entry.ref_bill_type,
         "refBillId":       entry.ref_bill_id,
         "refBillDocNo":    _resolve_ref_bill_doc_no(entry.ref_bill_type, entry.ref_bill_id),
+        "refInvoice":      _ref_invoice(entry),
         "isRecurring":       bool(entry.is_recurring),
         "recurringDay":      entry.recurring_day,
         "recurringEndDate":  _fmt_date(entry.recurring_end_date),
@@ -248,6 +269,11 @@ def create_journal_entry(data, user_id):
             is_rec, rec_day, rec_end = parse_recurring_fields(data, entry_mode, entry_date)
         except ValueError as ve:
             return res(str(ve), [], 400)
+        try:
+            check_link(ref_type, ref_id, project_code, entry_mode, entry_date, lines_data, recurring=is_rec)
+        except ValueError as ve:
+            db.session.rollback()
+            return res(str(ve), [], 400)
 
         entry = JournalEntryMaster(
             voucher_no      = _generate_voucher_no(entry_mode),
@@ -258,7 +284,7 @@ def create_journal_entry(data, user_id):
             remarks         = data.get("remarks"),
             total_debit     = total_debit,
             total_credit    = total_credit,
-            ref_bill_type   = ref_type,
+            ref_bill_type   = ref_type if ref_id else None,
             ref_bill_id     = ref_id,
             is_recurring       = is_rec,
             recurring_day      = rec_day,
@@ -458,6 +484,14 @@ def edit_journal_entry(entry_id, data, user_id):
             entry.ref_bill_type = data.get("refBillType") or None
         if "refBillId" in data:
             entry.ref_bill_id = int(data["refBillId"]) if data.get("refBillId") else None
+        if not entry.ref_bill_id:
+            entry.ref_bill_type = None
+        try:
+            check_link(entry.ref_bill_type, entry.ref_bill_id, entry.project_code, entry.entry_mode, entry.entry_date,
+                       lines_data, entry.id, bool(entry.is_recurring))
+        except ValueError as ve:
+            db.session.rollback()
+            return res(str(ve), [], 400)
 
         JournalEntryLine.query.filter_by(journal_id=entry.id).delete()
         db.session.flush()
@@ -514,6 +548,11 @@ def submit_journal_entry(entry_id, user_id):
             _check_saved_lines(entry)
         except ValueError as ve:
             return res(f"{ve}. Edit the journal and save it again.", [], 400)
+        try:
+            check_saved(entry)
+        except ValueError as ve:
+            db.session.rollback()
+            return res(str(ve), [], 400)
 
         if entry.workflow_status == "Reback":
             entry.current_level = 0
@@ -608,6 +647,11 @@ def approve_journal_entry(entry_id, approved_by, comments=None):
             entry.locked            = True
             entry.approved_by       = approved_by
             entry.final_approved_at = datetime.utcnow()
+            try:
+                check_saved(entry)
+            except ValueError as ve:
+                db.session.rollback()
+                return res(str(ve), [], 400)
 
         entry.updated_by = approved_by
         entry.updated_at = datetime.utcnow()
@@ -884,59 +928,6 @@ def get_dr_lines_by_vendor(vendor_id, params):
 # ══════════════════════════════════════════════════════════════════
 # 14. APPROVED DOCKETS (for Bulk Docket mode)
 # ══════════════════════════════════════════════════════════════════
-
-def get_ref_bills(params):
-    """Return all approved Sale Bills, Purchase Bills, and Receipt Billings for a project in a unified list."""
-    try:
-        project_code = (params.get("projectCode") or "").strip()
-        if not project_code:
-            return res("projectCode required", [], 400)
-
-        from app.models.saleBill import SaleBillMaster
-        from app.models.purchaseBill import PurchaseBillMaster
-        from app.models.saleReceiptBilling import SaleReceiptBillingMaster
-
-        result = []
-
-        for bill in SaleBillMaster.query.filter_by(project_code=project_code, workflow_status="Approved").all():
-            result.append({
-                "billType":  "sale_bill",
-                "billLabel": "Sale Bill",
-                "id":        bill.id,
-                "docNo":     bill.sale_bill_no,
-                "date":      _fmt_date(bill.invoice_date),
-                "amount":    float(bill.total_invoice_amount or 0),
-                "party":     None,
-            })
-
-        for bill in PurchaseBillMaster.query.filter_by(project_code=project_code, workflow_status="Approved").all():
-            vendor = bill.vendor
-            result.append({
-                "billType":  "purchase_bill",
-                "billLabel": "Purchase Bill",
-                "id":        bill.id,
-                "docNo":     bill.purchase_bill_no,
-                "date":      _fmt_date(bill.processing_date),
-                "amount":    float(bill.total_invoice_amount or 0),
-                "party":     vendor.ledger_name if vendor else None,
-            })
-
-        for bill in SaleReceiptBillingMaster.query.filter_by(project_code=project_code, workflow_status="Approved").all():
-            result.append({
-                "billType":  "receipt_billing",
-                "billLabel": "Receipt Billing",
-                "id":        bill.id,
-                "docNo":     bill.erp_no or bill.srb_no,
-                "date":      _fmt_date(bill.created_at),
-                "amount":    float(bill.total_invoice_amount or 0),
-                "party":     None,
-            })
-
-        return res("Ref bills fetched", result, 200)
-
-    except Exception as e:
-        return res(str(e), [], 500)
-
 
 def get_approved_dockets(params):
     try:

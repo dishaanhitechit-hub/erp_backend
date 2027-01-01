@@ -1,18 +1,16 @@
 from app.utils.date_utils import created_ts, fmt_time
-from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from app.extensions import db
 from app.utils.pagination import paginate_query
-from datetime import datetime, date
+from datetime import datetime
 import uuid as _uuid
 
 from app.models.debitNote import DebitNoteMaster, DebitNoteItem, DebitNoteGst
-from app.models.brrMaster import BrrMaster
+from app.models.purchaseBill import PurchaseBillMaster
 from app.models.vendor import Vendor as VendorModel
 from app.response import res
-from app.utils.date_utils import parse_entry_date, today_ist
-from app.modules.finance.gst_amounts import note_gst
+from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
     is_creator,
@@ -27,6 +25,7 @@ from app.modules.work_flow import (
 )
 
 _MODULE = "debit_note"
+KIND = "purchase"          # the invoice it is made on: rules in finance/invoices/notes.py
 
 
 
@@ -48,25 +47,19 @@ def _generate_dn_no():
 
 
 def _build_dn_payload(dn):
-    brr    = dn.brr
-    order  = brr.order if brr else None
-    vendor = dn.vendor
-
+    vendor, invoice = dn.vendor, invoice_payload(KIND, dn)
     return {
         "id":              dn.id,
         "debitNoteNo":     dn.debit_note_no,
         "debitNoteUuid":   dn.debit_note_uuid,
         "entryDate":       fmt_date(dn.entry_date),
         "projectCode":     dn.project_code,
-        "brrId":           dn.brr_id,
-        "brrNo":           brr.brr_no              if brr   else None,
-        "billNumber":      brr.party_bill_no        if brr   else None,
-        "billDate":        fmt_date(brr.party_date) if brr  else None,
-        "orderNumber":     order.order_no            if order else None,
-        "orderDate":       fmt_date(order.order_date) if order else None,
         "vendorId":        dn.vendor_id,
         "vendorName":      vendor.ledger_name if vendor else None,
         "vendorGstn":      vendor.gstin       if vendor else None,
+        **invoice,
+        "purchaseBillId":  dn.purchase_bill_id,
+        "purchaseBillNo":  invoice["invoiceNo"],
         "creditNoteNo":    dn.credit_note_no,
         "creditNoteDate":  fmt_date(dn.credit_note_date),
         "basicAmount":     float(dn.basic_amount or 0),
@@ -84,19 +77,7 @@ def _build_dn_payload(dn):
         "finalApprovedAt": fmt_time(dn.final_approved_at),
         "rejectedBy":      dn.rejector.username  if dn.rejector  else None,
         "rejectedAt":      fmt_time(dn.rejected_at),
-        "items": [
-            {
-                "id":          i.id,
-                "slNo":        i.sl_no,
-                "ccCode":      i.cc_code,
-                "ccName":      i.cc_name,
-                "description": i.description,
-                "basicAmount": float(i.basic_amount or 0),
-                "gstPercent":  float(i.gst_percent  or 0),
-                "totalAmount": float(i.total_amount  or 0),
-            }
-            for i in dn.items
-        ],
+        "items":           [item_payload(i) for i in dn.items],
         "gstLines": [
             {
                 "id":         g.id,
@@ -126,61 +107,19 @@ def create_debit_note(data, user_id):
         if not allowed:
             return res("You are not authorized to create debit notes", [], 403)
 
-        items     = data.get("items", [])
-        gst_lines = data.get("gstLines", [])
-        if not items:
-            return res("At least one item required", [], 400)
-
-        basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_amounts = note_gst(basic_total, gst_lines, items)
-        gst_total   = sum(gst_amounts, Decimal("0"))
-
         dn = DebitNoteMaster(
-            debit_note_no    = _generate_dn_no(),
-            debit_note_uuid  = str(_uuid.uuid4()),
-            entry_date       = parse_entry_date(data.get("entryDate"), "Date") or today_ist(),
+            debit_note_no   = _generate_dn_no(),
+            debit_note_uuid = str(_uuid.uuid4()),
             project_code     = project_code,
-            brr_id           = data.get("brrId") or None,
-            vendor_id        = data.get("vendorId") or None,
             credit_note_no   = data.get("creditNoteNo"),
             credit_note_date = parse_date(data.get("creditNoteDate")),
-            basic_amount     = basic_total,
-            gst_amount       = gst_total,
-            total_amount     = basic_total + gst_total,
             remarks          = data.get("remarks"),
             workflow_status  = "Draft",
             current_level    = 0,
             locked           = False,
             created_by       = user_id,
         )
-        db.session.add(dn)
-        db.session.flush()
-
-        for idx, row in enumerate(items, start=1):
-            basic = Decimal(str(row.get("basicAmount") or 0))
-            pct   = Decimal(str(row.get("gstPercent")  or 0))
-            gst   = (basic * pct / 100).quantize(Decimal("0.01"))
-            db.session.add(DebitNoteItem(
-                debit_note_id = dn.id,
-                sl_no         = row.get("slNo") or idx,
-                cc_code       = row.get("ccCode"),
-                cc_name       = row.get("ccName"),
-                description   = row.get("description"),
-                basic_amount  = basic,
-                gst_percent   = pct,
-                total_amount  = basic + gst,
-            ))
-
-        for g, gst_amt in zip(gst_lines, gst_amounts):
-            db.session.add(DebitNoteGst(
-                debit_note_id = dn.id,
-                gst_type      = g.get("gstType"),
-                cc_code       = g.get("ccCode"),
-                cc_name       = g.get("ccName"),
-                percent       = Decimal(str(g.get("percent")   or 0)),
-                gst_amount    = gst_amt,
-                is_selected   = bool(g.get("isSelected")),
-            ))
+        fill_note(KIND, dn, data)
 
         db.session.commit()
 
@@ -208,7 +147,7 @@ def get_debit_note_list(data):
         query = (
             DebitNoteMaster.query
             .filter(DebitNoteMaster.project_code == project_code)
-            .options(joinedload(DebitNoteMaster.brr), joinedload(DebitNoteMaster.vendor))
+            .options(joinedload(DebitNoteMaster.purchase_bill), joinedload(DebitNoteMaster.vendor))
         )
 
         if data.get("workflowStatus"):
@@ -218,6 +157,8 @@ def get_debit_note_list(data):
             query = query.join(DebitNoteMaster.vendor, isouter=True).filter(
                 db.or_(
                     DebitNoteMaster.debit_note_no.ilike(term),
+                    DebitNoteMaster.purchase_bill.has(db.or_(PurchaseBillMaster.purchase_bill_no.ilike(term),
+                                                             PurchaseBillMaster.vendor_bill_no.ilike(term))),
                     VendorModel.ledger_name.ilike(term),
                 )
             )
@@ -229,8 +170,8 @@ def get_debit_note_list(data):
                 "id":             r.id,
                 "debitNoteNo":    r.debit_note_no,
                 "entryDate":      fmt_date(r.entry_date),
-                "brrNo":          r.brr.brr_no       if r.brr    else None,
-                "billNumber":     r.brr.party_bill_no if r.brr    else None,
+                "purchaseBillNo": r.purchase_bill.purchase_bill_no if r.purchase_bill else None,
+                "billNumber":     r.purchase_bill.vendor_bill_no   if r.purchase_bill else None,
                 "vendorName":     r.vendor.ledger_name if r.vendor else None,
                 "basicAmount":    float(r.basic_amount or 0),
                 "gstAmount":      float(r.gst_amount   or 0),
@@ -281,61 +222,11 @@ def edit_debit_note(dn_id, data, user_id):
         if not allowed:
             return res("You are not authorized to edit this debit note", [], 403)
 
-        items     = data.get("items", [])
-        gst_lines = data.get("gstLines", [])
-        if not items:
-            return res("At least one item required", [], 400)
-
-        date_fields = {"credit_note_date", "entry_date"}
-        for key, attr in [
-            ("entryDate",      "entry_date"),
-            ("brrId",          "brr_id"),
-            ("vendorId",       "vendor_id"),
-            ("creditNoteNo",   "credit_note_no"),
-            ("creditNoteDate", "credit_note_date"),
-            ("remarks",        "remarks"),
-        ]:
-            if data.get(key) is not None:
-                val = (parse_entry_date if attr == "entry_date" else parse_date)(data.get(key)) if attr in date_fields else (data.get(key) or None)
-                setattr(dn, attr, val)
-
-        DebitNoteItem.query.filter_by(debit_note_id=dn.id).delete()
-        DebitNoteGst.query.filter_by(debit_note_id=dn.id).delete()
-        db.session.flush()
-
-        basic_total = Decimal("0")
-        for idx, row in enumerate(items, start=1):
-            basic = Decimal(str(row.get("basicAmount") or 0))
-            pct   = Decimal(str(row.get("gstPercent")  or 0))
-            gst   = (basic * pct / 100).quantize(Decimal("0.01"))
-            basic_total += basic
-            db.session.add(DebitNoteItem(
-                debit_note_id = dn.id,
-                sl_no         = row.get("slNo") or idx,
-                cc_code       = row.get("ccCode"),
-                cc_name       = row.get("ccName"),
-                description   = row.get("description"),
-                basic_amount  = basic,
-                gst_percent   = pct,
-                total_amount  = basic + gst,
-            ))
-
-        gst_total = Decimal("0")
-        for g, amt in zip(gst_lines, note_gst(basic_total, gst_lines, items)):
-            gst_total += amt
-            db.session.add(DebitNoteGst(
-                debit_note_id = dn.id,
-                gst_type      = g.get("gstType"),
-                cc_code       = g.get("ccCode"),
-                cc_name       = g.get("ccName"),
-                percent       = Decimal(str(g.get("percent") or 0)),
-                gst_amount    = amt,
-                is_selected   = bool(g.get("isSelected")),
-            ))
-
-        dn.basic_amount = basic_total
-        dn.gst_amount   = gst_total
-        dn.total_amount = basic_total + gst_total
+        if data.get("creditNoteNo") is not None:
+            dn.credit_note_no = data["creditNoteNo"] or None
+        if data.get("creditNoteDate") is not None:
+            dn.credit_note_date = parse_date(data["creditNoteDate"])
+        fill_note(KIND, dn, data)
 
         if dn.workflow_status == "Reback":
             dn.correction_sent_at = None
@@ -364,6 +255,7 @@ def submit_debit_note(dn_id, user_id):
             return res("Debit note already submitted", [], 400)
         if not dn.items:
             return res("Debit note has no items", [], 400)
+        check_note(KIND, dn)
 
         if dn.workflow_status == "Reback":
             dn.current_level = 0
@@ -454,6 +346,7 @@ def approve_debit_note(dn_id, approved_by, comments=None):
             dn.locked            = True
             dn.approved_by       = approved_by
             dn.final_approved_at = datetime.utcnow()
+            check_note(KIND, dn)
 
         dn.updated_by = approved_by
         dn.updated_at = datetime.utcnow()
@@ -624,51 +517,6 @@ def get_debit_note_by_uuid(dn_uuid):
         if not dn:
             return res("Debit note not found", [], 404)
         return res("Debit note details fetched", _build_dn_payload(dn), 200)
-    except Exception as e:
-        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
-
-
-# ══════════════════════════════════════════════════════════════════
-# 12. BRR PICKER — approved BRRs (bills) for debit note reference
-# ══════════════════════════════════════════════════════════════════
-
-def get_dn_brr_picker(project_code, vendor_id=None):
-    try:
-        if not project_code:
-            return res("projectCode required", [], 400)
-
-        q = (
-            BrrMaster.query
-            .join(BrrMaster.order)
-            .filter(
-                BrrMaster.order.has(project_code=project_code),
-                BrrMaster.workflow_status == "Approved",
-            )
-        )
-
-        if vendor_id:
-            q = q.filter(BrrMaster.vendor_id == vendor_id)
-
-        brrs = q.order_by(BrrMaster.id.desc()).all()
-
-        result = []
-        for b in brrs:
-            order  = b.order
-            vendor = b.vendor or (order.vendor if order else None)
-            result.append({
-                "brrId":       b.id,
-                "brrNo":       b.brr_no,
-                "partyBillNo": b.party_bill_no or "",
-                "partyDate":   fmt_date(b.party_date),
-                "orderNo":     order.order_no         if order  else "",
-                "orderDate":   fmt_date(order.order_date) if order else "",
-                "category":    order.category_code or "" if order else "",
-                "vendorId":    vendor.id          if vendor else None,
-                "vendorName":  vendor.ledger_name if vendor else "",
-                "vendorGstin": vendor.gstin        if vendor else "",
-            })
-
-        return res("BRR picker fetched", result, 200)
     except Exception as e:
         return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 

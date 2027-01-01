@@ -19,9 +19,11 @@ from app.models.journalVoucher import PettyCashJournalVoucher
 from app.models.paymentRequest import PaymentRequestMaster
 from app.response import res
 from app.utils.date_utils import parse_entry_date, today_ist
+from sqlalchemy.orm import joinedload
+from app.models.brrMaster import BrrMaster
 from app.modules.finance.bill_payment.open_amounts import (
-    debit_notes_on_bills, first_creditor, is_single_entry, journal_payable, journal_shares,
-    payments_on_bills, replaced_proformas, take_off_debit_notes,
+    cuts_on_bills, debit_notes_on_bills, first_creditor, is_single_entry, journal_payable, journal_shares,
+    journals_on_bills, payments_on_bills, replaced_proformas, take_off_cuts,
 )
 from app.modules.finance.fund_head.ledger import (
     FundHeadError, problem_for as fund_problem_for, apply_split as apply_fund_split,
@@ -212,10 +214,10 @@ def _apply_journal_advance(je, item_rows, exclude_id=None):
 
 def _bill_open_after_advance(bill, exclude_id=None):
     """(advance adjusted, balance) for one purchase bill, excluding receipt exclude_id.
-    Balance is after payments, adjusted advance and approved debit notes."""
+    Balance is after payments, adjusted advance, debit notes and journals."""
     paid, inprog = _bill_paid_totals([bill.id], exclude_id)
     adjusted = _advance_adjusted_for_bills([bill]).get(bill.id, 0.0)
-    notes = debit_notes_on_bills([bill]).get(bill.id, 0.0)
+    notes = cuts_on_bills([bill]).get(bill.id, 0.0)
     balance = max(float(bill.total_invoice_amount or 0) - paid.get(bill.id, 0) - inprog.get(bill.id, 0)
                   - adjusted - notes, 0)
     return adjusted, balance
@@ -226,7 +228,9 @@ def _check_bill_advance_limit(bill_ids, items, gst_lines, exclude_id=None):
     (paid, in progress, advance adjusted and debit notes taken off), so a bill
     is never paid twice. Rows are checked too when an advance sits on them."""
     from app.modules.finance.advance_adjustment.service import adjusted_row_maps
-    bills = PurchaseBillMaster.query.filter(PurchaseBillMaster.id.in_(bill_ids)).all()
+    # locked: a note, journal or other payment can't take the same balance meanwhile
+    bills = (PurchaseBillMaster.query.filter(PurchaseBillMaster.id.in_(bill_ids))
+             .order_by(PurchaseBillMaster.id).with_for_update().all())
     if not bills:
         return None
     item_bill = {
@@ -519,7 +523,7 @@ def _build_detail_payload(r):
         b_items, b_gst = ([i for i in items if i["purchaseBillId"] == bid],
                           [g for g in gst_lines if g["purchaseBillId"] == bid])
         _apply_bill_advance(b, b_items, b_gst, exclude_id=r.id)
-        take_off_debit_notes(b, b_items, b_gst)
+        take_off_cuts(b, b_items, b_gst)
     for row in items + gst_lines:
         row.setdefault("advanceAmount", 0.0)
         row.setdefault("debitNoteAmount", 0.0)
@@ -719,7 +723,10 @@ def get_approved_purchase_bills(data):
         if data.get("vendorId"):
             query = query.filter(PurchaseBillMaster.vendor_id == int(data.get("vendorId")))
 
-        rows = query.order_by(PurchaseBillMaster.id.desc()).all()
+        rows = query.options(
+            joinedload(PurchaseBillMaster.brr).joinedload(BrrMaster.order),
+            joinedload(PurchaseBillMaster.brr).joinedload(BrrMaster.pw_order),
+        ).order_by(PurchaseBillMaster.id.desc()).all()
         replaced = replaced_proformas(rows)      # its tax bill has come: pay that one
         rows = [r for r in rows if r.id not in replaced]
 
@@ -727,7 +734,7 @@ def get_approved_purchase_bills(data):
         # cover several bills); Rejected and Cancelled payments hold nothing
         bill_ids = [r.id for r in rows]
         paid_map, in_progress_map = payments_on_bills(bill_ids)
-        note_map = debit_notes_on_bills(rows)
+        note_map, journal_map = debit_notes_on_bills(rows), journals_on_bills(rows)
 
         # A Draft / Reback / Pending payment locks every bill it is on
         locked_map = {}
@@ -752,8 +759,9 @@ def get_approved_purchase_bills(data):
             in_prog    = in_progress_map.get(r.id, 0)
             adv_adj    = adv_map.get(r.id, 0)
             notes      = note_map.get(r.id, 0)
-            # True balance = booked - approved - in-progress - linked advance - debit notes
-            balance    = round(max(booked - paid - in_prog - adv_adj - notes, 0), 2)
+            journals   = journal_map.get(r.id, 0)
+            # True balance = booked - approved - in-progress - linked advance - debit notes - journals
+            balance    = round(max(booked - paid - in_prog - adv_adj - notes - journals, 0), 2)
             is_locked  = r.id in locked_map
             result.append({
                 "id":            r.id,
@@ -773,6 +781,7 @@ def get_approved_purchase_bills(data):
                 "inProgressAmount":   in_prog,
                 "advanceAdjusted":    adv_adj,
                 "debitNoteAmount":    notes,
+                "journalAmount":      journals,
                 "balanceAmount":      balance,
                 "isLocked":           is_locked,
                 "paymentStatus":      locked_map.get(r.id),
@@ -861,7 +870,7 @@ def get_purchase_bill_payment_items(bill_id):
                 last["balanceAmount"] = float(Decimal(str(last["bookedAmount"])) - Decimal(str(last["paidAmount"])))
 
         _apply_bill_advance(bill, items, gst_lines)
-        take_off_debit_notes(bill, items, gst_lines)
+        take_off_cuts(bill, items, gst_lines)
 
         return res("Purchase bill payment items fetched", {
             "purchaseBillId":      bill.id,
@@ -1001,7 +1010,7 @@ def get_purchase_bills_payment_items_multi(bill_ids):
             })
             bill_items, bill_gst = all_items[item_start:], all_gst[gst_start:]
             _apply_bill_advance(bill, bill_items, bill_gst)
-            take_off_debit_notes(bill, bill_items, bill_gst)
+            take_off_cuts(bill, bill_items, bill_gst)
 
         return res("Multi-bill payment items fetched", {
             "bills":    bills_meta,
@@ -1058,6 +1067,7 @@ def _paid_je_line_map(je_id, exclude_id=None, include_active=False, vendor_id=No
 
 def get_approved_journal_vouchers(data):
     """List approved new_voucher/bulk_docket journal entries for the voucher picker."""
+    from app.modules.finance.invoices.journal_link import paid_through_invoice
     try:
         project_code = (data.get("projectCode") or "").strip()
         if not project_code:
@@ -1078,6 +1088,7 @@ def get_approved_journal_vouchers(data):
             je_ids_with_cr_vendor = db.session.query(JournalEntryLine.journal_id).filter(
                 JournalEntryLine.dr_cr == "Cr",
                 JournalEntryLine.vendor_id == int(vendor_id),
+                ~paid_through_invoice(),
             ).distinct().subquery()
             je_ids_no_cr = db.session.query(JournalEntryLine.journal_id).filter(
                 JournalEntryLine.dr_cr == "Cr",
@@ -2437,10 +2448,10 @@ def get_bill_payments_on_bill(data):
     """Payments made against a bill — for the popup table.
     One of: purchaseBillId | brrId | journalEntryId (+ vendorId).
     Totals: bill amount, paid (approved), advance adjusted (active Advance
-    Adjustments on the bill), in progress, balance."""
+    Adjustments on the bill), debit notes + journals, in progress, balance."""
     from app.models.advanceAdjustment import AdvanceAdjustmentMaster
     try:
-        rows, in_prog = [], 0.0
+        rows, in_prog, cuts = [], 0.0, 0.0
         paid = adv_total = bill_amount = 0.0
         title = ""
 
@@ -2493,6 +2504,10 @@ def get_bill_payments_on_bill(data):
                     if a.workflow_status == "Approved":
                         adv_total += float(a.amount or 0)
 
+            from app.modules.finance.invoices.service import cut_rows
+            cuts = sum(cuts_on_bills(bills).values())
+            rows += cut_rows("purchase", bill_ids)
+
         elif data.get("journalEntryId"):
             je = JournalEntryMaster.query.get(int(data["journalEntryId"]))
             if not je:
@@ -2536,7 +2551,8 @@ def get_bill_payments_on_bill(data):
             "paidAmount":      round(paid, 2),
             "advanceAdjusted": round(adv_total, 2),
             "inProgress":      round(in_prog, 2),
-            "balanceAmount":   round(max(bill_amount - paid - adv_total - in_prog, 0), 2),
+            "noteJournalAmount": round(cuts, 2),
+            "balanceAmount":   round(max(bill_amount - paid - adv_total - in_prog - cuts, 0), 2),
             "payments":        rows,
         }, 200)
     except (FundHeadError, LinkError) as e:

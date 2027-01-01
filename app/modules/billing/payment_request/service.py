@@ -56,6 +56,7 @@ from app.models.project import Project
 from app.models.vendor import Vendor
 from app.models.user import User
 from app.response import res
+from app.modules.finance.invoices.journal_link import paid_through_invoice
 from app.utils.date_utils import parse_date
 from app.cloudinary_uploader import upload_file_to_bunny, delete_file_from_storage
 from app.modules.communication import whatsapp_events as wa
@@ -258,25 +259,26 @@ def _brr_adjusted(brr_id):
     return adjusted_on_brr(brr_id)
 
 
-def _brr_debit_notes(brr_ids):
-    """{brr id: approved debit notes of its vendor} — already taken off the vendor's
-    account, so it can't be requested for payment any more."""
-    from app.models.debitNote import DebitNoteMaster
-    rows = (db.session.query(DebitNoteMaster.brr_id, func.sum(DebitNoteMaster.total_amount))
-            .join(BrrMaster, BrrMaster.id == DebitNoteMaster.brr_id)
-            .filter(DebitNoteMaster.brr_id.in_(list(brr_ids)), DebitNoteMaster.workflow_status == "Approved",
-                    DebitNoteMaster.vendor_id == BrrMaster.vendor_id)
-            .group_by(DebitNoteMaster.brr_id))
-    return {k: _q(v) for k, v in rows}
+def _brr_cuts(brr_ids):
+    """{brr id: debit notes + journals (TDS, hold …) on its purchase invoices} — taken off what
+    the vendor gets, so it can't be requested for payment any more."""
+    from app.models.purchaseBill import PurchaseBillMaster
+    from app.modules.finance.bill_payment.open_amounts import cuts_on_bills
+    bills = PurchaseBillMaster.query.filter(PurchaseBillMaster.brr_id.in_(list(brr_ids)),
+                                            PurchaseBillMaster.workflow_status == "Approved").all()
+    cuts, out = cuts_on_bills(bills), defaultdict(lambda: Decimal("0.00"))
+    for b in bills:
+        out[b.brr_id] += _q(cuts.get(b.id, 0))
+    return {k: v for k, v in out.items() if v}
 
 
 def brr_request_balance(brr_id):
-    """BRR bill amount not yet requested (requests + advance adjustments + debit notes)."""
+    """BRR bill amount not yet requested (requests + advance adjustments + debit notes + journals)."""
     brr = BrrMaster.query.get(brr_id)
     if not brr:
         return Decimal("0.00")
     return (_brr_bill_amount(brr) - _sum_requested(_brr_filters(brr_id)) - _brr_adjusted(brr_id)
-            - _brr_debit_notes([brr_id]).get(brr_id, Decimal("0.00")))
+            - _brr_cuts([brr_id]).get(brr_id, Decimal("0.00")))
 
 
 def _brr_figures(brr_ids, exclude_id=None):
@@ -289,7 +291,7 @@ def _brr_figures(brr_ids, exclude_id=None):
     out = {i: {"approved_brb": None, "linked_brb": None, "adjusted": zero, "requested": zero, "approved": zero,
                "debit_notes": zero}
            for i in ids}
-    for brr_id, amount in _brr_debit_notes(ids).items():
+    for brr_id, amount in _brr_cuts(ids).items():
         out[brr_id]["debit_notes"] = amount
     for brb in (BrbMaster.query
                 .filter(BrbMaster.brr_id.in_(ids), BrbMaster.workflow_status.notin_(("Rejected", "Cancelled")))
@@ -355,7 +357,7 @@ def _validate_brr(brr, requested, deduction, exclude_id=None):
         raise ValueError(f"BRR {brr.brr_no} is not Approved")
     bill     = _brr_bill_amount(brr)
     previous = (_sum_requested(_brr_filters(brr.id), exclude_id) + _brr_adjusted(brr.id)
-                + _brr_debit_notes([brr.id]).get(brr.id, Decimal("0.00")))
+                + _brr_cuts([brr.id]).get(brr.id, Decimal("0.00")))
     _check_amounts(f"BRR {brr.brr_no}", bill, previous, requested, deduction)
     return bill, previous
 
@@ -376,6 +378,7 @@ def _journal_vendor_bill(journal_id, vendor_id):
             JournalEntryLine.journal_id == journal_id,
             JournalEntryLine.dr_cr      == "Cr",
             JournalEntryLine.vendor_id  == vendor_id,
+            ~paid_through_invoice(),
         )
         .scalar()
     )
@@ -413,7 +416,7 @@ def _journal_figures(journal_ids, exclude_id=None):
     L, PR = JournalEntryLine, PaymentRequestMaster
     for journal_id, vendor_id, amount in (
             db.session.query(L.journal_id, L.vendor_id, func.sum(L.credit_amount))
-            .filter(L.journal_id.in_(ids), L.dr_cr == "Cr").group_by(L.journal_id, L.vendor_id)):
+            .filter(L.journal_id.in_(ids), L.dr_cr == "Cr", ~paid_through_invoice()).group_by(L.journal_id, L.vendor_id)):
         out[journal_id, vendor_id]["bill"] = _q(amount)
     q = (db.session.query(PR.journal_id, PR.vendor_id, PR.workflow_status, func.sum(PR.requested_amount))
          .filter(PR.source_type == SRC_JOURNAL, PR.journal_id.in_(ids),

@@ -264,6 +264,8 @@ def update_recurring_settings(entry_id, data, user_id):
             return res("This voucher was created by a recurring rule; change the source voucher instead", [], 400)
         if not is_creator(entry.project_code, "journal", user_id):
             return res("You are not authorized to change this journal entry", [], 403)
+        if entry.ref_bill_id and data.get("isRecurring"):
+            return res("A journal made on an invoice can't be recurring", [], 400)
         try:
             is_rec, day, end_date = parse_recurring_fields(data, entry.entry_mode or "new_voucher", entry.entry_date)
         except ValueError as ve:

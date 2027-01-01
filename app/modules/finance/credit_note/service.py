@@ -1,18 +1,16 @@
 from app.utils.date_utils import created_ts, fmt_time
-from decimal import Decimal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from app.extensions import db
 from app.utils.pagination import paginate_query
-from datetime import datetime, date
+from datetime import datetime
 import uuid as _uuid
 
 from app.models.creditNote import CreditNoteMaster, CreditNoteItem, CreditNoteGst
 from app.models.saleBill import SaleBillMaster
 from app.models.vendor import Vendor as VendorModel
 from app.response import res
-from app.utils.date_utils import parse_entry_date, today_ist
-from app.modules.finance.gst_amounts import note_gst
+from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
     is_creator,
@@ -27,6 +25,7 @@ from app.modules.work_flow import (
 )
 
 _MODULE = "credit_note"
+KIND = "sale"          # the invoice it is made on: rules in finance/invoices/notes.py
 
 
 
@@ -48,24 +47,21 @@ def _generate_cn_no():
 
 
 def _build_cn_payload(cn):
-    sb     = cn.sale_bill
-    so     = sb.og_so if sb else None
+    vendor, invoice = cn.vendor, invoice_payload(KIND, cn)
     return {
         "id":              cn.id,
-        "creditNoteNo":    cn.credit_note_no,
-        "creditNoteUuid":  cn.credit_note_uuid,
+        "creditNoteNo":     cn.credit_note_no,
+        "creditNoteUuid":   cn.credit_note_uuid,
         "entryDate":       fmt_date(cn.entry_date),
         "projectCode":     cn.project_code,
-        "saleBillId":      cn.sale_bill_id,
-        "saleBillNo":      sb.sale_bill_no              if sb    else None,
-        "billDate":        fmt_date(sb.invoice_date)   if sb    else None,
-        "orderNumber":     so.erp_no                    if so    else None,
-        "orderDate":       fmt_date(so.og_sale_order_date) if so else None,
         "vendorId":        cn.vendor_id,
-        "vendorName":      cn.vendor.ledger_name if cn.vendor else None,
-        "vendorGstn":      cn.vendor.gstin       if cn.vendor else None,
-        "debitNoteNo":     cn.debit_note_no,
-        "debitNoteDate":   fmt_date(cn.debit_note_date),
+        "vendorName":      vendor.ledger_name if vendor else None,
+        "vendorGstn":      vendor.gstin       if vendor else None,
+        **invoice,
+        "saleBillId":      cn.sale_bill_id,
+        "saleBillNo":      invoice["invoiceNo"],
+        "debitNoteNo":    cn.debit_note_no,
+        "debitNoteDate":  fmt_date(cn.debit_note_date),
         "basicAmount":     float(cn.basic_amount or 0),
         "gstAmount":       float(cn.gst_amount   or 0),
         "totalAmount":     float(cn.total_amount  or 0),
@@ -81,19 +77,7 @@ def _build_cn_payload(cn):
         "finalApprovedAt": fmt_time(cn.final_approved_at),
         "rejectedBy":      cn.rejector.username  if cn.rejector  else None,
         "rejectedAt":      fmt_time(cn.rejected_at),
-        "items": [
-            {
-                "id":          i.id,
-                "slNo":        i.sl_no,
-                "ccCode":      i.cc_code,
-                "ccName":      i.cc_name,
-                "description": i.description,
-                "basicAmount": float(i.basic_amount or 0),
-                "gstPercent":  float(i.gst_percent  or 0),
-                "totalAmount": float(i.total_amount  or 0),
-            }
-            for i in cn.items
-        ],
+        "items":           [item_payload(i) for i in cn.items],
         "gstLines": [
             {
                 "id":         g.id,
@@ -123,61 +107,19 @@ def create_credit_note(data, user_id):
         if not allowed:
             return res("You are not authorized to create credit notes", [], 403)
 
-        items     = data.get("items", [])
-        gst_lines = data.get("gstLines", [])
-        if not items:
-            return res("At least one item required", [], 400)
-
-        basic_total = sum(Decimal(str(i.get("basicAmount") or 0)) for i in items)
-        gst_amounts = note_gst(basic_total, gst_lines, items)
-        gst_total   = sum(gst_amounts, Decimal("0"))
-
         cn = CreditNoteMaster(
             credit_note_no   = _generate_cn_no(),
             credit_note_uuid = str(_uuid.uuid4()),
-            entry_date       = parse_entry_date(data.get("entryDate"), "Date") or today_ist(),
             project_code     = project_code,
-            sale_bill_id     = data.get("saleBillId") or None,
-            vendor_id        = data.get("vendorId") or None,
-            debit_note_no    = data.get("debitNoteNo"),
-            debit_note_date  = parse_date(data.get("debitNoteDate")),
-            basic_amount     = basic_total,
-            gst_amount       = gst_total,
-            total_amount     = basic_total + gst_total,
+            debit_note_no   = data.get("debitNoteNo"),
+            debit_note_date = parse_date(data.get("debitNoteDate")),
             remarks          = data.get("remarks"),
             workflow_status  = "Draft",
             current_level    = 0,
             locked           = False,
             created_by       = user_id,
         )
-        db.session.add(cn)
-        db.session.flush()
-
-        for idx, row in enumerate(items, start=1):
-            basic = Decimal(str(row.get("basicAmount") or 0))
-            pct   = Decimal(str(row.get("gstPercent")  or 0))
-            gst   = (basic * pct / 100).quantize(Decimal("0.01"))
-            db.session.add(CreditNoteItem(
-                credit_note_id = cn.id,
-                sl_no          = row.get("slNo") or idx,
-                cc_code        = row.get("ccCode"),
-                cc_name        = row.get("ccName"),
-                description    = row.get("description"),
-                basic_amount   = basic,
-                gst_percent    = pct,
-                total_amount   = basic + gst,
-            ))
-
-        for g, gst_amt in zip(gst_lines, gst_amounts):
-            db.session.add(CreditNoteGst(
-                credit_note_id = cn.id,
-                gst_type       = g.get("gstType"),
-                cc_code        = g.get("ccCode"),
-                cc_name        = g.get("ccName"),
-                percent        = Decimal(str(g.get("percent")   or 0)),
-                gst_amount     = gst_amt,
-                is_selected    = bool(g.get("isSelected")),
-            ))
+        fill_note(KIND, cn, data)
 
         db.session.commit()
 
@@ -215,6 +157,7 @@ def get_credit_note_list(data):
             query = query.join(CreditNoteMaster.vendor, isouter=True).filter(
                 db.or_(
                     CreditNoteMaster.credit_note_no.ilike(term),
+                    CreditNoteMaster.sale_bill.has(SaleBillMaster.sale_bill_no.ilike(term)),
                     VendorModel.ledger_name.ilike(term),
                 )
             )
@@ -277,61 +220,11 @@ def edit_credit_note(cn_id, data, user_id):
         if not allowed:
             return res("You are not authorized to edit this credit note", [], 403)
 
-        items     = data.get("items", [])
-        gst_lines = data.get("gstLines", [])
-        if not items:
-            return res("At least one item required", [], 400)
-
-        date_fields = {"debit_note_date", "entry_date"}
-        for key, attr in [
-            ("entryDate",     "entry_date"),
-            ("saleBillId",    "sale_bill_id"),
-            ("vendorId",      "vendor_id"),
-            ("debitNoteNo",   "debit_note_no"),
-            ("debitNoteDate", "debit_note_date"),
-            ("remarks",       "remarks"),
-        ]:
-            if data.get(key) is not None:
-                val = (parse_entry_date if attr == "entry_date" else parse_date)(data.get(key)) if attr in date_fields else (data.get(key) or None)
-                setattr(cn, attr, val)
-
-        CreditNoteItem.query.filter_by(credit_note_id=cn.id).delete()
-        CreditNoteGst.query.filter_by(credit_note_id=cn.id).delete()
-        db.session.flush()
-
-        basic_total = Decimal("0")
-        for idx, row in enumerate(items, start=1):
-            basic = Decimal(str(row.get("basicAmount") or 0))
-            pct   = Decimal(str(row.get("gstPercent")  or 0))
-            gst   = (basic * pct / 100).quantize(Decimal("0.01"))
-            basic_total += basic
-            db.session.add(CreditNoteItem(
-                credit_note_id = cn.id,
-                sl_no          = row.get("slNo") or idx,
-                cc_code        = row.get("ccCode"),
-                cc_name        = row.get("ccName"),
-                description    = row.get("description"),
-                basic_amount   = basic,
-                gst_percent    = pct,
-                total_amount   = basic + gst,
-            ))
-
-        gst_total = Decimal("0")
-        for g, amt in zip(gst_lines, note_gst(basic_total, gst_lines, items)):
-            gst_total += amt
-            db.session.add(CreditNoteGst(
-                credit_note_id = cn.id,
-                gst_type       = g.get("gstType"),
-                cc_code        = g.get("ccCode"),
-                cc_name        = g.get("ccName"),
-                percent        = Decimal(str(g.get("percent") or 0)),
-                gst_amount     = amt,
-                is_selected    = bool(g.get("isSelected")),
-            ))
-
-        cn.basic_amount = basic_total
-        cn.gst_amount   = gst_total
-        cn.total_amount = basic_total + gst_total
+        if data.get("debitNoteNo") is not None:
+            cn.debit_note_no = data["debitNoteNo"] or None
+        if data.get("debitNoteDate") is not None:
+            cn.debit_note_date = parse_date(data["debitNoteDate"])
+        fill_note(KIND, cn, data)
 
         if cn.workflow_status == "Reback":
             cn.correction_sent_at = None
@@ -360,6 +253,7 @@ def submit_credit_note(cn_id, user_id):
             return res("Credit note already submitted", [], 400)
         if not cn.items:
             return res("Credit note has no items", [], 400)
+        check_note(KIND, cn)
 
         if cn.workflow_status == "Reback":
             cn.current_level = 0
@@ -450,6 +344,7 @@ def approve_credit_note(cn_id, approved_by, comments=None):
             cn.locked            = True
             cn.approved_by       = approved_by
             cn.final_approved_at = datetime.utcnow()
+            check_note(KIND, cn)
 
         cn.updated_by = approved_by
         cn.updated_at = datetime.utcnow()
@@ -620,43 +515,6 @@ def get_credit_note_by_uuid(cn_uuid):
         if not cn:
             return res("Credit note not found", [], 404)
         return res("Credit note details fetched", _build_cn_payload(cn), 200)
-    except Exception as e:
-        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
-
-
-# ══════════════════════════════════════════════════════════════════
-# 12. SALE BILL PICKER
-# ══════════════════════════════════════════════════════════════════
-
-def get_cn_sale_bill_picker(project_code, debtor_id=None):
-    try:
-        q = (
-            SaleBillMaster.query
-            .filter(
-                SaleBillMaster.project_code == project_code,
-                SaleBillMaster.workflow_status == "Approved",
-            )
-        )
-        if debtor_id:
-            q = q.join(SaleBillMaster.og_so).filter(
-                SaleBillMaster.og_so.has(debtor_id=debtor_id)
-            )
-        bills = q.order_by(SaleBillMaster.id.desc()).all()
-        result = []
-        for sb in bills:
-            so     = sb.og_so
-            debtor = so.debtor if so else None
-            result.append({
-                "saleBillId":    sb.id,
-                "saleBillNo":    sb.sale_bill_no,
-                "invoiceDate":   fmt_date(sb.invoice_date),
-                "saleOrderNo":   so.erp_no              if so     else "",
-                "saleOrderDate": fmt_date(so.og_sale_order_date) if so else "",
-                "debtorId":      debtor.id              if debtor else None,
-                "debtorName":    debtor.ledger_name     if debtor else "",
-                "debtorGstin":   debtor.gstin           if debtor else "",
-            })
-        return res("Sale bill picker fetched", result, 200)
     except Exception as e:
         return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 

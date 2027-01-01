@@ -50,7 +50,6 @@ from app.models.saleReceipt import SaleReceiptMaster
 from app.models.saleReceiptBilling import SaleReceiptBillingMaster
 from app.models.billingMaster import BillingMaster
 from app.models.accounting import AccountingLedger
-from app.models.debitNote import DebitNoteMaster
 from app.models.creditNote import CreditNoteMaster
 from app.models.paymentRequest import PaymentRequestMaster
 from app.models.advanceAdjustment import AdvanceAdjustmentMaster
@@ -850,17 +849,16 @@ def _financials(graph, visible):
         if _live(pb.workflow_status):
             pb_count[pb.brr_id] += 1
 
-    # Debit notes raised against the BRR, and advances paid through Payment Requests
+    # Debit notes and journals on the BRR's purchase invoices, and advances paid through Payment Requests
     # on it (approved Bill Payments) and how much of them is already adjusted.
-    dn = defaultdict(lambda: ZERO)
+    dn, adjusted = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)     # journals: TDS, hold …
     adv_paid, adv_adj = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
     if brr_ids:
-        for brr_id, status, total in (db.session.query(DebitNoteMaster.brr_id, DebitNoteMaster.workflow_status,
-                                                       func.sum(DebitNoteMaster.total_amount))
-                                      .filter(DebitNoteMaster.brr_id.in_(brr_ids))
-                                      .group_by(DebitNoteMaster.brr_id, DebitNoteMaster.workflow_status).all()):
-            if _live(status):
-                dn[brr_id] += _d(total)
+        from app.modules.finance.bill_payment.open_amounts import debit_notes_on_bills, journals_on_bills
+        bills = [p for p in graph.docs["PURCHASE_BILL"].values() if p.brr_id in brr_ids]
+        for amounts, box in ((debit_notes_on_bills(bills), dn), (journals_on_bills(bills), adjusted)):
+            for p in bills:
+                box[p.brr_id] += _d(amounts.get(p.id))
         prs = PaymentRequestMaster.query.filter(PaymentRequestMaster.brr_id.in_(brr_ids)).all()
         pr_brr = {p.id: p.brr_id for p in prs if _live(p.workflow_status)}
         if pr_brr:
@@ -891,7 +889,7 @@ def _financials(graph, visible):
             "reconciled": _a(brb_tot[i]["billed"]), "reconciledApproved": _a(brb_tot[i]["approved"]),
             "unreconciled": _a(_d(b.total_amount) - brb_tot[i]["billed"]),
             "booked": _a(pb_tot[i]), "purchaseBillCount": pb_count[i],
-            "debitNotes": _a(dn[i]),
+            "debitNotes": _a(dn[i]), "journalAdjusted": _a(adjusted[i]),
             "advancePaid": _a(adv_paid[i]), "advanceAdjusted": _a(adv_adj[i]),
             "advanceUnadjusted": _a(max(adv_paid[i] - adv_adj[i], ZERO)),
         })
@@ -919,11 +917,12 @@ def _financials(graph, visible):
         "inProcess": _a(sum((_d(r["inProcess"]) for r in pb_rows), ZERO)),
         "outstanding": _a(sum((_d(r["outstanding"]) for r in pb_rows if r["outstanding"] is not None), ZERO)),
         "debitNotes": _a(sum((_d(r["debitNotes"]) for r in brr_rows), ZERO)),
+        "journalAdjusted": _a(sum((_d(r["journalAdjusted"]) for r in brr_rows), ZERO)),
         "advancePaid": _a(sum((_d(r["advancePaid"]) for r in brr_rows), ZERO)),
         "advanceUnadjusted": _a(sum((_d(r["advanceUnadjusted"]) for r in brr_rows), ZERO)),
     }
-    # what the vendor is still owed once debit notes are set off
-    totals["netPayable"] = _a(max(_d(totals["outstanding"]) - _d(totals["debitNotes"]), ZERO))
+    # what the vendor is still owed once debit notes and journals are set off
+    totals["netPayable"] = _a(max(_d(totals["outstanding"]) - _d(totals["debitNotes"]) - _d(totals["journalAdjusted"]), ZERO))
     return {"brrs": brr_rows, "purchaseBills": pb_rows, "totals": totals}
 
 
@@ -1011,6 +1010,14 @@ def _sales_financials(graph, visible):
         if status == APPROVED:
             credit_appr[og] += _d(total)
 
+    # journals made on the order's invoices: TDS, retention, hold, client deduction
+    from app.modules.finance.invoices.journal_link import journal_cuts
+    adjusted, order_of = defaultdict(lambda: ZERO), dict(
+        db.session.query(SaleBillMaster.id, SaleBillMaster.sale_order_id)
+        .filter(SaleBillMaster.sale_order_id.in_(og_so_ids)).all())
+    for bill_id, amount in journal_cuts("sale", order_of).items():
+        adjusted[order_of[bill_id]] += amount
+
     rows = []
     for i in og_so_ids:
         o = graph.docs["OG_SALE_ORDER"][i]
@@ -1034,8 +1041,9 @@ def _sales_financials(graph, visible):
             "received": _a(rec["received"]),
             "receivedApproved": _a(rec_approved),
             "inProcess": _a(rec["inProcess"]),
-            # receivable: approved invoices − approved credit notes − approved receipts
-            "outstanding": _a(max(inv_approved - credit_appr[i] - rec_approved, ZERO))
+            "journalAdjusted": _a(adjusted[i]),
+            # receivable: approved invoices − approved credit notes − journals (TDS, retention …) − approved receipts
+            "outstanding": _a(max(inv_approved - credit_appr[i] - adjusted[i] - rec_approved, ZERO))
                 if inv_approved > 0 else None,
         })
 

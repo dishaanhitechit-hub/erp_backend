@@ -278,6 +278,8 @@ def create_app():
 
     from .modules.finance.credit_note.routes import credit_note_bp
     app.register_blueprint(credit_note_bp, url_prefix="/finance/credit-note")
+    from .modules.finance.invoices.routes import invoices_bp
+    app.register_blueprint(invoices_bp, url_prefix="/finance/invoices")
 
     from .models import creditNote  # noqa — registers CreditNoteMaster, CreditNoteItem, CreditNoteGst with Alembic
 

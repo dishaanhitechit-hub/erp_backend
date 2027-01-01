@@ -14,7 +14,11 @@ Endpoints (see routes.py):
 
 Row payload (all values may be raw strings from the sheet):
   { rowNo, voucherRef, date, drCr, accountType, accountCode,
-    debit, credit, remarks }
+    debit, credit, invoiceNo, remarks }
+
+invoiceNo (optional) makes the voucher on that sale / purchase invoice: TDS,
+retention, hold. The rules are those of the journal form (invoices/journal_link.py),
+and vouchers of one file share what remains on an invoice.
 """
 
 import re
@@ -30,7 +34,12 @@ from app.models.journalEntry import JournalEntryMaster, JournalEntryLine
 from app.models.cc_code import CCCode
 from app.models.vendor import Vendor
 from app.models.project import Project
+from app.modules.finance.invoices.balance import check_usable, figures, find_by_no, invoice_no
+from app.modules.finance.invoices.journal_link import (
+    LABEL, REF, ZERO, check_lines_on, check_no_client, given_back, held_on, journal_cuts,
+)
 from app.modules.work_flow import is_creator
+from app.utils.date_utils import parse_entry_date
 
 _MODULE = "journal"
 MAX_ROWS = 5000
@@ -69,7 +78,7 @@ def _parse_date(v):
     raw = _s(v)
     if not raw:
         return None
-    raw = raw.split("T")[0].split(" 00:00")[0].strip()
+    raw = re.sub(r"(?<=\d)[T ]\d{1,2}:\d{2}.*$", "", raw).strip()      # a time behind the date, not the T of OCT
     for fmt in _DATE_FORMATS:
         try:
             d = datetime.strptime(raw, fmt).date()
@@ -88,6 +97,8 @@ def _parse_amount(v):
     try:
         amt = Decimal(raw)
     except InvalidOperation:
+        return None, f"'{_s(v)}' is not a valid amount"
+    if not amt.is_finite():
         return None, f"'{_s(v)}' is not a valid amount"
     if amt < 0:
         return None, "Amount cannot be negative"
@@ -143,10 +154,59 @@ class _Lookups:
         return None, None, f"Account '{code}' not found as CC code or Ledger code"
 
 
+class _Invoices:
+    """The invoices named in the file. What a voucher uses is gone for the next ones."""
+
+    def __init__(self, project_code, numbers, lock):
+        self.by_no = {}
+        self.data = {}
+        for kind in REF if numbers else ():
+            bills = find_by_no(kind, project_code, numbers, lock)
+            ids = [b.id for b in bills]
+            f, held, cuts = figures(kind, bills), held_on(kind, ids), journal_cuts(kind, ids)
+            for b in bills:
+                self.by_no.setdefault(self._plain(invoice_no(kind, b)), []).append((kind, b))
+                self.data[kind, b.id] = {"f": f[b.id], "held": dict(held.get(b.id, {})), "cut": cuts.get(b.id, ZERO)}
+
+    @staticmethod
+    def _plain(no):
+        return _s(no).upper().lstrip("0")
+
+    def find(self, no, vendor_ids):
+        found = self.by_no.get(self._plain(no), [])
+        exact = [x for x in found if _s(invoice_no(*x)).upper() == no.upper()]
+        found = exact or found
+        if not found:
+            raise ValueError(f"Invoice No '{no}' not found in this project")
+        # a sale and a purchase invoice can have the same number: the party line tells which one
+        mine = [x for x in found if self.data[x[0], x[1].id]["f"]["partyId"] in vendor_ids] or found
+        live = [x for x in mine if x[1].workflow_status == "Approved"] or mine
+        if len(live) > 1:
+            names = " or ".join(f"{LABEL[k]} of {self.data[k, b.id]['f']['partyName']}" for k, b in live[:3])
+            raise ValueError(f"Invoice No '{no}' can be the {names}: add the line of its party")
+        return live[0]
+
+    def use(self, no, entry_date, lines, clients):
+        """Check the lines on the invoice and keep the amount. Returns what the screen shows."""
+        kind, bill = self.find(no, {l["vendorId"] for l in lines if l.get("vendorId")})
+        check_usable(kind, bill)
+        d = self.data[kind, bill.id]
+        f = d["f"]
+        net = check_lines_on(kind, f, entry_date, lines, clients, lambda: (d["held"], d["cut"]))
+        before = f["_open"]
+        if net > 0:                                    # a draft that gives back counts only once approved
+            f["_open"] -= net
+            d["cut"] += net
+        for cc_id, amount in given_back(kind, lines).items():
+            d["held"][cc_id] = d["held"].get(cc_id, ZERO) - amount
+        return {"refBillType": REF[kind], "refBillId": bill.id, "invoiceNo": f["invoiceNo"],
+                "partyName": f["partyName"], "remaining": float(before), "after": float(before - net)}
+
+
 # ── core validation ──────────────────────────────────────────────
 
-def _validate(rows):
-    """Group rows into vouchers and validate. Pure function except lookups."""
+def _validate(rows, project_code, lock=False):
+    """Group rows into vouchers and validate. lock: keep the invoices until the vouchers are saved."""
     # pre-normalise
     norm = []
     cc_codes, vendor_codes = set(), set()
@@ -163,6 +223,7 @@ def _validate(rows):
             "accountCode": code,
             "debit":       _s(r.get("debit")),
             "credit":      _s(r.get("credit")),
+            "invoiceNo":   _s(r.get("invoiceNo")),
             "remarks":     _s(r.get("remarks")),
             "_type":       acc_type,
             "_typeBad":    bool(acc_type_raw) and acc_type is None,
@@ -175,6 +236,7 @@ def _validate(rows):
         norm.append(n)
 
     lk = _Lookups(cc_codes, vendor_codes)
+    invoices = _Invoices(project_code, {n["invoiceNo"] for n in norm if n["invoiceNo"]}, lock)
 
     groups = {}
     order = []
@@ -190,6 +252,9 @@ def _validate(rows):
         g_rows = groups[ref]
         v_errors = []
         dates = set()
+        clients = {}
+        numbers = {n["invoiceNo"].upper(): n["invoiceNo"] for n in g_rows if n["invoiceNo"]}
+        link = None
         remarks = ""
         tot_dr = Decimal("0")
         tot_cr = Decimal("0")
@@ -208,7 +273,10 @@ def _validate(rows):
             elif not d:
                 errs.append(f"Invalid date '{n['date']}' (use DD-MM-YYYY)")
             else:
-                dates.add(d)
+                try:
+                    dates.add(parse_entry_date(d, "Date"))
+                except ValueError as e:
+                    errs.append(str(e))
 
             # amounts
             dr_amt, e1 = _parse_amount(n["debit"])
@@ -263,6 +331,8 @@ def _validate(rows):
                     account_id, account_name = obj.id, obj.cc_name
                 else:
                     account_id, account_name = obj.id, obj.ledger_name
+                    if obj.is_debtor:
+                        clients[obj.id] = obj.ledger_name
 
             if n["remarks"] and not remarks:
                 remarks = n["remarks"]
@@ -284,6 +354,7 @@ def _validate(rows):
                 # error rows echo raw input so the user can correct it in place
                 "debit":        n["debit"]  if errs else (float(dr_amt) if side == "Dr" else 0),
                 "credit":       n["credit"] if errs else (float(cr_amt) if side == "Cr" else 0),
+                "invoiceNo":    n["invoiceNo"],
                 "remarks":      n["remarks"],
                 "errors":       errs,
             })
@@ -300,11 +371,27 @@ def _validate(rows):
                 v_errors.append(f"Not balanced: Debit {tot_dr:,.2f} ≠ Credit {tot_cr:,.2f} (diff {abs(tot_dr - tot_cr):,.2f})")
         if len(g_rows) > 200:
             v_errors.append("A voucher can have at most 200 lines")
+        if len(numbers) > 1:
+            v_errors.append("A voucher can have only one Invoice No")
+        elif not numbers:
+            try:
+                check_no_client(clients)
+            except ValueError:
+                v_errors.append(f"{next(iter(clients.values()))} is a client: enter the Invoice No of the sale invoice")
+        elif not row_errors and not v_errors:          # last: only a voucher that is fine uses the invoice
+            try:
+                link = invoices.use(next(iter(numbers.values())), next(iter(dates)),
+                                    [{"ccId" if r["accountType"] == "CC" else "vendorId": r["accountId"],
+                                      "debitAmount": r["debit"], "creditAmount": r["credit"]} for r in out_rows], clients)
+            except ValueError as e:
+                v_errors.append(str(e))
 
         vouchers.append({
             "voucherRef":  "" if ref.startswith("__row") else ref,
             "date":        _fmt(next(iter(dates))) if len(dates) == 1 else None,
             "remarks":     remarks,
+            "invoiceNo":   next(iter(numbers.values()), ""),
+            "invoice":     link,
             "totalDebit":  float(tot_dr),
             "totalCredit": float(tot_cr),
             "lineCount":   len(g_rows),
@@ -353,7 +440,7 @@ def validate_bulk_journal(data, user_id):
         project, rows, err = _precheck(data, user_id)
         if err:
             return err
-        vouchers = _validate(rows)
+        vouchers = _validate(rows, project.project_code)
         if len(vouchers) > MAX_VOUCHERS:
             return res(f"Too many vouchers ({len(vouchers)}). Max {MAX_VOUCHERS} per upload.", [], 400)
         return res("Validated", {"summary": _summary(vouchers), "vouchers": vouchers}, 200)
@@ -370,60 +457,56 @@ def import_bulk_journal(data, user_id):
         project, rows, err = _precheck(data, user_id)
         if err:
             return err
-        vouchers = _validate(rows)
+        vouchers = _validate(rows, project.project_code, lock=True)
         if len(vouchers) > MAX_VOUCHERS:
+            db.session.rollback()
             return res(f"Too many vouchers ({len(vouchers)}). Max {MAX_VOUCHERS} per upload.", [], 400)
 
-        from app.modules.finance.journal_entry.service import _generate_voucher_no
+        from app.modules.finance.journal_entry.service import next_voucher_nos
 
-        created, failed = [], []
-        for v in vouchers:
-            if not v["valid"]:
-                failed.append(v)
-                continue
-            try:
-                entry = JournalEntryMaster(
-                    voucher_no      = _generate_voucher_no("new_voucher"),
-                    journal_uuid    = str(_uuid.uuid4()),
-                    entry_date      = datetime.strptime(v["date"], "%Y-%m-%d").date(),
-                    project_code    = project.project_code,
-                    entry_mode      = "new_voucher",
-                    remarks         = v["remarks"] or None,
-                    total_debit     = Decimal(str(v["totalDebit"])),
-                    total_credit    = Decimal(str(v["totalCredit"])),
-                    workflow_status = "Draft",
-                    current_level   = 0,
-                    locked          = False,
-                    created_by      = user_id,
-                )
-                db.session.add(entry)
-                db.session.flush()
-                for sl, r in enumerate(v["rows"], start=1):
-                    t = r["accountType"]
-                    db.session.add(JournalEntryLine(
-                        journal_id    = entry.id,
-                        sl_no         = sl,
-                        account_type  = t,
-                        dr_cr         = r["drCr"],
-                        cc_id         = r["accountId"] if t == "CC" else None,
-                        vendor_id     = r["accountId"] if t == "Vendor" else None,
-                        debit_amount  = Decimal(str(r["debit"] or 0)),
-                        credit_amount = Decimal(str(r["credit"] or 0)),
-                    ))
-                db.session.commit()
-                created.append({
-                    "voucherRef":  v["voucherRef"],
-                    "id":          entry.id,
-                    "voucherNo":   entry.voucher_no,
-                    "date":        v["date"],
-                    "amount":      v["totalDebit"],
-                    "lineCount":   v["lineCount"],
-                })
-            except Exception as e:
-                db.session.rollback()
-                v["valid"] = False
-                v["errors"] = v["errors"] + [f"Could not save: {e}"]
-                failed.append(v)
+        # All good vouchers are saved together: after an error nothing is half saved,
+        # and the same file can be sent again.
+        good = [v for v in vouchers if v["valid"]]
+        failed = [v for v in vouchers if not v["valid"]]
+        entries = []
+        for v, number in zip(good, next_voucher_nos("new_voucher", len(good)) if good else ()):
+            link = v["invoice"] or {}
+            entries.append(JournalEntryMaster(
+                voucher_no      = number,
+                journal_uuid    = str(_uuid.uuid4()),
+                entry_date      = datetime.strptime(v["date"], "%Y-%m-%d").date(),
+                project_code    = project.project_code,
+                entry_mode      = "new_voucher",
+                remarks         = v["remarks"] or None,
+                total_debit     = Decimal(str(v["totalDebit"])),
+                total_credit    = Decimal(str(v["totalCredit"])),
+                ref_bill_type   = link.get("refBillType"),
+                ref_bill_id     = link.get("refBillId"),
+                workflow_status = "Draft",
+                current_level   = 0,
+                locked          = False,
+                created_by      = user_id,
+                lines           = [JournalEntryLine(
+                    sl_no         = sl,
+                    account_type  = r["accountType"],
+                    dr_cr         = r["drCr"],
+                    cc_id         = r["accountId"] if r["accountType"] == "CC" else None,
+                    vendor_id     = r["accountId"] if r["accountType"] == "Vendor" else None,
+                    debit_amount  = Decimal(str(r["debit"] or 0)),
+                    credit_amount = Decimal(str(r["credit"] or 0)),
+                ) for sl, r in enumerate(v["rows"], start=1)],
+            ))
+        db.session.add_all(entries)
+        db.session.flush()
+        created = [{
+            "voucherRef":  v["voucherRef"],
+            "id":          e.id,
+            "voucherNo":   e.voucher_no,
+            "date":        v["date"],
+            "amount":      v["totalDebit"],
+            "lineCount":   v["lineCount"],
+        } for v, e in zip(good, entries)]
+        db.session.commit()
 
         msg = f"{len(created)} journal entr{'y' if len(created) == 1 else 'ies'} created as Draft"
         if failed:
@@ -439,4 +522,4 @@ def import_bulk_journal(data, user_id):
         }, 200)
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 500)
+        return res(f"Nothing was saved, please import again. {e}", [], 500)

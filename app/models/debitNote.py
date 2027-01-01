@@ -12,6 +12,8 @@ class DebitNoteMaster(db.Model):
     entry_date   = db.Column(db.Date, nullable=False)
     project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False)
 
+    # the purchase invoice the note is made on. brr_id: notes made before 01-01-2027
+    purchase_bill_id = db.Column(db.Integer, db.ForeignKey("purchase_bill_master.id"), nullable=True, index=True)
     brr_id      = db.Column(db.Integer, db.ForeignKey("brr_master.id"), nullable=True)
 
     vendor_id   = db.Column(db.Integer, db.ForeignKey("vendors.id"), nullable=True)
@@ -44,6 +46,7 @@ class DebitNoteMaster(db.Model):
 
     project   = db.relationship("Project",      backref="debit_notes")
     brr       = db.relationship("BrrMaster",    foreign_keys=[brr_id])
+    purchase_bill = db.relationship("PurchaseBillMaster", foreign_keys=[purchase_bill_id])
     vendor    = db.relationship("Vendor",       foreign_keys=[vendor_id])
     items     = db.relationship("DebitNoteItem", backref="debit_note", cascade="all,delete-orphan", order_by="DebitNoteItem.sl_no")
     gst_lines = db.relationship("DebitNoteGst",  backref="debit_note", cascade="all,delete-orphan", order_by="DebitNoteGst.id")
@@ -61,8 +64,10 @@ class DebitNoteItem(db.Model):
     debit_note_id = db.Column(db.Integer, db.ForeignKey("debit_note_master.id"), nullable=False)
 
     sl_no        = db.Column(db.Integer,        nullable=False)
-    cc_code      = db.Column(db.String(50),     nullable=True)
+    cc_code      = db.Column(db.String(50),     nullable=True)   # account in CC master the amount goes back to
     cc_name      = db.Column(db.String(200),    nullable=True)
+    reason_code  = db.Column(db.String(20),     nullable=True)   # why: DN-01 … (finance/invoices/reasons.py)
+    reason       = db.Column(db.String(200),    nullable=True)
     description  = db.Column(db.Text,           nullable=True)
     basic_amount = db.Column(db.Numeric(14, 2), default=0)
     gst_percent  = db.Column(db.Numeric(5, 2),  default=0)

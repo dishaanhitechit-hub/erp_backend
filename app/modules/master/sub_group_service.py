@@ -2,6 +2,7 @@
 #   Group -> Sub Group (level 0) -> Sub Group 1 (level 1) -> Sub Group 2 (level 2)
 # Code: optional on input. Typed codes are saved in UPPERCASE; empty -> auto code.
 # Codes are unique across all sub groups.
+from app.modules.master import journal_adjust
 from app.utils.date_utils import created_ts
 import re
 
@@ -156,6 +157,8 @@ def row(sub):
         "budgetSectionLabel": section_label(sub.budget_section),
         # what applies when this one is not set: nearest flagged parent, else the group
         "budgetSectionInherited": _inherited_section(sub),
+        "adjustWith": sub.adjust_with,
+        "adjustWithInherited": journal_adjust.inherited(sub.parent, sub.group),
     }
 
 
@@ -260,6 +263,7 @@ def create_sub_group(data):
             group_id=group_id,
             parent_id=parent.id if parent else None,
             level=parent.level + 1 if parent else 0,
+            adjust_with=journal_adjust.clean(data.get("adjustWith")),
             created_by=created_by,
         )
         try:
@@ -327,6 +331,8 @@ def update_sub_group(subGroupId, data):
     _set_levels(sub, new_level)
     if data.get("status"):
         sub.status = data.get("status")
+    if "adjustWith" in data:
+        sub.adjust_with = journal_adjust.clean(data.get("adjustWith"))
     # budget_section is read-only here (system-set); never taken from the request
     try:
         db.session.commit()
