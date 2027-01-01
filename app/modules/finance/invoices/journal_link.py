@@ -13,13 +13,16 @@ from collections import defaultdict
 from decimal import Decimal
 
 from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 
 from app.extensions import db
+from app.models.cc_code import CCCode
 from app.models.journalEntry import JournalEntryLine, JournalEntryMaster
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.purchaseBill import PurchaseBillMaster
 from app.models.saleBill import SaleBillMaster
 from app.models.vendor import Vendor
+from app.modules.master import journal_adjust
 
 DEAD = ("Rejected", "Cancelled")
 ZERO = Decimal("0.00")
@@ -148,7 +151,7 @@ def check_link(ref_type, ref_id, project_code, entry_mode, entry_date, lines, ex
         raise ValueError("A journal made on an invoice can't be recurring")
     bill = lock_invoice(kind, ref_id, project_code)
     f = figures(kind, [bill], exclude_journal=exclude_id)[bill.id]
-    check_lines_on(kind, f, entry_date, lines, clients,
+    check_lines_on(kind, f, entry_date, lines, clients, load_ccs(l.get("ccId") for l in lines),
                    lambda: (held_by_cc(kind, bill.id, exclude_id),
                             journal_cuts(kind, [bill.id], exclude_id).get(bill.id, ZERO)))
     return bill
@@ -175,9 +178,28 @@ def given_back(kind, lines):
     return {k: v for k, v in out.items() if v > 0}
 
 
-def check_lines_on(kind, f, entry_date, lines, clients, held_and_cut):
+def load_ccs(ids):
+    """{id: CC} with its group and sub group, for check_lines_on()."""
+    ids = {int(i) for i in ids if i}
+    return {c.id: c for c in CCCode.query.options(joinedload(CCCode.group), joinedload(CCCode.sub_group))
+            .filter(CCCode.id.in_(ids))} if ids else {}
+
+
+def _check_cc(kind, cc, held):
+    """Only accounts marked for this kind of invoice (CC / Sub Group / Group Master, 'Journal Adjust'):
+    TDS, retention, hold … A CC that holds an amount can always give it back, also after the mark is gone."""
+    use = journal_adjust.effective(cc)
+    if use in ("both", "sales" if kind == "sale" else "purchase") or held.get(cc.id, ZERO) > 0:
+        return
+    raise ValueError(f"{cc.cc_code} {cc.cc_name or ''}".strip() + f" can't be used in a journal on a {LABEL[kind]}. For a change of price, "
+                     f"quantity or work make a {'credit' if kind == 'sale' else 'debit'} note. An account for TDS, hold or deduction "
+                     "needs 'Journal Adjust' in CC Master")
+
+
+def check_lines_on(kind, f, entry_date, lines, clients, ccs, held_and_cut):
     """
-    The rules for lines on one invoice, with its figures() already loaded; returns what they take off it.
+    The rules for lines on one invoice, with its figures() and the CCs of the lines ({id: CC}) already
+    loaded; returns what they take off it.
     held_and_cut() → ({cc id: held}, amount journals took off), asked only when something is given back.
     """
     party, name, no = f["partyId"], f["partyName"], f["invoiceNo"]
@@ -195,14 +217,15 @@ def check_lines_on(kind, f, entry_date, lines, clients, held_and_cut):
                          f"on the {'Dr' if kind == 'purchase' else 'Cr'} side")
     if net > f["_open"]:
         raise ValueError(f"{net:,.2f} is more than the {max(f['_open'], ZERO):,.2f} remaining on invoice {no}")
+    held, cut = held_and_cut() if net < 0 else ({}, ZERO)
+    for l in lines:
+        if l.get("ccId"):
+            _check_cc(kind, ccs[int(l["ccId"])], held)
     if net < 0:
-        held, cut = held_and_cut()
         for cc_id, amount in given_back(kind, lines).items():
             there = max(held.get(cc_id, ZERO), ZERO)
             if amount > there:
-                from app.models.cc_code import CCCode
-                cc = CCCode.query.get(cc_id)
-                raise ValueError(f"Only {there:,.2f} is held on {cc.cc_code if cc else cc_id} "
+                raise ValueError(f"Only {there:,.2f} is held on {ccs[cc_id].cc_code} "
                                  f"for invoice {no}; {amount:,.2f} can't be given back")
         if -net > max(cut, ZERO):
             raise ValueError(f"More is given back than journals took off invoice {no}")

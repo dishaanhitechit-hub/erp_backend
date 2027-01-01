@@ -27,6 +27,7 @@ from datetime import datetime, date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 
 from app.extensions import db
 from app.response import res
@@ -115,7 +116,8 @@ class _Lookups:
     def __init__(self, codes_cc, codes_vendor):
         self.cc = {}
         if codes_cc:
-            for c in CCCode.query.filter(func.upper(CCCode.cc_code).in_(codes_cc)).all():
+            for c in (CCCode.query.options(joinedload(CCCode.group), joinedload(CCCode.sub_group))
+                      .filter(func.upper(CCCode.cc_code).in_(codes_cc)).all()):
                 self.cc[c.cc_code.upper()] = c
         self.vendor = {}
         self.vendor_by_name = {}
@@ -157,7 +159,8 @@ class _Lookups:
 class _Invoices:
     """The invoices named in the file. What a voucher uses is gone for the next ones."""
 
-    def __init__(self, project_code, numbers, lock):
+    def __init__(self, project_code, numbers, lock, ccs):
+        self.ccs = ccs
         self.by_no = {}
         self.data = {}
         for kind in REF if numbers else ():
@@ -192,7 +195,7 @@ class _Invoices:
         check_usable(kind, bill)
         d = self.data[kind, bill.id]
         f = d["f"]
-        net = check_lines_on(kind, f, entry_date, lines, clients, lambda: (d["held"], d["cut"]))
+        net = check_lines_on(kind, f, entry_date, lines, clients, self.ccs, lambda: (d["held"], d["cut"]))
         before = f["_open"]
         if net > 0:                                    # a draft that gives back counts only once approved
             f["_open"] -= net
@@ -236,7 +239,8 @@ def _validate(rows, project_code, lock=False):
         norm.append(n)
 
     lk = _Lookups(cc_codes, vendor_codes)
-    invoices = _Invoices(project_code, {n["invoiceNo"] for n in norm if n["invoiceNo"]}, lock)
+    invoices = _Invoices(project_code, {n["invoiceNo"] for n in norm if n["invoiceNo"]}, lock,
+                         {c.id: c for c in lk.cc.values()})
 
     groups = {}
     order = []

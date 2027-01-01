@@ -9,7 +9,7 @@ from .balance import (
     NOTE, active_invoices, figures, get_invoice, held_by_cc, invoice_date, party_of, public,
 )
 from .journal_link import DEAD, KIND, REF, ZERO, d2, journal_effect
-from .reasons import REASONS
+from .reasons import reason_rows
 
 GST_TYPES = ("IGST", "CGST", "SGST")
 
@@ -101,22 +101,49 @@ def gst_of(bill):
     return types, percent
 
 
+def accounts_of(kind, bill, exclude_note=None):
+    """
+    {CC code: {ccCode, ccName, basicAmount, remainingBasic, gstRates}} of an invoice. remainingBasic is
+    without what its other notes already took from the CC. An invoice whose lines carry no rate of
+    their own (purchase) has one rate, the one of its GST rows.
+    """
+    from sqlalchemy import func
+    from app.extensions import db
+    types, percent = gst_of(bill)
+    own_rate = any(d2(getattr(i, "gst_percent", None)) > 0 for i in bill.items)
+    out = {}
+    for i in bill.items:
+        if not i.cc_code:
+            continue
+        row = out.setdefault(i.cc_code.upper(), {"ccCode": i.cc_code, "ccName": i.cc_name, "basicAmount": ZERO, "gstRates": set()})
+        row["basicAmount"] += d2(i.basic_amount)
+        row["gstRates"].add(ZERO if not types else d2(i.gst_percent) if own_rate else percent)
+    N, fk = NOTE[kind]
+    Item = N.items.property.mapper.class_
+    q = (db.session.query(func.upper(Item.cc_code), func.sum(Item.basic_amount)).select_from(N).join(N.items)
+         .filter(fk == bill.id, N.workflow_status.notin_(DEAD)))
+    if exclude_note:
+        q = q.filter(N.id != exclude_note)
+    used = dict(q.group_by(func.upper(Item.cc_code)).all())
+    for code, row in out.items():
+        row["remainingBasic"] = max(row["basicAmount"] - d2(used.get(code)), ZERO)
+        row["gstRates"] = sorted(row["gstRates"], reverse=True)
+    return out
+
+
 def invoice_detail(kind, bill, exclude_note=None, exclude_journal=None):
     """All a form needs about one invoice: figures, its CCs and how GST stands on it."""
     f = figures(kind, [bill], exclude_note, exclude_journal)[bill.id]
     types, percent = gst_of(bill)
-    ccs = {}
-    for i in bill.items:
-        if i.cc_code:
-            row = ccs.setdefault(i.cc_code, {"ccCode": i.cc_code, "ccName": i.cc_name, "basicAmount": 0.0,
-                                             "gstPercent": float(getattr(i, "gst_percent", None) or percent) if types else 0.0})
-            row["basicAmount"] = round(row["basicAmount"] + float(i.basic_amount or 0), 2)
+    ccs = [{**c, "basicAmount": float(c["basicAmount"]), "remainingBasic": float(c["remainingBasic"]),
+            "gstRates": [float(r) for r in c["gstRates"]], "gstPercent": float(c["gstRates"][0])}
+           for c in accounts_of(kind, bill, exclude_note).values()]
     return {
         **_brief(kind, bill, f),
         "remainingBasic": float(max(d2(bill.basic_amount) - f["_note_basic"], ZERO)),
         "remainingGst": float(max(d2(bill.gst_amount) - f["_note_gst"], ZERO)),
         "gstTypes": types, "gstPercent": float(percent) if types else 0.0,
-        "ccs": list(ccs.values()),
+        "ccs": ccs,
         "heldByCc": {str(k): float(v) for k, v in held_by_cc(kind, bill.id, exclude_journal).items() if v > 0},
     }
 
@@ -138,7 +165,7 @@ def get_invoice_detail(data):
 
 def reason_list(data):
     try:
-        return res("Reasons fetched", [{"code": c, "name": n} for c, n in REASONS[kind_of(data.get("type"))].items()], 200)
+        return res("Reasons fetched", reason_rows(kind_of(data.get("type"))), 200)
     except ValueError as e:
         return res(str(e), [], 400)
 

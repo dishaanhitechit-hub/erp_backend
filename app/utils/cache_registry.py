@@ -21,6 +21,10 @@ tables skips the cache, so a request never sees the committed (older) state
 of something it has just changed itself.
 """
 
+import hashlib
+import os
+from functools import lru_cache
+
 from flask import current_app
 
 from app.utils import cache
@@ -123,6 +127,19 @@ def ttl(namespace):
         return cache.default_ttl()
 
 
+@lru_cache(maxsize=1)
+def schema_tag():
+    """Short name of the set of migrations this program came with. A migration writes with plain SQL,
+    which the invalidation does not see, and can add fields to the rows: with the tag in the key a
+    deploy with a new migration never shows lists saved before it."""
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "migrations", "versions")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".py"))
+    except OSError:
+        return "0"
+    return hashlib.sha256("|".join(names).encode()).hexdigest()[:8]
+
+
 def cached_list(namespace, params, loader):
     """Cache-aside for a registered list: returns the rows (a JSON-ready list).
 
@@ -135,7 +152,7 @@ def cached_list(namespace, params, loader):
         return loader()
     params = params or {}
     picked = {p: params.get(p) for p in res_cfg["params"]}
-    k = cache.versioned_key(namespace, "list", cache.args_hash(picked))
+    k = cache.versioned_key(namespace, "list", schema_tag(), cache.args_hash(picked))
     return cache.get_or_set(k, loader, ttl(namespace))
 
 

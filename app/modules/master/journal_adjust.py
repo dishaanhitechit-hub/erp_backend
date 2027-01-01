@@ -1,11 +1,11 @@
 """
-"Journal adjust with": which accounts the journal offers first when it adjusts an invoice (TDS,
+"Journal adjust with": which accounts a journal can use when it is made on an invoice (TDS,
 retention, hold, client deduction …). Set on a Group, a Sub Group or a CC code:
 
     'sales' | 'purchase' | 'both' | 'none' (not used)        empty = as its group says
 
 A CC's own setting wins, then its nearest Sub Group, then its Group. So every CC added later under a
-marked group is offered without touching the program, and renaming or moving a group changes nothing.
+marked group can be used without touching the program, and renaming or moving a group changes nothing.
 """
 
 VALUES = ("sales", "purchase", "both", "none")
