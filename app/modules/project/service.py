@@ -15,9 +15,10 @@ def enter_project(project_code, user_id):
     project = Project.query.filter_by(project_code=project_code).first()
     user = User.query.get(user_id)
 
+    rights = get_user_permissions(project.id, user.id)
     permissions = {
         key: value
-        for key, value in get_user_permissions(project.id, user.id).items()
+        for key, value in rights.items()
         # HRMS pages that only an HR login opens: the right alone gives nothing here
         if value is True and key.split(".")[0] not in HR_ONLY
     }
@@ -26,6 +27,10 @@ def enter_project(project_code, user_id):
         for key, value in permissions.items()
         if not key.endswith(".APPROVER")
     }
+    # Recruitment holders had the Gang Tracker before it got its own right; Recruitment itself is HR's now
+    for action in ("VIEW", "EDIT"):
+        if rights.get(f"recruitment.{action}") is True:
+            token_permissions[f"hr_gang_tracker.{action}"] = True
 
     # same login ("sid"), so logging out ends this token too
     # and a Master ID inside this account stays in the same visit, with the same end

@@ -114,7 +114,7 @@ def _check_login(identifier, password):
     return None, False, min(waits)   # 0 when at least one of them could still be tried
 
 
-def login_user(loginUserName, password, web=False):
+def login_user(loginUserName, password, hr_screens=False):
     user, as_hr, wait = _check_login(str(loginUserName or ""), str(password or ""))
 
     if wait:
@@ -125,8 +125,8 @@ def login_user(loginUserName, password, web=False):
         return res("This login is deactivated. Please contact your admin.", code=401)
 
     from app.modules.hr import access
-    if as_hr and not web:        # the phone apps have no HR screens
-        return res("The HR login works only on the web. Use your normal login ID here.", code=403)
+    if as_hr and not hr_screens:        # the ERP app has no HR screens
+        return res("The HR login works only on the web and in Edox Flow. Use your normal login ID here.", code=403)
     hr = access.login_claims(user) if as_hr else {}
 
     #  info in token

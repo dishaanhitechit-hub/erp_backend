@@ -14,7 +14,8 @@ def login():
     password = data.get("password")
 
     # an HR mail ID opens HR, any other login ID the normal ERP
-    return login_user(loginUserName, password, web=data.get("web") is True)
+    # the web and Edox Flow have HR screens, the ERP app has none
+    return login_user(loginUserName, password, hr_screens=data.get("web") is True or data.get("app") == "edox_flow")
 
 
 @auth_bp.route("/logout", methods=["POST"])

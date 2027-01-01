@@ -1,8 +1,7 @@
 """Who is HR.
 
 One person, two logins, which the super admin makes in Settings > User ID & Password:
-  * User  login ID + password: the normal ERP. In HRMS: own records, plus the limited work a page
-          right gives (SHARED).
+  * User  login ID + password: the normal ERP. In HRMS: own records only.
   * HR    HR mail ID + its own password (users.hr_login_email, hr_password_hash): the whole HRMS, for
           every project. Pages with salary figures (PAY) also need the Payroll tick.
 Both belong to the same user row, so HR still cannot decide on their own salary, leave or attendance.
@@ -10,13 +9,9 @@ Both belong to the same user row, so HR still cannot decide on their own salary,
 An HR login's token carries hr = true and hrp = the Payroll tick. app/utils/login_token.py compares
 both with the user on every request, so taking the tick away ends that login at once.
 
-Outside an HR login the rights from Settings > Role & Designation never make anybody HR:
-  HR_ONLY pages  nothing beyond the person's own records (and a manager's own approvals)
-  SHARED pages   recruitment: see vacancies and candidates without salary, raise a vacancy as a draft
-                 onboarding: tick off tasks that are not HR's
-                 employee master: the directory, no personal or salary details
-                 performance: reviews and discipline cases of the people reporting to them
-                 circular / notice: write drafts, HR publishes
+Outside an HR login the rights from Settings > Role & Designation open no HR page at all (HR_ONLY).
+What stays for everybody, without any right: own attendance, leave, payslip, KRA, score and notices, the
+leave, comp-off and KRA decisions of a reporting manager, and the Organization Structure.
 """
 import re
 
@@ -26,9 +21,8 @@ from app.extensions import db
 from app.response import res
 
 PAY = {"payroll", "statutory_compliance", "offer_letter", "appointment_letter", "employee_fnf"}
-HR_ONLY = PAY | {"hr_attendance", "leave", "fy_kra"}
-SHARED = {"recruitment", "onboarding", "employee_management", "employee_master", "performance_appraisal",
-          "circular", "notice"}
+HR_ONLY = PAY | {"hr_attendance", "leave", "fy_kra", "recruitment", "onboarding", "employee_management",
+                 "employee_master", "performance_appraisal", "circular", "notice"}
 # opened from an HR login too, but their rights do not make anybody HR
 ALSO = {"org_structure", "hr_gang_tracker", "it_office_asset", "travel_expense"}
 PAY_FIELDS = ("ctc_annual", "basic_monthly", "hra_monthly", "special_allowance", "other_allowances", "pf_applicable",
@@ -67,7 +61,7 @@ def holds(page, action):
 
 def login_claims(user):
     """Extra claims of an HR login."""
-    pages = HR_ONLY | SHARED | ALSO
+    pages = HR_ONLY | ALSO
     if not user.hr_payroll:
         pages = pages - PAY
     perms = {f"{p}.{a}": True for p in sorted(pages) for a in ("VIEW", "EDIT")}
@@ -123,7 +117,7 @@ def list_access():
     from app.models.user import User
     from app.modules.hr.timeoff.common import edit_holders
     pages = {}
-    for p in sorted(HR_ONLY | SHARED):
+    for p in sorted(HR_ONLY):
         for u in edit_holders(p):
             pages.setdefault(u, []).append(p)
     users = User.query.filter(User.is_active.isnot(False)).order_by(User.username).all()

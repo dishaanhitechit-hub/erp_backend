@@ -5,8 +5,8 @@ from .service import list_members, get_member, create_member, update_member, del
 
 gang_tracker_bp = Blueprint("gang_tracker", __name__)
 
-# its own page right; Recruitment holders keep the access they had before it existed
-PAGES = ("hr_gang_tracker", "recruitment")
+# its own page right; Recruitment holders get it on entering a project (project/service.py), as before it existed
+PAGES = "hr_gang_tracker"
 
 
 @gang_tracker_bp.route("", methods=["GET"])
