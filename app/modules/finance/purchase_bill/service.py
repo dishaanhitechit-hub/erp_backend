@@ -2,6 +2,8 @@ from app.utils.date_utils import created_ts
 from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import joinedload
+
 from app.extensions import db
 from app.utils.pagination import paginate_query
 from datetime import datetime, date
@@ -741,13 +743,19 @@ def get_purchase_bill_list(data):
                 )
             )
 
-        rows = paginate_query(query.order_by(PurchaseBillMaster.id.desc()))[0]
+        rows = paginate_query(query.options(joinedload(PurchaseBillMaster.vendor), joinedload(PurchaseBillMaster.creator))
+                              .order_by(PurchaseBillMaster.id.desc()))[0]
+        # paid and balance as the payment screen and the invoice report have them (approved tax bills only)
+        from app.modules.finance.invoices.balance import figures, is_proforma
+        open_on = figures("purchase", [r for r in rows if r.workflow_status == "Approved" and not is_proforma(r)])
 
         result = [
             {
                 "id":                 r.id,
                 "purchaseBillNo":     r.purchase_bill_no,
                 "mode":               r.mode,
+                "paidAmount":         open_on[r.id]["paidAmount"] if r.id in open_on else None,
+                "balance":            open_on[r.id]["remainingAmount"] if r.id in open_on else None,
                 "processingDate":     _fmt_date(r.processing_date),
                 "vendorId":           r.vendor_id,
                 "vendorName":         r.vendor.ledger_name if r.vendor else None,
