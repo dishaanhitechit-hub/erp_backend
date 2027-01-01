@@ -20,7 +20,7 @@ from app.models.debitNote import DebitNoteMaster
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.purchaseBill import PurchaseBillMaster
 from app.models.saleBill import SaleBillMaster, SaleBillSource
-from .journal_link import DEAD, LABEL, ZERO, d2, held_by_cc, journal_cuts  # noqa: F401 (held_by_cc: re-exported)
+from .journal_link import DEAD, LABEL, ZERO, d2, held_by_cc, journal_split  # noqa: F401 (held_by_cc: re-exported)
 
 MODEL = {"purchase": PurchaseBillMaster, "sale": SaleBillMaster}
 NOTE = {"purchase": (DebitNoteMaster, DebitNoteMaster.purchase_bill_id),
@@ -32,16 +32,18 @@ def is_proforma(bill):
 
 
 def notes_on(kind, bill_ids, exclude_id=None):
-    """{invoice id: {basic, gst, total}} of its debit / credit notes."""
+    """{invoice id: {basic, gst, total, waiting}} of its debit / credit notes; waiting = the part of
+    total that is not approved yet."""
     ids = {int(i) for i in bill_ids if i}
     if not ids:
         return {}
     N, fk = NOTE[kind]
-    q = (db.session.query(fk, func.sum(N.basic_amount), func.sum(N.gst_amount), func.sum(N.total_amount))
+    waiting = func.sum(db.case((N.workflow_status == "Approved", 0), else_=N.total_amount))
+    q = (db.session.query(fk, func.sum(N.basic_amount), func.sum(N.gst_amount), func.sum(N.total_amount), waiting)
          .filter(fk.in_(ids), N.workflow_status.notin_(DEAD)))
     if exclude_id:
         q = q.filter(N.id != exclude_id)
-    return {i: {"basic": d2(b), "gst": d2(g), "total": d2(t)} for i, b, g, t in q.group_by(fk)}
+    return {i: {"basic": d2(b), "gst": d2(g), "total": d2(t), "waiting": d2(w)} for i, b, g, t, w in q.group_by(fk)}
 
 
 # ── invoices ─────────────────────────────────────────────────────
@@ -119,7 +121,7 @@ def invoice_date(kind, bill):
 def figures(kind, bills, exclude_note=None, exclude_journal=None):
     """{invoice id: amounts} for many invoices in a fixed number of queries."""
     ids = [b.id for b in bills]
-    notes, journals = notes_on(kind, ids, exclude_note), journal_cuts(kind, ids, exclude_journal)
+    notes, (held, held_soon) = notes_on(kind, ids, exclude_note), journal_split(kind, ids, exclude_journal)
     if kind == "purchase":
         from app.modules.finance.advance_adjustment.service import adjusted_by_bill
         from app.modules.finance.bill_payment.open_amounts import payments_on_bills
@@ -137,7 +139,7 @@ def figures(kind, bills, exclude_note=None, exclude_journal=None):
     for b in bills:
         total, n = d2(b.total_invoice_amount), notes.get(b.id, {})
         p, g, a = d2(paid.get(b.id)), d2(in_progress.get(b.id)), d2(advance.get(b.id))
-        j, note = journals.get(b.id, ZERO), n.get("total", ZERO)
+        j, note = held.get(b.id, ZERO) + held_soon.get(b.id, ZERO), n.get("total", ZERO)
         party = party_of(kind, b)
         still = total - p - g - a - note - j
         out[b.id] = {
@@ -147,6 +149,9 @@ def figures(kind, bills, exclude_note=None, exclude_journal=None):
             "totalAmount": float(total), "paidAmount": float(p), "inProgressAmount": float(g),
             "advanceAmount": float(a), "noteAmount": float(note), "journalAmount": float(j),
             "remainingAmount": float(max(still, ZERO)),
+            # locked: on documents that are not approved yet; held: what approved journals can still give back
+            "lockedAmount": float(g + n.get("waiting", ZERO) + held_soon.get(b.id, ZERO)),
+            "heldAmount": float(max(held.get(b.id, ZERO), ZERO)),
             "_date": invoice_date(kind, b), "_open": still,
             "_note_basic": n.get("basic", ZERO), "_note_gst": n.get("gst", ZERO),
         }

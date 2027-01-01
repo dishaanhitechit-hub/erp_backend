@@ -52,13 +52,20 @@ def _brief(kind, bill, f):
 
 
 def invoice_list(data):
-    """?type&projectCode[&partyId&orderKey] — approved tax invoices with what remains on each."""
+    """
+    ?type&projectCode[&partyId&orderKey&giveBack&excludeNoteId&excludeJournalId] — approved tax invoices
+    with what remains on each. One used up by approved documents is finished and left out; one used up
+    only because of documents not approved yet stays (lockedAmount). giveBack=1 (journal) also keeps
+    the ones a hold can be given back on. exclude…: the document being edited does not lock its own.
+    """
     try:
         kind, project = kind_of(data.get("type")), (data.get("projectCode") or "").strip()
         if not project:
             return res("projectCode required", [], 400)
         bills = active_invoices(kind, project, data.get("partyId"))
-        f = figures(kind, bills)
+        f = figures(kind, bills, int(data.get("excludeNoteId") or 0), int(data.get("excludeJournalId") or 0))
+        bills = [b for b in bills if f[b.id]["remainingAmount"] > 0 or f[b.id]["lockedAmount"] > 0
+                 or (data.get("giveBack") and f[b.id]["heldAmount"] > 0)]
         rows = [_brief(kind, b, f[b.id]) for b in bills]
         if data.get("orderKey"):
             rows = [r for r in rows if any(o["key"] == data["orderKey"] for o in r["orders"])]
@@ -70,17 +77,18 @@ def invoice_list(data):
 
 
 def order_list(data):
-    """?type&projectCode[&partyId] — orders that have an approved tax invoice."""
-    answer, code = invoice_list({k: data.get(k) for k in ("type", "projectCode", "partyId")})
+    """?type&projectCode[&partyId&excludeNoteId] — orders with an invoice that invoice_list gives."""
+    answer, code = invoice_list({k: data.get(k) for k in ("type", "projectCode", "partyId", "excludeNoteId")})
     if code != 200:
         return answer, code
     out = {}
     for r in answer["data"]:
         for o in r["orders"]:
             row = out.setdefault(o["key"], {**o, "partyId": r["partyId"], "partyName": r["partyName"],
-                                            "partyGstin": r["partyGstin"], "invoiceCount": 0, "remainingAmount": 0.0})
+                                            "partyGstin": r["partyGstin"], "invoiceCount": 0, "remainingAmount": 0.0, "lockedAmount": 0.0})
             row["invoiceCount"] += 1
-            row["remainingAmount"] = round(row["remainingAmount"] + r["remainingAmount"], 2)
+            for k in ("remainingAmount", "lockedAmount"):
+                row[k] = round(row[k] + r[k], 2)
     return res("Orders fetched", list(out.values()), 200)
 
 
