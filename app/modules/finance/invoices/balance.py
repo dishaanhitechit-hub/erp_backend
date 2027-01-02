@@ -83,13 +83,21 @@ def check_usable(kind, bill):
 def find_by_no(kind, project_code, numbers, lock=False):
     """Invoices of a project with these numbers, whatever their status. Excel drops leading zeros
     (001 → 1), so the numbers are compared without them. lock: until the end of the transaction."""
-    wanted = {str(n).strip().upper().lstrip("0") for n in numbers if str(n or "").strip()}
-    if not wanted:
-        return []
+    return find_in_sites(kind, {project_code: numbers}, lock)
+
+
+def find_in_sites(kind, numbers, lock=False):
+    """find_by_no for {project: numbers} at once: a number only counts in its own project."""
     M = MODEL[kind]
-    no = M.purchase_bill_no if kind == "purchase" else M.sale_bill_no
-    ids = db.session.query(M.id).filter(M.project_code == project_code,
-                                        func.ltrim(func.upper(no), "0").in_(wanted)).order_by(M.id)
+    no = func.ltrim(func.upper(M.purchase_bill_no if kind == "purchase" else M.sale_bill_no), "0")
+    pairs = []
+    for project_code, some in numbers.items():
+        wanted = {str(n).strip().upper().lstrip("0") for n in some if str(n or "").strip()}
+        if wanted:
+            pairs.append(db.and_(M.project_code == project_code, no.in_(wanted)))
+    if not pairs:
+        return []
+    ids = db.session.query(M.id).filter(db.or_(*pairs)).order_by(M.id)
     ids = [i for i, in (ids.with_for_update() if lock else ids)]
     return _query(kind).filter(M.id.in_(ids)).populate_existing().all() if ids else []
 
@@ -99,9 +107,10 @@ def invoice_no(kind, bill):
 
 
 def active_invoices(kind, project_code, party_id=None):
-    """Approved tax invoices of a project, newest first."""
+    """Approved tax invoices of a project (or of a list of projects), newest first."""
     M = MODEL[kind]
-    q = _query(kind).filter(M.project_code == project_code, M.workflow_status == "Approved",
+    codes = [project_code] if isinstance(project_code, str) else list(project_code)
+    q = _query(kind).filter(M.project_code.in_(codes), M.workflow_status == "Approved",
                             ~func.lower(func.coalesce(M.mode, "")).contains("proforma"))
     if party_id:
         q = (q.filter(M.vendor_id == int(party_id)) if kind == "purchase" else
