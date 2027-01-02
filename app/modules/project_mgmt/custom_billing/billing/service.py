@@ -14,6 +14,7 @@ from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.cc_code import CCCode
 from app.models.uncertainAllocation import UncertainAllocationMaster, UncertifiedHoldRelease
 from app.modules.project_mgmt.custom_billing.og_sale_order.amendment import tag_rows as _tag_amendment_rows
+from app.modules.project_mgmt.custom_billing.signed_qty import cap, rest, within
 from app.modules.project_mgmt.custom_billing.uncertain_allocation.held_work import (
     follow_bill_qty, from_holds_payload, held_on_claims, open_holds, reclaimed_by_bill, reclaimed_rows,
 )
@@ -142,8 +143,12 @@ def _get_claimed_before(og_sale_order_no, project_code, bill_date=None, bill_id=
     for r in again:
         if r["fromClaimId"] in claims:
             claims[r["fromClaimId"]] -= r["amount"]
-    waiting = sum((max(amt - certified.get(cid, Decimal("0")), Decimal("0")) for cid, amt in claims.items()),
-                  Decimal("0"))
+    mixed = _bills_with_negative_lines(claims)
+    waiting = Decimal("0")
+    for cid, amt in claims.items():
+        left = amt - certified.get(cid, Decimal("0"))
+        # a deduction that is still to be certified lowers what the client has to certify
+        waiting += left if cid in mixed else max(left, Decimal("0"))
     qty = [{sl: Decimal(str(q or 0)) for sl, q in
             db.session.query(model.sl_no, func.sum(model.claim_qty))
             .join(BillingMaster, BillingMaster.id == model.billing_id).filter(*where).group_by(model.sl_no)}
@@ -152,8 +157,13 @@ def _get_claimed_before(og_sale_order_no, project_code, bill_date=None, bill_id=
         typ, sl = r["row"]
         rows = qty[1 if typ == "boq" else 0]
         if r["fromClaimId"] in claims and sl in rows:
-            rows[sl] = max(rows[sl] - r["qty"], Decimal("0"))
+            rows[sl] = rest(rows[sl], r["qty"])
     return waiting, qty[0], qty[1]
+
+
+def _bills_with_negative_lines(ids):
+    return {bid for model in (BillingItem, BillingBoqItem) for (bid,) in
+            db.session.query(model.billing_id).filter(model.billing_id.in_(list(ids)), model.claim_qty < 0).distinct()}
 
 
 def certified_before_by_bill(project_code):
@@ -272,13 +282,13 @@ def claim_certification_status_bulk(claim_bill_ids, exclude_id=None):
         for k, (qty, rate) in rows.items():
             a, p_ = a_map.get(k, Decimal("0")), p_map.get(k, Decimal("0"))
             h = held.get(k, (Decimal("0"), None))[0]
-            left = max(qty - a - p_ - h, Decimal("0"))
+            left = rest(qty, a + p_ + h)
             claim_amt += qty * rate
-            cert_amt += min(a, qty) * rate
-            prog_amt += min(p_, max(qty - a, Decimal("0"))) * rate
-            held_amt += min(h, max(qty - a - p_, Decimal("0"))) * rate
+            cert_amt += cap(a, qty) * rate
+            prog_amt += cap(p_, rest(qty, a)) * rate
+            held_amt += cap(h, rest(qty, a + p_)) * rate
             left_amt += left * rate
-            if left > Decimal("0.0001"):
+            if abs(left) > Decimal("0.0001"):
                 fully = False
         out[cid] = {
             "claimAmount": float(claim_amt), "certifiedAmount": float(cert_amt),
@@ -299,6 +309,8 @@ def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
     already certified (other bills) + held on an uncertified statement + this
     bill ≤ claimed qty. Otherwise the statement's difference (claim − certified)
     goes negative, or held work is revenue twice (as hold and as certified).
+    The certified total of a row stays between 0 and its claimed qty, so a negative claim
+    row is certified negative, and a negative qty takes back what was certified before.
     Raises ValueError listing every row that would exceed.
     """
     claim = _claim_qty_by_row(claim_bill_id)
@@ -306,7 +318,7 @@ def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
     on_statement = held_on_claims([claim_bill_id]).get(int(claim_bill_id), {})
     errors = []
     for k, qty in this_rows.items():
-        if qty <= 0:
+        if qty == 0:
             continue
         if k not in claim:
             errors.append(f"row {k[1]} is not on the claim bill")
@@ -314,8 +326,17 @@ def check_certified_within_claim(claim_bill_id, this_rows, exclude_id=None):
         claimed, lbl = claim[k]
         prev = done.get(k, Decimal("0"))
         held, statements = on_statement.get(k, (Decimal("0"), ()))
-        if prev + held + qty > claimed + Decimal("0.0001"):
-            left = max(claimed - prev - held, Decimal("0"))
+        if not within(prev + qty, claimed):
+            if claimed == 0:
+                errors.append(f"{lbl}: nothing is claimed on this row — you entered {qty.normalize():f}")
+                continue
+            if (prev + qty) * claimed < 0:
+                errors.append(f"{lbl}: claimed {claimed.normalize():f}, already certified {prev.normalize():f} — with "
+                              f"{qty.normalize():f} the certified total would be {(prev + qty).normalize():f}, it must "
+                              f"stay between 0 and {claimed.normalize():f}")
+                continue
+        if not within(prev + held + qty, claimed) and qty * claimed > 0:
+            left = rest(claimed, prev + held)
             on_hold = (f", {held.normalize():f} on Uncertified Statement {', '.join(sorted(statements))} — claim held "
                        "work again from there" if held else "")
             errors.append(f"{lbl}: only {left.normalize():f} left on the claim (claimed {claimed.normalize():f}, "
@@ -331,7 +352,7 @@ def check_claim_not_below_certified(claim_bill_id, claim_rows):
     errors = []
     for k, cert in done.items():
         new = claim_rows.get(k, Decimal("0"))
-        if cert > new + Decimal("0.0001"):
+        if not within(cert, new):
             errors.append(f"row {k[1]}: claim {new.normalize():f} is below the {cert.normalize():f} already certified")
     if errors:
         raise ValueError("Claim qty cannot be less than what is already certified — " + "; ".join(errors[:8]))
@@ -583,8 +604,6 @@ def _build_rows(raw_rows, billing_id, model_class, source_lookup=None):
         claim_qty   = Decimal(str(row.get("claimQty") or 0))
         rate        = Decimal(str(rate    or 0))
         gst_pct     = Decimal(str(gst_pct or 0))
-        if claim_qty < 0:
-            raise ValueError(f"Item {idx}: quantity cannot be negative")
         # rounded per line, so the bill total is exactly the sum of its lines
         amount      = _q2(claim_qty * rate)
         gst_amount  = _q2(amount * gst_pct / 100)
@@ -1540,12 +1559,10 @@ def submit_billing(bill_id, submitted_by):
         if bill.workflow_status not in ("Draft", "Reback"):
             return res("Billing record already submitted", [], 400)
 
-        has_items = bool(bill.items) or bool(
-            BillingBoqItem.query.filter_by(billing_id=bill.id).first()
-        )
-        if not has_items:
+        rows = [*bill.items, *BillingBoqItem.query.filter_by(billing_id=bill.id)]
+        if not rows:
             return res("Billing record has no items", [], 400)
-        if Decimal(str(bill.this_bill_claim or 0)) <= 0:
+        if not any(r.amount for r in rows):         # lines may be negative, so the total says nothing
             return res("Enter the quantity on at least one line before submitting — this bill's amount is zero", [], 400)
         if bill.mode == "sale_certified_bill" and bill.claim_bill_id:
             # the claim may have been sent back or certified elsewhere since the draft was saved

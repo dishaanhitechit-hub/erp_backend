@@ -60,6 +60,7 @@ from app.modules.work_flow import (
     get_gap_level, create_history, get_history, get_approval_steps, get_my_approval_status,
 )
 from app.utils.row_lock import locked
+from app.modules.project_mgmt.custom_billing.signed_qty import within
 
 _APPROVAL = "sale_order"             # creators / approvers come from the Sale Order path
 _HISTORY = "sale_order_amendment"    # approval_history.module_code for amendments
@@ -205,7 +206,7 @@ def amendment_payload(a, with_items=True, serials=None):
 
 # ── input ────────────────────────────────────────────────────────
 
-def _num(v, label, *, max_value=None, required=True):
+def _num(v, label, *, max_value=None, required=True, negative=False):
     raw = str(v if v is not None else "").replace(",", "").strip()
     if raw == "":
         return (None, f"{label} is required") if required else (Decimal("0"), None)
@@ -213,11 +214,16 @@ def _num(v, label, *, max_value=None, required=True):
         n = Decimal(raw)
     except InvalidOperation:
         return None, f"{label} '{v}' is not a number"
-    if not n.is_finite() or n < 0:
+    if not n.is_finite() or (n < 0 and not negative):
         return None, f"{label} cannot be negative"
-    if max_value is not None and n > max_value:
+    if max_value is not None and abs(n) > max_value:
         return None, f"{label} cannot be more than {max_value}"
     return n, None
+
+
+def _below_billed(qty, old, done):
+    """The new qty is a cut that no longer covers what is billed (towards 0, for a negative line too)."""
+    return (qty < old and qty < done) if done > 0 else (qty > old and qty > done) if done < 0 else False
 
 
 def _q4(v):
@@ -282,7 +288,7 @@ def _removed_map(so):
 
 
 def billed_qty(so):
-    """{(type, sl_no): qty already billed} — the higher of claimed and certified,
+    """{(type, sl_no): qty already billed} — the larger of claimed and certified (negative on a deduction line),
     every bill that is not rejected / cancelled (Draft and pending ones too)."""
     from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
     out = {}
@@ -294,7 +300,7 @@ def billed_qty(so):
                         func.coalesce(BillingMaster.workflow_status, "Draft").notin_(_DEAD_BILL))
                 .group_by(model.sl_no, BillingMaster.mode).all())
         for sl, _mode, qty in rows:
-            out[(kind, sl)] = max(out.get((kind, sl), Decimal("0")), Decimal(str(qty or 0)))
+            out[(kind, sl)] = max(out.get((kind, sl), Decimal("0")), Decimal(str(qty or 0)), key=abs)
     return out
 
 
@@ -336,7 +342,7 @@ def _parse_change(r, order_lines, billed, seen, serials, can_move, fixed=None):
         return None, [f"{name} {fixed[(t, sl)]}"]
     if r.get("remove") in (True, "true", 1, "1"):
         done = billed.get((t, sl), Decimal("0"))
-        if done > 0:
+        if done:
             return None, [f"{name} cannot be deleted, {_trim(done)} is already billed"]
         old = _details_of(o)
         return {
@@ -348,15 +354,15 @@ def _parse_change(r, order_lines, billed, seen, serials, can_move, fixed=None):
             "oldAmount": Decimal(str(o.amount or 0)), "oldGstAmount": Decimal(str(o.gst_amount or 0)),
         }, []
 
-    qty, e1 = _num(r.get("orderQty"), "Qty", max_value=_MAX_QTY)
+    qty, e1 = _num(r.get("orderQty"), "Qty", max_value=_MAX_QTY, negative=True)
     rate, e2 = _num(r.get("rate"), "Rate", max_value=_MAX_QTY)
     errs = [e for e in (e1, e2) if e]
     if errs:
         return None, errs
     qty, rate, old_qty, old_rate = _q4(qty), _q4(rate), _q4(o.order_qty), _q4(o.rate)
     done = billed.get((t, sl), Decimal("0"))
-    if qty < old_qty and qty < done:
-        errs.append(f"Qty cannot be less than {_trim(done)}, already billed")
+    if _below_billed(qty, old_qty, done):
+        errs.append(f"Qty cannot be {'less' if done > 0 else 'more'} than {_trim(done)}, already billed")
 
     old = _details_of(o)
     new = dict(old)
@@ -366,7 +372,7 @@ def _parse_change(r, order_lines, billed, seen, serials, can_move, fixed=None):
         new[k] = str(r.get(k) or "").strip() or None
         if size and len(new[k] or "") > size:
             errs.append(f"{label} is longer than {size} characters")
-        if done > 0 and k in ("itemCode", "unit"):
+        if done and k in ("itemCode", "unit"):
             errs.append(f"{label} cannot change, the item is already billed")
     if not new["itemName"]:
         errs.append("Item Name is required")
@@ -382,7 +388,7 @@ def _parse_change(r, order_lines, billed, seen, serials, can_move, fixed=None):
         errs.append(f"Nothing is changed on {name}")
     gst = Decimal(str(new["gstPercent"]))
     amount = qty * rate
-    if amount > _MAX_AMOUNT:
+    if abs(amount) > _MAX_AMOUNT:
         errs.append("Amount is too large")
     if errs:
         return None, errs
@@ -447,7 +453,7 @@ def _parse_lines(raw, so, sequence=None, edit_of=None):
         code = str(r.get("itemCode") or "").strip()
         unit = str(r.get("unit") or "").strip()
         cc = str(r.get("ccCode") or "").strip()
-        qty, e1 = _num(r.get("orderQty"), "Qty", max_value=_MAX_QTY)
+        qty, e1 = _num(r.get("orderQty"), "Qty", max_value=_MAX_QTY, negative=True)
         rate, e2 = _num(r.get("rate"), "Rate", max_value=_MAX_QTY)
         gst, e3 = _num(r.get("gstPercent"), "GST %", max_value=100, required=False)
         errs = [e for e in (e1, e2, e3) if e]
@@ -468,7 +474,7 @@ def _parse_lines(raw, so, sequence=None, edit_of=None):
                 errs.append("The place chosen for this item is not on the order")
         if cc and cc not in known_cc:
             errs.append(f"CC Code '{cc}' is not in the CC master")
-        if not (e1 or e2) and qty * rate > _MAX_AMOUNT:
+        if not (e1 or e2) and abs(qty * rate) > _MAX_AMOUNT:
             errs.append("Amount is too large")
         if errs:
             bad(n, errs)
@@ -809,11 +815,11 @@ def _check_changes(a):
             raise ValueError(f"{name} of the order has changed since this amendment was saved — "
                              "send it back, then save it again")
         done = billed.get(k, Decimal("0"))
-        if i.remove_line and done > 0:
+        if i.remove_line and done:
             raise ValueError(f"{name} cannot be deleted, {_trim(done)} is already billed")
-        if _q4(i.order_qty) < _q4(i.old_qty) and _q4(i.order_qty) < done:
-            raise ValueError(f"{name}: qty cannot be reduced to {_trim(i.order_qty)}, {_trim(done)} is already billed")
-        if i.old_details and done > 0:
+        if _below_billed(_q4(i.order_qty), _q4(i.old_qty), done):
+            raise ValueError(f"{name}: qty cannot be changed to {_trim(i.order_qty)}, {_trim(done)} is already billed")
+        if i.old_details and done:
             for col, label in (("item_code", "Item Code"), ("unit", "Unit")):
                 if _squash(getattr(o, col)) != _squash(getattr(i, col)):
                     raise ValueError(f"{name}: {label} cannot change, the item is already billed")
@@ -1134,7 +1140,7 @@ def amendment_usage(a):
                     .join(model, model.billing_id == BillingMaster.id)
                     .filter(BillingMaster.og_sale_order_id == a.og_sale_order_id,
                             model.sl_no.in_([x.sl_no for x in lines]),
-                            model.claim_qty > 0), BillingMaster).distinct().all()
+                            model.claim_qty != 0), BillingMaster).distinct().all()
         found.extend(f"Bill {bn or en}" for en, bn in rows)
 
     ids_i, ids_b = [x.id for x in items], [x.id for x in boq]
@@ -1194,7 +1200,7 @@ def _changed_line_usage(a):
                     or (i.old_details and not _same_details(_details_of(o), _details_of(i))):
                 found.append(f"{name} of the order was edited after this amendment")
                 continue
-            if billed.get((kind, i.change_sl_no), Decimal("0")) > _q4(i.old_qty):
+            if not within(billed.get((kind, i.change_sl_no), Decimal("0")), _q4(i.old_qty)):
                 found.append(f"{name}: more than its earlier qty {_trim(i.old_qty)} is billed")
             ids.append(o.id)
             sls.append(o.sl_no)
@@ -1204,7 +1210,7 @@ def _changed_line_usage(a):
                 .join(bill_model, bill_model.billing_id == BillingMaster.id)
                 .filter(BillingMaster.og_sale_order_erp_no == so.erp_no, BillingMaster.project_code == so.project_code,
                         BillingMaster.created_at > since, live(BillingMaster),
-                        bill_model.sl_no.in_(sls), bill_model.claim_qty > 0).distinct().all())
+                        bill_model.sl_no.in_(sls), bill_model.claim_qty != 0).distinct().all())
         found.extend(f"Bill {bn or en}" for en, bn in rows)
         rows = (db.session.query(BudgetMaster.budget_no).join(BudgetItem, BudgetItem.budget_id == BudgetMaster.id)
                 .filter(BudgetMaster.created_at > since, live(BudgetMaster), budget_col.in_(ids)).distinct().all())

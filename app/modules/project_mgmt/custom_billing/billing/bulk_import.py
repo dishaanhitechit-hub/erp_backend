@@ -58,6 +58,12 @@ _CFG = {
 }
 
 
+def beyond(qty, limit):
+    """More than the parent line has, or more negative than it."""
+    limit = Decimal(str(limit or 0))
+    return qty > limit if limit >= 0 else qty < limit
+
+
 def _q2(d):
     return d.quantize(_TWO, rounding=ROUND_HALF_UP)
 
@@ -318,7 +324,7 @@ def _validate(rows_raw, project, mode):
                                "itemCode": ln["itemDisplayCode"] or ln["itemCode"], "itemName": ln["itemName"],
                                "unit": ln["unit"], "rate": float(ln["rate"] or 0), "orderQty": float(ln["orderQty"] or 0)})
 
-            qty, err = num(raw.get(qcol), cfg["qtyLabel"])
+            qty, err = num(raw.get(qcol), cfg["qtyLabel"], allow_negative=True)
             if err:
                 ibad(qcol, err)
             gst, err = num(raw.get("gstPercent"), "GST %", required=False, max_value=100)
@@ -332,9 +338,9 @@ def _validate(rows_raw, project, mode):
                 it.update({"_qty": qty, "_gst": gst, qcol: float(qty), "gstPercent": float(gst),
                            "amount": float(amount), "gstAmount": float(_q2(amount * gst / 100)),
                            "_amount": amount, "_gstAmount": _q2(amount * gst / 100)})
-                if mode == CLAIM and ln["orderQty"] and qty > Decimal(str(ln["orderQty"])):
+                if mode == CLAIM and ln["orderQty"] and beyond(qty, ln["orderQty"]):
                     it["warnings"].append(f"Claim Qty {qty} is more than Order Qty {ln['orderQty']}")
-                if mode == CERT and qty > Decimal(str(ln["claimQty"] or 0)):
+                if mode == CERT and beyond(qty, ln["claimQty"]):
                     it["warnings"].append(f"Certified Qty {qty} is more than Claim Qty {ln['claimQty']}")
             items.append(it)
 

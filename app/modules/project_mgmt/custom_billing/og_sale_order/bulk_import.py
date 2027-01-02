@@ -90,7 +90,7 @@ def _parse_date(v):
     return None
 
 
-def _num(v, label, *, required=True, positive=False, max_value=None):
+def _num(v, label, *, required=True, signed=False, max_value=None):
     """Returns (Decimal|None, error|None)."""
     raw = _s(v).replace(",", "").replace("₹", "").replace("%", "").strip()
     if raw in ("", "-"):
@@ -101,9 +101,9 @@ def _num(v, label, *, required=True, positive=False, max_value=None):
         return None, f"{label} '{_s(v)}' is not a valid number"
     if not n.is_finite():
         return None, f"{label} '{_s(v)}' is not a valid number"
-    if positive and n <= 0:
-        return None, f"{label} must be greater than 0"
-    if n < 0:
+    if signed and n == 0:
+        return None, f"{label} cannot be 0"
+    if n < 0 and not signed:
         return None, f"{label} cannot be negative"
     if max_value is not None and n > max_value:
         return None, f"{label} cannot be more than {max_value}"
@@ -170,7 +170,7 @@ def _validate_item(raw):
     if not r["itemName"]:
         bad("itemName", "Item Name is required")
 
-    qty, e = _num(raw.get("qty"), "Qty", positive=True)
+    qty, e = _num(raw.get("qty"), "Qty", signed=True)
     if e:
         bad("qty", e)
     rate, e = _num(raw.get("rate"), "Rate")

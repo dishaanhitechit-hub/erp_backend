@@ -35,6 +35,7 @@ from app.models.uncertainAllocation import (
 from app.models.billingMaster import BillingMaster, BillingItem, BillingBoqItem
 from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.utils.date_utils import parse_entry_date
+from app.modules.project_mgmt.custom_billing.signed_qty import clamp, rest, within
 
 CLAIM, CERTIFIED = "sale_claim_bill", "sale_certified_bill"
 
@@ -47,7 +48,7 @@ HOLD_FIELDS = [
 ]
 _LABEL = {f: label for f, label, _ in HOLD_FIELDS}
 _INACTIVE = ("Rejected", "Cancelled", "Deleted")
-_TOL, _ZERO, _PAISE = Decimal("0.0001"), Decimal("0"), Decimal("0.01")
+_ZERO, _PAISE = Decimal("0"), Decimal("0.01")
 
 
 def _d(v):
@@ -142,7 +143,7 @@ def reclaimed_rows(project_code=None, order_no=None, bill_id=None, order_ids=Non
          .join(B, B.id == R.bill_id)
          .outerjoin(Src, Src.id == L.billing_id)
          .outerjoin(Old, Old.id == db.func.coalesce(Src.claim_bill_id, Src.id))
-         .filter(B.mode == CLAIM, B.workflow_status.notin_(_INACTIVE), R.qty > 0))
+         .filter(B.mode == CLAIM, B.workflow_status.notin_(_INACTIVE), R.qty != 0))
     if project_code:
         q = q.filter(B.project_code == project_code)
     if order_no:
@@ -192,9 +193,10 @@ def held_on_claims(claim_ids):
         old_way[line_id] += _d(qty)
     out = {}
     for cid, ln, ua_no in rows:
-        qty = max(_d(ln.over_billing_calculation_mistake), _ZERO) - old_way[ln.id]
+        over = _d(ln.over_billing_calculation_mistake)      # counts only in the direction of the claim
+        qty = (over if over * _d(ln.boq_qty) > 0 else _ZERO) - old_way[ln.id]
         qty += sum((_d(getattr(ln, f)) for f, _, _ in HOLD_FIELDS), _ZERO)
-        if qty > 0:
+        if qty:
             k, held = (row_type(ln.item_type), ln.boq_sl_no), out.setdefault(cid, {})
             before, nos = held.get(k, (_ZERO, set()))
             held[k] = (before + qty, nos | {ua_no})
@@ -209,10 +211,10 @@ def open_holds(order_id):
     taken = taken_by_hold({ln.ua_id for ln, _ in rows}) if rows else {}
     out = {}
     for ln, ua_no in rows:
-        left = sum((max(_d(getattr(ln, f)) - taken.get((ln.id, f), _ZERO), _ZERO) for f, _, _ in HOLD_FIELDS), _ZERO)
-        if left > 0:
+        open_qty = [rest(_d(getattr(ln, f)), taken.get((ln.id, f), _ZERO)) for f, _, _ in HOLD_FIELDS]
+        if any(open_qty):
             o = out.setdefault(ln.ua_id, {"uaId": ln.ua_id, "uaNo": ua_no, "amount": _ZERO})
-            o["amount"] += _amt(left, ln.unit_rate)
+            o["amount"] += _amt(sum(open_qty, _ZERO), ln.unit_rate)
     return [{**o, "amount": float(o["amount"])} for o in out.values()]
 
 
@@ -242,10 +244,10 @@ def get_holds(ua_id):
             order_row = order_rows.get(ln.og_sale_order_id, {}).get((row_type(ln.item_type), ln.boq_sl_no))
             for field, label, cc in HOLD_FIELDS:
                 held = _d(getattr(ln, field))
-                if held <= 0:
+                if not held:
                     continue
                 again = taken.get((ln.id, field), _ZERO)
-                left = max(held - again, _ZERO)
+                left = rest(held, again)
                 lines.append({
                     "uaLineId": ln.id, "field": field, "fieldLabel": label, "holdCc": cc,
                     "slNo": ln.boq_sl_no, "itemCode": ln.item_code, "itemName": ln.item_name, "unit": ln.unit,
@@ -300,19 +302,17 @@ def create_claim_from_holds(ua_id, data, user_id):
             ln, field = by_id.get(int(r.get("uaLineId") or 0)), r.get("field")
             if ln is None or field not in _LABEL:
                 return res("Invalid statement line / hold", [], 400)
-            if qty < 0:
-                return res(f"{ln.item_code}: quantity cannot be negative", [], 400)
             picked[(ln.id, field)] += qty
-        picked = {k: q for k, q in picked.items() if q > 0}
+        picked = {k: q for k, q in picked.items() if q}
         if not picked:
             return res("Enter a quantity on at least one hold", [], 400)
 
         orders = defaultdict(list)                       # sale order id → [(line, field, qty)]
         for (line_id, field), qty in picked.items():
             ln = by_id[line_id]
-            left = max(_d(getattr(ln, field)) - taken.get((line_id, field), _ZERO), _ZERO)
-            if qty > left + _TOL:
-                return res(f"{ln.item_code}: {_qty(qty)} is more than the {_qty(left)} still on hold "
+            left = rest(_d(getattr(ln, field)), taken.get((line_id, field), _ZERO))
+            if not within(qty, left):
+                return res(f"{ln.item_code}: {_qty(qty)} is not within the {_qty(left)} still on hold "
                            f"({_LABEL[field]})", [], 400)
             orders[ln.og_sale_order_id].append((ln, field, qty))
 
@@ -396,8 +396,8 @@ def follow_bill_qty(bill, qty_by_row):
     for r in rels:
         ln = lines[r.ua_line_id]
         k = (row_type(ln.item_type), ln.boq_sl_no)
-        free = max(_d(getattr(ln, r.hold_field)) - others.get((ln.id, r.hold_field), _ZERO), _ZERO)
-        r.qty = min(left.get(k, _ZERO), free)
+        free = rest(_d(getattr(ln, r.hold_field)), others.get((ln.id, r.hold_field), _ZERO))
+        r.qty = clamp(left.get(k, _ZERO), free)
         left[k] = left.get(k, _ZERO) - r.qty
 
 

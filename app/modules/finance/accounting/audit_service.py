@@ -85,7 +85,7 @@ def _held_and_certified(project_code):
         for (cid, sl), r in rows.items():
             on_hold, statements = held[cid].get((typ, sl), (0, ()))
             claimed, certified = r.get("sale_claim_bill", 0), r.get("sale_certified_bill", 0)
-            if on_hold and certified + _f(on_hold) > claimed + 0.0001:
+            if on_hold and (certified + _f(on_hold) > claimed + 0.0001 if claimed >= 0 else certified + _f(on_hold) < claimed - 0.0001):
                 out.append({"project_code": names[cid].project_code, "claim_no": names[cid].erp_no,
                             "item_code": r["code"], "claim_qty": claimed, "certified_qty": certified,
                             "held_qty": _f(on_hold), "statements": ", ".join(sorted(statements))})
@@ -393,7 +393,7 @@ def get_posting_audit(params):
                    GROUP BY 1,2,3)
         SELECT c.project_code, c.claim_no, c.item_code, c.qty claim_qty, z.qty certified_qty, z.bills
         FROM c JOIN z ON z.claim_id=c.claim_id AND z.typ=c.typ AND z.sl_no=c.sl_no
-        WHERE z.qty > c.qty + 0.0001 ORDER BY 1, 2""", **p)
+        WHERE (c.qty >= 0 AND z.qty > c.qty + 0.0001) OR (c.qty < 0 AND z.qty < c.qty - 0.0001) ORDER BY 1, 2""", **p)
     checks.append(_check("over_certified", "No claim line certified beyond its claimed qty",
                          "warn" if over_cert else "ok", len(over_cert), over_cert,
                          "Entered before the limit existed. Reback the certified bill and reduce the qty, "

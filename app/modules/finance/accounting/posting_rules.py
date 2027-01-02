@@ -90,6 +90,13 @@ def _cc_line(cc_code_str, dr_cr, amount, project_code=None, gst_type=None, gst_r
     }
 
 
+def _signed_cc_line(cc_code_str, dr_cr, amount, **kw):
+    """A line whose amount may be negative: then it goes to the other side."""
+    if amount < 0:
+        dr_cr, amount = "Cr" if dr_cr == "Dr" else "Dr", -amount
+    return _cc_line(cc_code_str, dr_cr, amount, **kw)
+
+
 def _vendor_line(vendor_id, dr_cr, amount, project_code=None, source_line_id=None, narration=None,
                  cost_centre_code=None):
     return {
@@ -713,7 +720,7 @@ def _sale_bill_credit_rows(item_rows, legacy_source_ids, at_invoice=True):
     uwip = Decimal("0")
     revenue = []
     for cc, amt, item_id, src in item_rows:
-        if amt <= 0:
+        if not amt:                 # negative: a deduction line of the certified bill
             continue
         if not at_invoice or src in legacy_source_ids:
             uwip += amt
@@ -779,8 +786,8 @@ def _post_sale_bill(source_id):
     from .revenue_policy import REVENUE_RECOGNITION_EVENT
     uwip_amt, revenue_rows = _sale_bill_credit_rows(
         item_rows, legacy, REVENUE_RECOGNITION_EVENT != "claim_bill")
-    if uwip_amt > 0:
-        lines.append(_cc_line(
+    if uwip_amt:
+        lines.append(_signed_cc_line(
             "UWIP", "Cr", uwip_amt,
             project_code=sb.project_code,
             narration=f"SB invoices certified work (clears unbilled revenue): {sb.sale_bill_no}",
@@ -789,7 +796,7 @@ def _post_sale_bill(source_id):
         if not cc:
             raise PostingError(
                 f"Sale bill {sb.sale_bill_no}: row {item_id} has no revenue CC code")
-        lines.append(_cc_line(
+        lines.append(_signed_cc_line(
             cc, "Cr", amt,
             project_code=sb.project_code,
             source_line_id=item_id,
@@ -1389,8 +1396,9 @@ def _so_revenue_split(so_id):
                 f"SELECT UPPER(TRIM(cc_code)), SUM(amount) FROM {table} "
                 f"WHERE og_sale_order_id = :so AND cc_code IS NOT NULL GROUP BY 1"), {"so": so_id}).all():
             tot[cc] = tot.get(cc, Decimal("0")) + _d(amt)
+    tot = {cc: v for cc, v in tot.items() if v > 0}
     total = sum(tot.values(), Decimal("0"))
-    return {cc: v / total for cc, v in tot.items() if v > 0} if total > 0 else {}
+    return {cc: v / total for cc, v in tot.items()}
 
 
 def _certified_revenue_rows(bill):
@@ -1398,6 +1406,7 @@ def _certified_revenue_rows(bill):
     [(cc, amount, source_line_id)] for a certified bill's value. A row's own
     CC is used when it carries one; rows without a CC (most BOQ rows) take
     the sale order's revenue CCs in proportion to the order rows.
+    Negative rows (deductions) take their amount off again, so a CC can be negative.
     """
     from app.models.billingMaster import BillingBoqItem
     from .posting_engine import PostingError
@@ -1405,14 +1414,14 @@ def _certified_revenue_rows(bill):
     rows += [(i.cc_code, _d(i.amount), i.id) for i in BillingBoqItem.query.filter_by(billing_id=bill.id).all()]
     out, untagged = {}, Decimal("0")
     for cc, amt, _sid in rows:
-        if amt <= 0:
+        if not amt:
             continue
         if cc:
             k = cc.strip().upper()
             out[k] = out.get(k, Decimal("0")) + amt
         else:
             untagged += amt
-    if untagged > 0:
+    if untagged:
         split = _so_revenue_split(bill.og_sale_order_id)
         if not split:
             raise PostingError(
@@ -1421,7 +1430,7 @@ def _certified_revenue_rows(bill):
         parts = _split_by_weight(untagged, list(split.items()))
         for cc, amt in parts:
             out[cc] = out.get(cc, Decimal("0")) + amt
-    return [(cc, amt) for cc, amt in out.items() if amt > 0]
+    return [(cc, amt) for cc, amt in out.items() if amt]
 
 
 def _hold_releases_for_bill(bill):
@@ -1431,6 +1440,7 @@ def _hold_releases_for_bill(bill):
     """
     from app.models.uncertainAllocation import UncertainAllocationLine, UncertifiedHoldRelease
     from app.models.billingMaster import BillingBoqItem
+    from app.modules.project_mgmt.custom_billing.signed_qty import clamp
     from .revenue_policy import UA_HOLD_FIELDS
     rels = (UncertifiedHoldRelease.query.filter_by(bill_id=bill.id)
             .join(UncertainAllocationLine, UncertainAllocationLine.id == UncertifiedHoldRelease.ua_line_id)
@@ -1445,13 +1455,13 @@ def _hold_releases_for_bill(bill):
     out = {}
     for r, sl_no in rels:
         k = (r.item_type or "item", sl_no)
-        qty = min(_d(r.qty), left.get(k, Decimal("0")))
+        qty = clamp(_d(r.qty), left.get(k, Decimal("0")))
         left[k] = left.get(k, Decimal("0")) - qty
         amt = (qty * _d(r.rate)).quantize(Decimal("0.01"))
         cc = UA_HOLD_FIELDS.get(r.hold_field)
-        if cc and amt > 0:
+        if cc and amt:
             out[cc] = out.get(cc, Decimal("0")) + amt
-    return out
+    return {cc: amt for cc, amt in out.items() if amt}
 
 
 def _hold_release_lines(bill, why):
@@ -1460,10 +1470,11 @@ def _hold_release_lines(bill, why):
     released = _hold_releases_for_bill(bill)
     if not released:
         return []
-    return [_cc_line(cc, "Dr", amt, project_code=bill.project_code, narration=f"{why}: {bill.erp_no}")
-            for cc, amt in released.items()] + [
-        _cc_line(UNCERTIFIED_HELD_CC, "Cr", sum(released.values(), Decimal("0")), project_code=bill.project_code,
-                 narration=f"Uncertified hold released: {bill.erp_no}")]
+    total = sum(released.values(), Decimal("0"))
+    return [_signed_cc_line(cc, "Dr", amt, project_code=bill.project_code, narration=f"{why}: {bill.erp_no}")
+            for cc, amt in released.items()] + ([
+        _signed_cc_line(UNCERTIFIED_HELD_CC, "Cr", total, project_code=bill.project_code,
+                        narration=f"Uncertified hold released: {bill.erp_no}")] if total else [])
 
 
 def _post_sale_certified_bill(source_id):
@@ -1478,14 +1489,15 @@ def _post_sale_certified_bill(source_id):
 
     revenue = _certified_revenue_rows(bill)
     total = sum((a for _, a in revenue), Decimal("0"))
-    if total <= 0:
+    if not revenue:
         return None, []
-    lines = [_cc_line(
+    # a bill that is negative as a whole takes certified work back: Cr UWIP / Dr revenue
+    lines = [_signed_cc_line(
         "UWIP", "Dr", total, project_code=bill.project_code,
         narration=f"Certified work, not yet invoiced: {bill.erp_no}",
-    )]
+    )] if total else []
     for cc, amt in revenue:
-        lines.append(_cc_line(
+        lines.append(_signed_cc_line(
             cc, "Cr", amt, project_code=bill.project_code,
             narration=f"Revenue on certification: {bill.erp_no}",
         ))
@@ -1527,17 +1539,17 @@ def _post_uncertified_holds(source_id, hold_fields):
         rate = _d(line.unit_rate)
         for field, cc in hold_fields.items():
             qty = _d(getattr(line, field, 0))
-            if qty > 0 and rate > 0:
+            if qty and rate > 0:        # negative: a deduction that is held, it lowers the uncertified sale
                 totals[cc] += (qty * rate).quantize(Decimal("0.01"))
     total = sum(totals.values(), Decimal("0"))
-    if total <= 0:
+    if not any(totals.values()):
         return None, []
     from .revenue_policy import UNCERTIFIED_HELD_CC
-    lines = [_cc_line(UNCERTIFIED_HELD_CC, "Dr", total, project_code=ua.project_code,
-                      narration=f"Uncertified work held: {ua.ua_no}")]
-    lines += [_cc_line(cc, "Cr", amt, project_code=ua.project_code,
-                       narration=f"Uncertified sale: {ua.ua_no}")
-              for cc, amt in totals.items() if amt > 0]
+    lines = [_signed_cc_line(UNCERTIFIED_HELD_CC, "Dr", total, project_code=ua.project_code,
+                             narration=f"Uncertified work held: {ua.ua_no}")] if total else []
+    lines += [_signed_cc_line(cc, "Cr", amt, project_code=ua.project_code,
+                              narration=f"Uncertified sale: {ua.ua_no}")
+              for cc, amt in totals.items() if amt]
     header = {
         "posting_date": ua.ua_date,
         "voucher_no": ua.ua_no,

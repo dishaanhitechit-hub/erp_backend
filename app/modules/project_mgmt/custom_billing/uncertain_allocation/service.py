@@ -26,6 +26,7 @@ from app.modules.work_flow import (
 from app.alias_helper import get_approval_module
 from app.utils.date_utils import parse_entry_date
 from app.utils.row_lock import locked
+from app.modules.project_mgmt.custom_billing.signed_qty import TOL, within
 
 MODULE = "sale_claim_bill"
 
@@ -346,34 +347,20 @@ _REASON_COLUMNS = ("over_billing_calculation_mistake", "certified_hold_amendment
 
 def _check_justification(idx, row, claim_qty, cert_qty):
     """
-    The justification quantities explain the gap between claim and
-    certified (diff = claim qty − certified qty); they can never exceed it.
-      diff ≥ 0 : holds ≥ 0 and 0 ≤ over-billing + holds ≤ diff
-      diff < 0 : (certified more than claimed) holds must be 0 and
-                 diff ≤ over-billing ≤ 0
-    Over-billing / calculation mistake is the only field that may be negative.
+    The reason quantities explain the gap between claim and certified (diff = claim qty − certified
+    qty). Each may be negative; together they lie between 0 and the gap.
+      diff < 0 (a negative claim line, or certified more than claimed): no reason may be positive
     """
     vals = {k: Decimal(str(row.get(k) or 0)) for k, _ in _JUSTIFY_FIELDS}
-    ob = vals.pop("overBillingCalculationMistake")
-    holds = sum(vals.values(), Decimal("0"))
     label = f"Line {idx} ({row.get('itemCode') or ''})"
-    tol = Decimal("0.0001")
-    for k, name in _JUSTIFY_FIELDS[1:]:
-        if vals[k] < 0:
-            raise ValueError(f"{label}: {name} cannot be negative")
-    diff = claim_qty - cert_qty
-    total = ob + holds
-    if diff >= 0:
-        if total > diff + tol or total < -tol:
-            raise ValueError(
-                f"{label}: justified qty {float(total):g} must be between 0 and the difference qty "
-                f"{float(diff):g} (claim {float(claim_qty):g} − certified {float(cert_qty):g})")
-    else:
-        if holds > tol:
-            raise ValueError(f"{label}: certified ({float(cert_qty):g}) is more than claimed "
-                             f"({float(claim_qty):g}) — hold quantities must be 0")
-        if ob < diff - tol or ob > tol:
-            raise ValueError(f"{label}: over-billing qty {float(ob):g} must be between {float(diff):g} and 0")
+    diff, total = claim_qty - cert_qty, sum(vals.values(), Decimal("0"))
+    gap = f"{float(diff):g} (claim {float(claim_qty):g} − certified {float(cert_qty):g})"
+    if diff < 0:
+        for k, name in _JUSTIFY_FIELDS:
+            if vals[k] > TOL:
+                raise ValueError(f"{label}: {name} must be 0 or negative, the difference qty is {gap}")
+    if not within(total, diff):
+        raise ValueError(f"{label}: justified qty {float(total):g} must be between 0 and the difference qty {gap}")
 
 
 def _check_lines_not_in_other_statement(keys, ua_id=None):
@@ -499,7 +486,9 @@ def _refresh_before_booking(ua):
             waiting[claim.id] = _claim_certified_all(claim.id, pending=True)
         soon = waiting[claim.id].get((ln.item_type or "item", ln.boq_sl_no), (0, Decimal("0")))[1]
         reasons = sum((Decimal(str(getattr(ln, c) or 0)) for c in _REASON_COLUMNS), Decimal("0"))
-        if soon > 0 and reasons > Decimal(str(ln.boq_qty or 0)) - cert_qty - soon + Decimal("0.0001"):
+        claimed = Decimal(str(ln.boq_qty or 0))
+        left = claimed - cert_qty - soon
+        if soon and (reasons < left - TOL if claimed < 0 else reasons > left + TOL):
             raise ValueError(f"Line {ln.sl_no} ({ln.item_code or ''}): {soon.normalize():f} is on a certified bill of "
                              f"claim {claim.billing_no or claim.erp_no} that waits for approval. Approve it or send it "
                              "back first, then explain what is left")
