@@ -162,6 +162,11 @@ def _hr_view(args):
                 anniversaries.append({**emp_brief(e), "date": str(n), "years": n.year - e.date_of_joining.year})
     for lst in (probation, birthdays, anniversaries):
         lst.sort(key=lambda x: x["date"])
+    # WhatsApp birthday wish: 1 = already sent today (by itself in the morning, by HR or by the script)
+    from app.modules.hr.notices.service import birthday_wished
+    wished = birthday_wished([b["id"] for b in birthdays if b["date"] == str(today)])
+    for b in birthdays:
+        b["wished"], b["wish_status"] = (1 if b["id"] in wished else 0), wished.get(b["id"])
     holidays = [{"date": str(h.holiday_date), "name": h.name, "type": h.holiday_type} for h in
                 HrHoliday.query.filter(HrHoliday.holiday_date.between(today, today + timedelta(days=60)))
                 .order_by(HrHoliday.holiday_date).all()]

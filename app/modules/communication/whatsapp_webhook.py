@@ -318,6 +318,20 @@ def _handle_text_reply(from_phone: str, text_body: str):
 # Main entry point
 # ---------------------------------------------------------------------------
 
+def _birthday_receipt(st):
+    """Delivered / read / failed receipt of a birthday wish. A failed one counts as not sent, so it is tried again."""
+    status = st.get("status")
+    if status not in ("delivered", "read", "failed") or not st.get("id"):
+        return
+    row = WhatsappLog.query.filter_by(wa_message_id=st["id"], module_code="hr_birthday").first()
+    if not row or row.status == "read" or (row.status == "delivered" and status != "read"):
+        return
+    row.status = status
+    if status == "failed":
+        row.error_msg = str(st.get("errors") or "not delivered")
+    db.session.commit()
+
+
 def handle_webhook(data: dict):
     """
     Parse Meta webhook payload and route to button or text handler.
@@ -327,6 +341,8 @@ def handle_webhook(data: dict):
         for entry in data.get("entry", []):
             for change in entry.get("changes", []):
                 value = change.get("value", {})
+                for st in value.get("statuses", []):
+                    _birthday_receipt(st)
                 for msg in value.get("messages", []):
                     from_phone = msg.get("from", "")
                     msg_type = msg.get("type", "")

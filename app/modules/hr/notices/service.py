@@ -7,9 +7,10 @@ employee's number and a post on the website's News page.
 import logging
 import os
 import re
-from datetime import date
+from calendar import isleap
+from datetime import date, datetime, timedelta
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, extract, func, or_
 
 from app.extensions import db
 from app.utils.pagination import paginate_query
@@ -23,6 +24,7 @@ from app.modules.hr.access import in_hr
 from app.modules.hr.recruitment.rich_text import MAX_HTML, save_picture, to_html, to_text
 from app.modules.hr.timeoff.common import employee_of_user, next_no, perm, uid
 from app.response import res
+from app.utils import runtime_store
 from app.utils.background import run_in_background
 from app.utils.date_utils import created_ts_db
 
@@ -31,6 +33,8 @@ log = logging.getLogger(__name__)
 PAGE = {"Circular": "circular", "Notice": "notice"}
 PREFIX = {"Circular": "CIR", "Notice": "NOT"}
 WA_MODULE = "hr_notice"
+BIRTHDAY_MODULE = "hr_birthday"
+BIRTHDAY_TEMPLATE = "birthday_wish"
 IMAGE_FOLDER = "notices"
 
 
@@ -412,6 +416,84 @@ def send_whatsapp_again(notice_id):
     db.session.commit()
     run_in_background(send_whatsapp, notice_id)
     return res(f"Sending to {len(left)} number(s)", _full(n))
+
+
+# ─── birthday wishes ─────────────────────────────────────────────
+
+# The text is in the Meta template BIRTHDAY_TEMPLATE (language English, one named value {{employee_name}}).
+# HR_BIRTHDAY_WHATSAPP=false in .env switches the automatic wish off (HR's button and the script still work).
+#
+# "Already wished" is read from whatsapp_log, so the morning job, HR's button and the script all see
+# the same mark. Trial sends (scripts/send_birthday_wishes.py --date) have their own event and never
+# count as the real wish.
+
+def birthday_people(day):
+    """Employees (not Inactive) whose birthday falls on this day."""
+    days = [(day.month, day.day)]
+    if days == [(2, 28)] and not isleap(day.year):
+        days.append((2, 29))                      # born on 29 Feb: wished on 28 Feb in other years
+    dob = Employee.date_of_birth
+    return (_active_employees().filter(or_(*[and_(extract("month", dob) == m, extract("day", dob) == d) for m, d in days]))
+            .order_by(Employee.full_name).all())
+
+
+def birthday_wished(emp_ids, event="BIRTHDAY"):
+    """{employee id: "sent" / "delivered" / "read"} of those wished in the last two days."""
+    if not emp_ids:
+        return {}
+    rows = (WhatsappLog.query.filter(
+        WhatsappLog.module_code == BIRTHDAY_MODULE, WhatsappLog.record_id.in_(list(emp_ids)),
+        WhatsappLog.event == event, WhatsappLog.status != "failed",
+        WhatsappLog.sent_at >= datetime.utcnow() - timedelta(days=2)).order_by(WhatsappLog.id).all())
+    return {r.record_id: r.status for r in rows}
+
+
+def wish_employee(emp_id, event="BIRTHDAY", again=False):
+    """Send one wish now. "sent" | "already" | "failed" | "no number"."""
+    emp = Employee.query.get(emp_id)
+    phone = _phones([emp]).get(emp_id)
+    if not phone:
+        log.warning("Birthday wish not sent, no mobile number: %s", emp.emp_code)
+        return "no number"
+    name = " ".join(emp.full_name.split())
+    lock = f"birthday_wish:{emp_id}"
+    if not runtime_store.claim(lock, 120):        # the job and HR's button at the same moment
+        return "already"
+    try:
+        if not again and birthday_wished([emp_id], event):
+            return "already"
+        db.session.rollback()   # don't hold a database connection during the call
+        _do_send(phone, BIRTHDAY_TEMPLATE, {"employee_name": name}, None, "", False, BIRTHDAY_MODULE, emp_id, None, event)
+        last = (WhatsappLog.query.filter_by(module_code=BIRTHDAY_MODULE, record_id=emp_id, event=event)
+                .order_by(WhatsappLog.id.desc()).first())
+        return "sent" if last and last.status != "failed" else "failed"
+    finally:
+        runtime_store.release(lock)
+
+
+def send_birthday_wishes(today=None):
+    """The scheduler's job, a few times every morning: a later run only sends what failed or was missed.
+    Returns how many were tried."""
+    if (os.getenv("HR_BIRTHDAY_WHATSAPP") or "true").strip().lower() in ("0", "false", "no"):
+        return 0
+    ids = [e.id for e in birthday_people(today or today_ist())]
+    return sum(wish_employee(i) in ("sent", "failed") for i in ids)
+
+
+def wish_birthday_now(emp_id):
+    """HR's button on the dashboard."""
+    if not in_hr():
+        return res("Only an HR login can do this", {}, 403)
+    if emp_id not in {e.id for e in birthday_people(today_ist())}:
+        return res("It is not this employee's birthday today.", {}, 400)
+    result = wish_employee(emp_id)
+    status = birthday_wished([emp_id]).get(emp_id)
+    data = {"wished": 1 if status else 0, "wish_status": status}
+    if result == "no number":
+        return res("No mobile number for this employee.", data, 400)
+    if result == "failed":
+        return res("WhatsApp did not accept the message. Try again later.", data, 502)
+    return res("Birthday wish was already sent" if result == "already" else "Birthday wish sent", data)
 
 
 # ─── website News page (called by the careers API) ───────────────

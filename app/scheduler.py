@@ -282,6 +282,23 @@ def _add_connect_todo_job(scheduler, app):
     )
 
 
+def _hr_birthday_wishes():
+    """WhatsApp wish from the HR team to employees whose birthday is today (nobody gets it twice)."""
+    from app.modules.hr.notices.service import send_birthday_wishes
+    n = send_birthday_wishes()
+    if n:
+        logger.info("Birthday wishes tried: %s", n)
+
+
+def _add_birthday_job(scheduler, app, tz):
+    # 9:00 AM; the runs at 10, 11 and 12 only retry what failed or was missed
+    scheduler.add_job(
+        func=_single_run, args=[app, "hr_birthday_wishes", _hr_birthday_wishes, 30 * 60],
+        trigger=CronTrigger(hour="9-12", minute=0, timezone=tz), id="hr_birthday_wishes",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _bank_payout_poll():
     from app.modules.finance.bank_api.payout_service import poll_open_payouts
     n = poll_open_payouts()
@@ -356,6 +373,7 @@ def init_scheduler(app, force=False):
         _add_connect_todo_job(scheduler, app)
         _add_journal_recurring_job(scheduler, app, tz)
         _add_asset_alerts_job(scheduler, app, tz)
+        _add_birthday_job(scheduler, app, tz)
         _add_bank_api_jobs(scheduler, app)
         scheduler.add_job(
             func=_single_run, args=[app, "runtime_store_purge", _purge_runtime_store, 15 * 60],

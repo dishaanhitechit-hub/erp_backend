@@ -30,3 +30,10 @@ def api_calendar_day():
 @jwt_required()
 def api_my_payslip(entry_id):
     return my_payslip(entry_id)
+
+
+@hr_dashboard_bp.route("/birthdays/<int:emp_id>/wish", methods=["POST"])
+@jwt_required()
+def api_birthday_wish(emp_id):
+    from app.modules.hr.notices.service import wish_birthday_now   # HR login only, checked there
+    return wish_birthday_now(emp_id)
