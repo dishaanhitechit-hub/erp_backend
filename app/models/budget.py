@@ -18,7 +18,7 @@ class BudgetMaster(db.Model):
         nullable=False,
     )
     sale_order_no    = db.Column(db.String(50),  nullable=True)   # snapshot
-    sale_order_title = db.Column(db.String(200), nullable=True)   # snapshot
+    sale_order_title = db.Column(db.String(500), nullable=True)   # snapshot
 
     project_code = db.Column(
         db.String(50),

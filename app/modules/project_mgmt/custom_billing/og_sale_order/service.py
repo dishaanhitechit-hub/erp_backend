@@ -26,6 +26,7 @@ from app.modules.work_flow import (
 )
 
 _MODULE = "sale_order"
+MAX_TITLE = 500          # og_sale_order_master.order_title; budget and L1 keep a copy of the same size
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -115,6 +116,21 @@ def order_serials(og_so):
         n += 1
         out[(kind, r.sl_no)] = n
     return out
+
+
+def _too_long(data, items, boq_items):
+    """Message for the first text longer than its column, or None. Checked before anything is saved or uploaded."""
+    for key, label, size in (("orderTitle", "Order Title", MAX_TITLE), ("orderNo", "Customer Order Number", 50)):
+        n = len(str(data.get(key) or "").strip())
+        if n > size:
+            return f"{label} is too long: {n} characters, the most is {size}"
+    for kind, rows in (("Non-BOQ", items), ("BOQ", boq_items)):
+        for i, r in enumerate(rows, start=1):
+            for key, label, size in (("itemCode", "Item Code", 50), ("itemName", "Item Name", 2000), ("unit", "Unit", 30)):
+                n = len(str(r.get(key) or ""))
+                if n > size:
+                    return f"{kind} item {r.get('slNo') or i}: {label} is too long: {n} characters, the most is {size}"
+    return None
 
 
 def _position(row):
@@ -304,6 +320,9 @@ def create_og_sale_order(request, user_id):
 
         if not items_raw and not boq_raw:
             return res("At least one item or BOQ item is required", [], 400)
+        too_long = _too_long(data, items_raw, boq_raw)
+        if too_long:
+            return res(too_long, [], 400)
 
         so_no   = generate_erp_no()
         so_uuid = str(_uuid.uuid4())
@@ -476,6 +495,9 @@ def edit_og_sale_order(so_id, request, user_id):
 
         if not items_raw and not boq_raw:
             return res("At least one item or BOQ item is required", [], 400)
+        too_long = _too_long(data, items_raw, boq_raw)
+        if too_long:
+            return res(too_long, [], 400)
 
         # Update header fields
         if data.get("ogSaleOrderDate"):

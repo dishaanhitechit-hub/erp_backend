@@ -38,7 +38,7 @@ class PlanL1Schedule(_Workflow, db.Model):
     project_code = db.Column(db.String(50), db.ForeignKey("projects.project_code"), nullable=False, index=True)
     sale_order_id = db.Column(db.Integer, db.ForeignKey("og_sale_order_master.id"), nullable=False, index=True)
     sale_order_no = db.Column(db.String(50))        # snapshot (ERP no)
-    sale_order_title = db.Column(db.String(200))    # snapshot
+    sale_order_title = db.Column(db.String(500))    # snapshot
     title = db.Column(db.String(200))
     parent_id = db.Column(db.Integer, db.ForeignKey("plan_l1_schedules.id"))
 

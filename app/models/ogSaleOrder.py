@@ -14,7 +14,7 @@ class OgSaleOrderMaster(db.Model):
 
     order_no       = db.Column(db.String(50),  nullable=True)
     order_validity = db.Column(db.Date,        nullable=True)
-    order_title    = db.Column(db.String(200), nullable=False)
+    order_title    = db.Column(db.String(500), nullable=False)
 
     project_code = db.Column(
         db.String(50),
