@@ -11,11 +11,11 @@ sale stays as it is. What the client deducts for any other cause is a journal (A
                      booked (diesel, labour, plant …). Never a Balance Sheet CC.
            COST      only a cost CC of the Profit & Loss, never the sale: Dr cost / Cr client. (Material
                      received as Customer Supply enters stock at no cost, so it is not counted twice.)
-  gst      RATE      starts at the invoice's rate; 0 = the tax stays as it is
-           ZERO      starts at 0; the invoice's rate can be chosen
-           NEVER     always 0: a penalty is not a supply, and the customer's supply does not change the
-                     GST of our own invoice
-           (any other rate is refused: the tax follows the invoice)
+  gst      what the GST % STARTS at. The user may always type another one; the form only warns.
+           RATE      the invoice's rate
+           ZERO      0
+           NEVER     0, normally without GST: a penalty is not a supply, and the customer's supply does
+                     not change the GST of our own invoice
 
 FITS: a reason that makes sense for material only, or for service / work only, is offered and accepted
 only on such an invoice (service.nature_of). Every other reason, and an invoice of unknown or mixed

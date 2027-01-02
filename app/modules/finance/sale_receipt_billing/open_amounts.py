@@ -134,7 +134,7 @@ def save_problem(parent, project_code, invoice_no, settled, cash, exclude_id=Non
 
 
 def take_off_rows(bill, item_rows, gst_rows, project_code, exclude_id=None):
-    """Lower the rows' balance by credit notes (same CC / GST type first), journals and
+    """Lower the rows' balance by credit notes (whole value on basic first: settle_notes), journals and
     money that came in on a proforma, so the rows add up to what is due."""
     def take(rows, amount, field):
         amount = d2(amount)
@@ -148,19 +148,10 @@ def take_off_rows(bill, item_rows, gst_rows, project_code, exclude_id=None):
     for r in item_rows + gst_rows:
         r.setdefault("creditNoteAmount", 0.0)
         r.setdefault("journalAmount", 0.0)
-    left = ZERO
-    for n in CreditNoteMaster.query.filter(CreditNoteMaster.sale_bill_id == bill.id,
-                                           CreditNoteMaster.workflow_status.notin_(DEAD)):
-        used = ZERO
-        for i in n.items:
-            left += take([r for r in item_rows if r["ccCode"] == i.cc_code], i.basic_amount, "creditNoteAmount")
-            used += d2(i.basic_amount)
-        for g in n.gst_lines:
-            if g.is_selected:
-                left += take([r for r in gst_rows if r["gstType"] == g.gst_type], g.gst_amount, "creditNoteAmount")
-                used += d2(g.gst_amount)
-        left += max(d2(n.total_amount) - used, ZERO)
-    take(item_rows + gst_rows, left, "creditNoteAmount")
+    from app.modules.finance.invoices.balance import settle_notes
+    settle_notes(CreditNoteMaster.query.filter(CreditNoteMaster.sale_bill_id == bill.id,
+                                               CreditNoteMaster.workflow_status.notin_(DEAD)).order_by(CreditNoteMaster.id),
+                 item_rows, gst_rows, lambda rows, amount: take(rows, amount, "creditNoteAmount"))
     take(item_rows + gst_rows, journal_cuts("sale", [bill.id]).get(bill.id, ZERO), "journalAmount")
 
     state = open_of_invoice(project_code, bill.sale_bill_no, exclude_id)

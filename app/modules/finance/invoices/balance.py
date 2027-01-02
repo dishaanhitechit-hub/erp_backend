@@ -160,3 +160,23 @@ def figures(kind, bills, exclude_note=None, exclude_journal=None):
 
 def public(f):
     return {k: v for k, v in f.items() if not k.startswith("_")}
+
+
+def settle_notes(notes, item_rows, gst_rows, take):
+    """
+    Put notes on the rows of their invoice (payment and receipt screens). A note is settled with its whole
+    value, GST included, against the BASIC of the invoice: first the row of its own CC, then the other
+    basic rows; the GST rows only take what the basic can't hold (a note on the full invoice). The ledger
+    is not touched by this: there the note's GST is on the GST account and only its basic on the CC.
+
+    take(rows, amount) lowers the rows' balance and gives back what did not fit.
+    """
+    left = ZERO
+    for n in notes:
+        rest = d2(n.total_amount)
+        for i in n.items:
+            part = min(d2(i.total_amount), rest)
+            rest -= part
+            left += take([r for r in item_rows if r.get("ccCode") == i.cc_code], part)
+        left += rest
+    take(item_rows + gst_rows, left)

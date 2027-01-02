@@ -2,12 +2,12 @@
 Debit note (purchase invoice) and credit note (sale invoice): one set of rules.
 
   * made on ONE approved tax invoice, of its own party and not before its date;
-  * total ≤ what is still open on the invoice; basic and GST of all its notes ≤ basic and GST of the
-    invoice — so nothing that was paid, noted or journalled is used twice and no more tax is
-    reversed than was charged;
-  * the GST type (IGST or CGST + SGST) is the invoice's. An invoice without GST gives a note without;
-    a line at 0 % is a commercial adjustment that leaves the tax as it is;
-  * the GST % is the invoice's rate or 0, never another one;
+  * total ≤ what is still open on the invoice, and the basic of all its notes ≤ the basic of the
+    invoice — so nothing that was paid, noted or journalled is used twice;
+  * the GST % is typed by the user, and so is the type: IGST, or CGST + SGST in halves, never both.
+    Both start as on the invoice; the form warns when they differ, the save allows it;
+  * on the payment and receipt screens the whole value of a note, GST included, comes off the basic of
+    the invoice first (balance.settle_notes). In the ledger its GST is on the GST account;
   * the reason decides the account (reasons.py): a CC of the invoice, and for a recovery also another
     Profit & Loss CC; what the customer supplied goes to a cost CC only; never more on a CC than the invoice has on it. TDS, retention, advances … are
     refused, they belong in a journal. Accounts:
@@ -26,12 +26,14 @@ from app.modules.finance.gst_amounts import note_gst
 from app.utils.date_utils import parse_entry_date, today_ist
 from .balance import NOTE, figures, lock_invoice
 from .journal_link import ZERO, d2
-from .reasons import ANY_PL, COST, NEVER, NOT_A_NOTE, RULES, misfit
+from .reasons import ANY_PL, COST, NOT_A_NOTE, RULES, misfit
 from .service import GST_TYPES, accounts_of, gst_of, nature_of
 
 CHILDREN = {"purchase": (DebitNoteItem, DebitNoteGst, "debit_note_id", "purchase_bill_id"),
             "sale": (CreditNoteItem, CreditNoteGst, "credit_note_id", "sale_bill_id")}
 WORD = {"purchase": "debit note", "sale": "credit note"}
+MODES = {"IGST": ("IGST",), "CGST_SGST": ("CGST", "SGST")}
+MAX_GST = Decimal("40")           # the highest GST rate there is: 180 or 81 is a slip of the finger
 
 
 def _number(value, what):
@@ -64,8 +66,6 @@ def _read_items(kind, rows, bill, note_id):
     ccs = {c.cc_code.upper(): c for c in CCCode.query.options(joinedload(CCCode.group))
            .filter(db.func.upper(CCCode.cc_code).in_(wanted))}
     own = accounts_of(kind, bill, note_id)
-    types, percent = gst_of(bill)
-    rates = {r for c in own.values() for r in c["gstRates"]} or {percent}
     nature = nature_of(kind, bill)
     on_cc = {}
     out = []
@@ -75,7 +75,7 @@ def _read_items(kind, rows, bill, note_id):
             raise ValueError(f"Line {n}: {reason} is not a {WORD[kind]}. {instead}")
         if r.get("reasonCode") not in RULES[kind]:
             raise ValueError(f"Line {n}: select the reason")
-        reason, account, gst = RULES[kind][r["reasonCode"]]
+        reason, account, _ = RULES[kind][r["reasonCode"]]
         only = misfit(r["reasonCode"], nature)
         if only:
             raise ValueError(f"Line {n}: {reason} is only for a {only} invoice, this is a {nature} invoice. "
@@ -96,14 +96,8 @@ def _read_items(kind, rows, bill, note_id):
         basic, pct = d2(_number(r.get("basicAmount"), f"Line {n}: basic")), d2(_number(r.get("gstPercent"), f"Line {n}: GST %"))
         if basic <= 0:
             raise ValueError(f"Line {n}: enter the basic amount")
-        if pct and not types:
-            raise ValueError("This invoice has no GST, so its note can't have GST: set GST % to 0")
-        if pct and gst == NEVER:
-            raise ValueError(f"Line {n}: {reason} has no GST, set GST % to 0")
-        allowed = set(mine["gstRates"]) if mine else rates
-        if pct and pct not in allowed:
-            right = " or ".join(_rate(x) for x in sorted(allowed, reverse=True) if x)
-            raise ValueError(f"Line {n}: GST {_rate(pct)} is not the rate of this invoice" + (f", use {right} or 0" if right else ", use 0"))
+        if pct > MAX_GST:
+            raise ValueError(f"Line {n}: GST {_rate(pct)} is not a GST rate, the highest is {_rate(MAX_GST)}")
         if mine and len(own) > 1:                     # one CC: the limit of the whole invoice says it better
             on_cc[cc.cc_code] = on_cc.get(cc.cc_code, ZERO) + basic
             if on_cc[cc.cc_code] > mine["remainingBasic"]:
@@ -113,7 +107,7 @@ def _read_items(kind, rows, bill, note_id):
     return out
 
 
-def _check_limits(kind, bill, party_id, entry_date, basic, gst, total, note_id):
+def _check_limits(kind, bill, party_id, entry_date, basic, total, note_id):
     f = figures(kind, [bill], exclude_note=note_id)[bill.id]
     no, word = f["invoiceNo"], WORD[kind]
     if not f["partyId"] or (party_id and int(party_id) != f["partyId"]):
@@ -124,14 +118,21 @@ def _check_limits(kind, bill, party_id, entry_date, basic, gst, total, note_id):
     if basic > left:
         raise ValueError(f"Basic {basic:,.2f} is more than the {left:,.2f} basic left on invoice {no}"
                          + (f" ({f['_note_basic']:,.2f} is on other {word}s)" if f["_note_basic"] else ""))
-    left = max(d2(bill.gst_amount) - f["_note_gst"], ZERO)
-    if gst > left:
-        raise ValueError(f"GST {gst:,.2f} is more than the {left:,.2f} GST left on invoice {no}")
     # the round off of the invoice itself may be on top
     if total > max(f["_open"], ZERO) + abs(d2(bill.round_off)):
         raise ValueError(f"Total {total:,.2f} is more than the {max(f['_open'], ZERO):,.2f} remaining on invoice {no}. "
                          "What is paid, received, or on other notes and journals can't be used again")
     return f
+
+
+def _types(bill, mode, with_gst):
+    """GST rows of a note: the user's choice, else as on the invoice."""
+    if mode and mode not in MODES:
+        raise ValueError("GST is either IGST, or CGST + SGST")
+    types = MODES[mode] if mode else tuple(gst_of(bill)[0])
+    if with_gst and not types:
+        raise ValueError("Select the GST type: IGST, or CGST + SGST")
+    return types
 
 
 def fill_note(kind, note, data):
@@ -146,9 +147,9 @@ def fill_note(kind, note, data):
     items = _read_items(kind, data["items"], bill, note.id)
     entry_date = parse_entry_date(data.get("entryDate"), "Date") or note.entry_date or today_ist()
 
-    types, _ = gst_of(bill)
     basic = sum((i["basicAmount"] for i in items), ZERO)
     with_gst = any(i["gstPercent"] for i in items)
+    types = _types(bill, data.get("gstMode"), with_gst)
     rows = [{"gstType": t, "isSelected": with_gst and t in types} for t in GST_TYPES]
     amounts = [d2(a) for a in note_gst(basic, rows, items)] if with_gst else [ZERO] * len(rows)
     gst = sum(amounts, ZERO)
@@ -157,11 +158,11 @@ def fill_note(kind, note, data):
     spare = d2(bill.gst_amount) - used["_note_gst"]
     full = basic == d2(bill.basic_amount) - used["_note_basic"]
     near = max(Decimal("0.05"), basic * Decimal("0.00005"))           # a rate has two decimals only
-    if gst > 0 and spare > 0 and abs(gst - spare) <= near and (full or gst > spare):
+    if set(types) == set(gst_of(bill)[0]) and gst > 0 and spare > 0 and abs(gst - spare) <= near and (full or gst > spare):
         last = max(n for n, a in enumerate(amounts) if a)
         amounts[last] -= gst - spare
         gst = spare
-    f = _check_limits(kind, bill, data.get("vendorId"), entry_date, basic, gst, basic + gst, note.id)
+    f = _check_limits(kind, bill, data.get("vendorId"), entry_date, basic, basic + gst, note.id)
 
     note.entry_date, note.vendor_id = entry_date, f["partyId"]
     setattr(note, link, bill.id)
@@ -181,7 +182,10 @@ def fill_note(kind, note, data):
     from app.modules.finance.accounting.posting_rules import _resolve_gst_cc
     side = "Input" if kind == "purchase" else "Output"
     for row, amount in zip(rows, amounts):
-        code = _resolve_gst_cc(side, row["gstType"]) or row["gstType"]
+        code = _resolve_gst_cc(side, row["gstType"])
+        if row["isSelected"] and not code:                       # found here, not when it is approved
+            raise ValueError(f"There is no {side} {row['gstType']} account in CC Code master")
+        code = code or row["gstType"]
         db.session.add(Gst(**{fk: note.id}, gst_type=row["gstType"], cc_code=code, cc_name=f"{side}-{row['gstType']}",
                            percent=d2(amount * 100 / basic) if basic else ZERO, gst_amount=amount,
                            is_selected=row["isSelected"]))
@@ -197,8 +201,7 @@ def check_note(kind, note):
     bill = lock_invoice(kind, invoice_id, note.project_code)
     _read_items(kind, [{"ccCode": i.cc_code, "reasonCode": i.reason_code, "basicAmount": i.basic_amount,
                         "gstPercent": i.gst_percent} for i in note.items], bill, note.id)
-    _check_limits(kind, bill, note.vendor_id, note.entry_date, d2(note.basic_amount), d2(note.gst_amount),
-                  d2(note.total_amount), note.id)
+    _check_limits(kind, bill, note.vendor_id, note.entry_date, d2(note.basic_amount), d2(note.total_amount), note.id)
 
 
 def item_payload(i):

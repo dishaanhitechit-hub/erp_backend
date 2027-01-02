@@ -173,8 +173,8 @@ def cuts_on_bills(bills):
 
 def take_off_cuts(bill, item_rows, gst_rows):
     """
-    Lower `balanceAmount` of a bill's rows by its debit notes (`debitNoteAmount`: first the rows of
-    the same CC / GST type, what is left over on the others) and journals (`journalAmount`).
+    Lower `balanceAmount` of a bill's rows by its debit notes (`debitNoteAmount`: whole value on
+    the basic first, see settle_notes) and journals (`journalAmount`).
     Money paid against a proforma of the same BRR is taken off the same way and shown in `paidAmount`.
     """
     from app.models.debitNote import DebitNoteMaster
@@ -193,20 +193,10 @@ def take_off_cuts(bill, item_rows, gst_rows):
             amount -= part
         return amount
 
-    left = ZERO
-    for n in DebitNoteMaster.query.filter(DebitNoteMaster.purchase_bill_id == bill.id,
-                                          DebitNoteMaster.workflow_status.notin_(DEAD)):
-        got = ZERO
-        for i in n.items:
-            left += take([r for r in item_rows if r.get("ccCode") == i.cc_code], i.basic_amount)
-            got += d2(i.basic_amount)
-        for g in n.gst_lines:
-            if g.is_selected:
-                left += take([r for r in gst_rows if (r.get("gstType") or "").split(":", 1)[-1] == g.gst_type],
-                             g.gst_amount)
-                got += d2(g.gst_amount)
-        left += max(d2(n.total_amount) - got, ZERO)
-    take(item_rows + gst_rows, left)
+    from app.modules.finance.invoices.balance import settle_notes
+    settle_notes(DebitNoteMaster.query.filter(DebitNoteMaster.purchase_bill_id == bill.id,
+                                              DebitNoteMaster.workflow_status.notin_(DEAD)).order_by(DebitNoteMaster.id),
+                 item_rows, gst_rows, take)
     take(item_rows + gst_rows, journals_on_bills([bill]).get(bill.id, 0), "journalAmount")
 
     pro = proformas_behind({bill.id}).get(bill.id)
