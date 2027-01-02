@@ -10,7 +10,7 @@ from .balance import (
     NOTE, active_invoices, figures, get_invoice, held_by_cc, invoice_date, party_of, public,
 )
 from .journal_link import DEAD, KIND, REF, ZERO, d2, journal_effect
-from .reasons import MATERIAL, SERVICE, reason_rows
+from .reasons import COST, MATERIAL, SERVICE, reason_rows
 
 GST_TYPES = ("IGST", "CGST", "SGST")
 
@@ -187,9 +187,23 @@ def get_invoice_detail(data):
         return res(str(e), [], 500)
 
 
+def _cost_codes():
+    """CC codes a COST reason may take: the same test the save makes (notes.py)."""
+    from sqlalchemy.orm import joinedload
+    from app.models.cc_code import CCCode
+    from .notes import is_cost
+    ccs = CCCode.query.options(joinedload(CCCode.group), joinedload(CCCode.pl_group)).filter(
+        CCCode.status == "Active", CCCode.gst_account_type.is_(None))
+    return [c.cc_code for c in ccs if not c.is_system and is_cost(c)]
+
+
 def reason_list(data):
     try:
-        return res("Reasons fetched", reason_rows(kind_of(data.get("type"))), 200)
+        rows = reason_rows(kind_of(data.get("type")))
+        if any(r["account"] == COST for r in rows):
+            codes = _cost_codes()
+            rows = [{**r, "ccCodes": codes} if r["account"] == COST else r for r in rows]
+        return res("Reasons fetched", rows, 200)
     except ValueError as e:
         return res(str(e), [], 400)
 

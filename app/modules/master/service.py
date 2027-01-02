@@ -1,6 +1,5 @@
 # modules/vendor/service.py
 # Service layer for Vendor Master
-from app.modules.finance.invoices.notes import is_cost
 from app.utils.date_utils import created_ts
 import os
 import uuid
@@ -715,7 +714,6 @@ def _cc_row(cc):
         "journalAdjust": journal_adjust.effective(cc),      # what applies, also from its group
         **_sub_group_fields(cc),
         **_pl_fields(cc),
-        "isCost": is_cost(cc),                              # an expense account of the P&L
         **_audit(cc),
     }
 
