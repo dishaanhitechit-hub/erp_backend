@@ -141,7 +141,7 @@ def run_plan(plan, access, user_id):
         out = _run_balances(plan, allowed[0], vendor_ids, filters, notes)
     else:
         out = finance_reports.run(finance_reports.Ask(plan, access, user_id, allowed[0], parties, filters, notes))
-    return {"title": plan["title"], "filters": filters, "notes": notes, "columns": [], "rows": [], **out}
+    return {"title": plan["title"], "filters": filters, "notes": notes, "columns": [], "rows": [], "chart": plan["chart"], **out}
 
 
 def found_codes(found, allowed):

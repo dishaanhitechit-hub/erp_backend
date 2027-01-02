@@ -147,6 +147,7 @@ A step has these keys. Leave out every key the question says nothing about; neve
  "amount_min": number or null, "amount_max": number or null,
  "sort": one of {sorts},
  "limit": number of rows asked for,
+ "chart": true when a chart, graph, picture or visual is asked for; then choose a "by_..." or "compare" view, by_month for a trend,
  "not_covered": any condition in the question this filter cannot express, in a few plain words for an office user (never a report
    or field name), or null. Matching with the GST portal or GSTR-2B / 2A is always not covered
 }}
@@ -164,6 +165,7 @@ Examples:
 "diesel kharcha month wise" -> {{"steps":[{{"report":"expenses","view":"by_month","account":"diesel"}}]}}
 "which vendor bills are unpaid for 60 days" -> {{"steps":[{{"report":"unpaid_purchases","view":"list","older_than_days":60}}]}}
 "which site is in loss" -> {{"steps":[{{"report":"profit_loss","view":"by_project"}}]}}
+"purchase graph this year" -> {{"steps":[{{"report":"purchase_bills","view":"by_month","period":"this_financial_year","chart":true}}]}}
 "why did profit fall last month" -> {{"steps":[{{"report":"profit_loss","view":"compare","period":"last_month"}},{{"report":"expenses","view":"compare","period":"last_month"}},{{"report":"sales_invoices","view":"compare","period":"last_month"}}]}}
 "can we pay all vendors now" -> {{"steps":[{{"report":"bank_balances","view":"list"}},{{"report":"unpaid_purchases","view":"by_age"}},{{"report":"unpaid_sales","view":"by_party"}}]}}
 "what is wrong in our accounts" -> {{"steps":[{{"report":"books_check","view":"list"}},{{"report":"reconcile_vendors","view":"list"}},{{"report":"bank_reconciliation","view":"list"}},{{"report":"duplicate_bills","view":"list"}}]}}
@@ -220,6 +222,10 @@ def clean_plan(raw, today):
         **{k: _text(raw.get(k)) for k in ("party", "account", "project", "doc_no")},
         "today": today,
     }
+    plan["chart"] = raw.get("chart") is True
+    if plan["chart"] and plan["view"] in ("list", "total"):  # single documents make no chart: take the split that does
+        wanted = ("by_month", "by_party", "by_project") if plan["party"] or plan["account"] else ("by_party", "by_month", "by_project")
+        plan["view"] = next((v for v in wanted if v in spec["views"]), "list")
     limit = _number(raw.get("limit"))
     plan["limit"] = int(max(1, min(limit, MAX_ROWS))) if limit else None
     plan["from"], plan["to"] = _period(_one_of(raw.get("period"), PERIODS), raw, today)
