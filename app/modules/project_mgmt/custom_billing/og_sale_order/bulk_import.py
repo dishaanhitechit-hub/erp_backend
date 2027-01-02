@@ -258,8 +258,8 @@ def _validate(orders_raw, items_raw, project):
 
         if not o["orderTitle"]:
             bad("orderTitle", "Order Title is required")
-        elif len(o["orderTitle"]) > 200:
-            bad("orderTitle", "Order Title is longer than 200 characters")
+        elif len(o["orderTitle"]) > 500:
+            bad("orderTitle", "Order Title is longer than 500 characters")
 
         if len(o["orderNo"]) > 50:
             bad("orderNo", "Customer Order No is longer than 50 characters")
