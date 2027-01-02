@@ -150,7 +150,7 @@ def extract_text(data: bytes, ext: str) -> str:
 # ─── Basic reader (no AI) ────────────────────────────────────────
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-PHONE_RE = re.compile(r"\+?\d[\d\s().-]{8,16}\d")
+PHONE_RE = re.compile(r"\+?\d[\d \t().-]{8,16}\d")   # on one line: the next line is another number
 EXP_RE = re.compile(r"(\d{1,2}(?:\.\d)?)\s*\+?\s*(?:years|yrs|year)", re.I)
 SKIP_NAME_WORDS = {"resume", "curriculum", "vitae", "cv", "profile", "bio-data", "biodata", "objective"}
 

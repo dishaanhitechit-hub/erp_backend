@@ -184,7 +184,9 @@ class Candidate(db.Model):
     __tablename__ = "candidates"
 
     id = db.Column(db.Integer, primary_key=True)
+    # empty = kept in the candidate database, not applied for any vacancy yet
     job_opening_id = db.Column(db.Integer, db.ForeignKey("job_openings.id"))
+    designation = db.Column(db.String(150))   # the post they are for; current_designation is their job now
     name = db.Column(db.String(150), nullable=False)
     email = db.Column(db.String(120))
     mobile = db.Column(db.String(20))
@@ -227,6 +229,15 @@ class Candidate(db.Model):
     track_key = db.Column(db.String(64), unique=True, index=True)
 
     @property
+    def in_database(self):
+        """Only a stored CV: no vacancy, so outside the pipeline until HR tags one."""
+        return self.job_opening_id is None and self.stage == "Applied"
+
+    @classmethod
+    def in_database_sql(cls):
+        return db.and_(cls.job_opening_id.is_(None), cls.stage == "Applied")
+
+    @property
     def track_url(self):
         return f"{website_base_url()}/careers/track/{self.track_key}" if self.track_key else None
 
@@ -235,6 +246,8 @@ class Candidate(db.Model):
         return {
             "id": self.id,
             "job_opening_id": self.job_opening_id,
+            "in_database": self.in_database,
+            "designation": self.designation,
             "job_title": job.title if job else None,
             "department": job.department if job else None,
             "location": job.location if job else None,

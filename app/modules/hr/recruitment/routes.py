@@ -111,6 +111,14 @@ def api_create_candidate():
     return create_candidate(request.get_json() or {})
 
 
+@recruitment_bp.route("/candidates/bulk", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT", hr=True)
+def api_bulk_candidates():
+    from .bulk import bulk_candidates
+    return bulk_candidates(request.get_json() or {})
+
+
 @recruitment_bp.route("/candidates/<int:candidate_id>", methods=["PUT"])
 @jwt_required()
 @page_permission("recruitment", "EDIT", hr=True)

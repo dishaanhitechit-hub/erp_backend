@@ -311,6 +311,20 @@ def _bank_statement_auto_fetch():
     auto_fetch_all()
 
 
+def _finance_advisor_tick():
+    """Financial Advisor: rules when the finance tables changed, AI advice when it is due."""
+    from app.modules.finance.advisor import engine
+    engine.tick()
+
+
+def _add_finance_advisor_job(scheduler, app):
+    scheduler.add_job(
+        func=_single_run, args=[app, "finance_advisor", _finance_advisor_tick, 15 * 60],
+        trigger="interval", minutes=max(1, int(os.getenv("FINANCE_ADVISOR_MINUTES") or 5)), id="finance_advisor",
+        replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+
 def _add_bank_api_jobs(scheduler, app):
     """ICICI Corporate API: only when it is set up (ICICI_CIB_ENV)."""
     if not (os.getenv("ICICI_CIB_ENV") or "").strip():
@@ -375,6 +389,7 @@ def init_scheduler(app, force=False):
         _add_asset_alerts_job(scheduler, app, tz)
         _add_birthday_job(scheduler, app, tz)
         _add_bank_api_jobs(scheduler, app)
+        _add_finance_advisor_job(scheduler, app)
         scheduler.add_job(
             func=_single_run, args=[app, "runtime_store_purge", _purge_runtime_store, 15 * 60],
             trigger="interval", hours=1, id="runtime_store_purge", replace_existing=True,

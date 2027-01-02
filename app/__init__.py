@@ -48,6 +48,7 @@ def create_app():
     from .models import rebackRequest  # noqa — registers RebackRequest with Alembic
     from .models import runtime_store  # noqa — registers RuntimeStore with Alembic
     from .models import aiUsage  # noqa — registers AiUsage with Alembic
+    from .models import finAdvisor  # noqa — registers FinAlert, FinInsight with Alembic
 
     # request id + one log line per request (registered before the maintenance
     # guard, so requests it blocks are logged too)
@@ -354,6 +355,9 @@ def create_app():
 
     from .modules.finance.accounting.routes import accounting_bp
     app.register_blueprint(accounting_bp, url_prefix="/finance/accounting")
+
+    from .modules.finance.advisor.routes import advisor_bp
+    app.register_blueprint(advisor_bp, url_prefix="/finance/advisor")
 
     from .models import accounting  # noqa — registers AccountingLedger, AccountingLedgerLine, FinancialYear
 

@@ -54,9 +54,18 @@ def check_daily_limit(user_id, feature):
         raise AiError(f"You have used all {limit} AI questions for today. Please try again tomorrow.", 429)
 
 
+def _check_monthly_budget():
+    """The limit for all AI calls together, set on the Financial Advisor page."""
+    from app.modules.finance.advisor import insight, settings
+    b = insight.budget(settings.load())
+    if b["allMonthUsed"] >= b["allMonthLimit"]:
+        raise AiError("The AI token budget of this month is used up. Please ask the admin.", 429)
+
+
 def ask_json(system_prompt, user_message, user_id, feature, max_tokens=600, timeout=TIMEOUT):
     """The model's answer as a dict; None when it is not a JSON object. Records the tokens used."""
     client = _get_client()
+    _check_monthly_budget()
     model = os.getenv("SARVAM_MODEL") or DEFAULT_MODEL
     db.session.rollback()  # give the connection back: the call can take seconds
     answer = _call(client, model, system_prompt, user_message, max_tokens, timeout)

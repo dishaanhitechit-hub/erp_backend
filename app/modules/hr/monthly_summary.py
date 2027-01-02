@@ -122,7 +122,7 @@ def build_and_send():
 
     new_employees  = _q(Employee,           start, end)
     new_jobs       = [j for j in _q(JobOpening, start, end) if j.status != "Draft"]
-    new_candidates = _q(Candidate,          start, end)
+    new_candidates = [c for c in _q(Candidate, start, end) if not c.in_database]
     payroll_runs   = _q(PayrollRun, start, end)
     run_ids        = [r.id for r in payroll_runs]
     payroll_entries = (

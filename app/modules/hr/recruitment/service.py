@@ -28,7 +28,7 @@ PROFILE_FIELDS = [
     "name", "email", "mobile", "resume_url", "notes", "current_ctc", "expected_ctc",
     "notice_period", "source", "applied_date", "current_location", "current_company",
     "current_designation", "total_experience", "skills", "education", "cv_summary",
-    "match_score", "match_notes", "job_opening_id",
+    "match_score", "match_notes", "job_opening_id", "designation",
 ]
 
 
@@ -52,6 +52,25 @@ def _clean(v):
         v = v.strip()
         return v or None
     return v
+
+
+def _job_id(v):
+    """Vacancy id from a form: a number, or None when left empty."""
+    try:
+        return int(v) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _vacancy_problem(job):
+    """(message, code) when candidates can't be added to this vacancy, else None."""
+    if not job:
+        return "Vacancy not found", 404
+    if job.status == "Draft":
+        return "This vacancy is a draft. Post it before adding candidates.", 400
+    if job.status == "Closed":
+        return "This vacancy is closed — reopen it to add candidates.", 400
+    return None
 
 
 def _mobile_key(m):
@@ -228,6 +247,10 @@ def get_candidates(data):
         q = q.filter(Candidate.job_opening_id == job_id)
     if stage:
         q = q.filter(Candidate.stage == stage)
+    if group == "database":
+        q = q.filter(Candidate.in_database_sql())
+    elif group in ("pipeline", "active"):
+        q = q.filter(db.not_(Candidate.in_database_sql()))
     if group == "pipeline":
         q = q.filter(Candidate.stage.in_(PIPELINE_STAGES))
     elif group == "active":
@@ -247,6 +270,8 @@ def get_candidates(data):
                 Candidate.mobile.ilike(like),
                 Candidate.skills.ilike(like),
                 Candidate.current_company.ilike(like),
+                Candidate.designation.ilike(like),
+                Candidate.current_designation.ilike(like),
             )
         )
 
@@ -323,7 +348,7 @@ def find_duplicates(email=None, mobile=None, exclude_id=None):
         {
             "id": c.id, "name": c.name, "email": c.email, "mobile": c.mobile,
             "job_title": c.job_opening.title if c.job_opening else None,
-            "job_opening_id": c.job_opening_id, "stage": c.stage,
+            "job_opening_id": c.job_opening_id, "stage": c.stage, "in_database": c.in_database,
             "status_reason": c.status_reason, "stage_before_exit": c.stage_before_exit,
             "applied_date": str(c.applied_date) if c.applied_date else None,
         }
@@ -333,29 +358,35 @@ def find_duplicates(email=None, mobile=None, exclude_id=None):
 
 def create_candidate(data):
     name = _clean(data.get("name"))
-    job_id = data.get("job_opening_id")
-    if not name or not job_id:
-        return res("Name and vacancy are required", {}, 400)
-    job = JobOpening.query.get(job_id)
-    if not job:
-        return res("Vacancy not found", {}, 404)
-    if job.status == "Draft":
-        return res("This vacancy is a draft. Post it before adding candidates.", {}, 400)
-    if job.status == "Closed":
-        return res("This vacancy is closed — reopen it to add candidates.", {}, 400)
+    if not name:
+        return res("Name is required", {}, 400)
+    # no vacancy = the CV goes into the candidate database, to be tagged to one later
+    job_id = None
+    if not _blank(data.get("job_opening_id")):
+        job_id = _job_id(data["job_opening_id"])
+        problem = _vacancy_problem(JobOpening.query.get(job_id) if job_id else None)
+        if problem:
+            return res(problem[0], {}, problem[1])
 
     stage = data.get("stage") or "Applied"
     if stage not in ENTRY_STAGES:
         return res(f"A new candidate can start at {', '.join(ENTRY_STAGES)} only.", {}, 400)
 
     dups = find_duplicates(data.get("email"), data.get("mobile"))
-    same_job = [d for d in dups if d["job_opening_id"] == int(job_id)]
+    same_job = [d for d in dups if (d["job_opening_id"] == job_id if job_id else d["in_database"])]
     if same_job and not data.get("allow_duplicate"):
         return res(
-            f"{same_job[0]['name']} has already applied for this vacancy (stage: {same_job[0]['stage']}).",
+            f"{same_job[0]['name']} has already applied for this vacancy (stage: {same_job[0]['stage']})." if job_id
+            else f"{same_job[0]['name']} is already in the candidate database.",
             {"duplicates": dups}, 409,
         )
+    candidate = add_candidate(data, job_id, _user_name(), stage, earlier=len(dups))
+    db.session.commit()
+    return res("Candidate added", candidate.to_dict(), 201)
 
+
+def add_candidate(data, job_id, user, stage="Applied", earlier=0, how=None):
+    """Put a checked candidate into the session with the first history line. The caller saves."""
     skills = data.get("skills")
     if isinstance(skills, list):
         skills = ", ".join(s for s in skills if s)
@@ -367,10 +398,10 @@ def create_candidate(data):
         )
     cv_parsed = data.get("cv_parsed")
 
-    user = _user_name()
     candidate = Candidate(
-        job_opening_id=job.id,
-        name=name,
+        job_opening_id=job_id,
+        designation=_clean(data.get("designation")),
+        name=_clean(data.get("name")),
         email=_clean(data.get("email")),
         mobile=_clean(data.get("mobile")),
         resume_url=_clean(data.get("resume_url")),
@@ -396,14 +427,15 @@ def create_candidate(data):
     )
     db.session.add(candidate)
     db.session.flush()
-    remark = "Added from CV" if candidate.resume_url else "Added"
-    if dups:
-        remark += f" — {len(dups)} earlier application(s) with the same email / mobile"
+    remark = how or ("Added from CV" if candidate.resume_url else "Added")
+    if not job_id:
+        remark += " to the candidate database"
+    if earlier:
+        remark += f" — {earlier} earlier application(s) with the same email / mobile"
     db.session.add(CandidateStageHistory(
         candidate_id=candidate.id, from_stage=None, to_stage=stage, remarks=remark, changed_by=user,
     ))
-    db.session.commit()
-    return res("Candidate added", candidate.to_dict(), 201)
+    return candidate
 
 
 def update_candidate(candidate_id, data):
@@ -415,16 +447,18 @@ def update_candidate(candidate_id, data):
     if data.get("stage") and data["stage"] != candidate.stage:
         return move_stage(candidate_id, data)
 
-    if "job_opening_id" in data and data["job_opening_id"] != candidate.job_opening_id:
-        if candidate.stage in ("Offer", "Joined"):
-            return res("Vacancy can't be changed after an offer.", {}, 400)
-        new_job = JobOpening.query.get(data["job_opening_id"])
-        if not new_job:
-            return res("Vacancy not found", {}, 404)
-        if new_job.status == "Draft":
-            return res("This vacancy is a draft. Post it before adding candidates.", {}, 400)
     if "name" in data and _blank(data["name"]):
         return res("Name is required", {}, 400)
+    if "job_opening_id" in data:
+        raw = data["job_opening_id"]
+        job_id = _job_id(raw)
+        if not job_id and not _blank(raw):
+            return res("Vacancy not found", {}, 404)
+        data = {**data, "job_opening_id": job_id}
+        if job_id != candidate.job_opening_id:
+            refused = _change_vacancy(candidate, job_id, data)
+            if refused:
+                return refused
 
     for f in PROFILE_FIELDS:
         if f in data:
@@ -435,6 +469,36 @@ def update_candidate(candidate_id, data):
 
     db.session.commit()
     return res("Candidate updated", candidate.to_dict())
+
+
+def _change_vacancy(candidate, job_id, data):
+    """Tag a database candidate to a vacancy, move to another one, or back to the database.
+    Returns the refusal, or None when the change is fine (the caller sets the vacancy and saves)."""
+    if candidate.stage in ("Offer", "Joined"):
+        return res("Vacancy can't be changed after an offer.", {}, 400)
+    note = None
+    if not job_id:
+        if candidate.stage != "Applied" or candidate.application_no:
+            return res("Only a candidate at Applied, added by HR, can go back to the candidate database.", {}, 400)
+        note = "Moved to the candidate database"
+        candidate.match_score = candidate.match_notes = None   # the fit was against the old vacancy
+    else:
+        job = JobOpening.query.get(job_id)
+        problem = _vacancy_problem(job)
+        if problem:
+            return res(problem[0], {}, problem[1])
+        if candidate.in_database:
+            same = [d for d in find_duplicates(data.get("email", candidate.email), data.get("mobile", candidate.mobile),
+                                               candidate.id) if d["job_opening_id"] == job_id]
+            if same and not data.get("allow_duplicate"):
+                return res(f"{same[0]['name']} has already applied for this vacancy (stage: {same[0]['stage']}).",
+                           {"duplicates": same}, 409)
+            note = f"Tagged to vacancy: {job.title}"
+    if note:
+        candidate.stage_changed_at = func.now()   # days in stage count from here
+        db.session.add(CandidateStageHistory(candidate_id=candidate.id, from_stage=None, to_stage=candidate.stage,
+                                             remarks=note, changed_by=_user_name()))
+    return None
 
 
 def interview_passed(candidate):
@@ -495,6 +559,8 @@ def _check_move(candidate, to_stage, reason, remarks, passed_now=False):
         return f"Candidate is already at {cur}."
     if cur == "Joined":
         return "Candidate has already joined — the record is closed."
+    if candidate.in_database:
+        return "This candidate is in the candidate database. Tag them to a vacancy first."
 
     if to_stage in PARKED_STAGES or to_stage in CLOSED_STAGES:
         if not reason:
@@ -760,6 +826,8 @@ def get_pipeline_stats(data=None):
     base = Candidate.query
     if job_id:
         base = base.filter(Candidate.job_opening_id == job_id)
+    else:   # stored CVs are not applicants
+        base = base.filter(db.not_(Candidate.in_database_sql()))
 
     counts = dict(
         base.with_entities(Candidate.stage, func.count(Candidate.id)).group_by(Candidate.stage).all()
@@ -821,6 +889,7 @@ def get_pipeline_stats(data=None):
         "pipeline": stats,
         "reached": reached,
         "total": sum(stats.values()),
+        "database": Candidate.query.filter(Candidate.in_database_sql()).count(),
         "active": sum(stats[s] for s in PIPELINE_STAGES if s != "Joined"),
         "parked": sum(stats[s] for s in PARKED_STAGES),
         "closed": sum(stats[s] for s in CLOSED_STAGES),

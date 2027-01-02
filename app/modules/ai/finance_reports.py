@@ -580,45 +580,51 @@ def _not_in_statement(ask, covered, banks, first, last):
 
 # ── checks ───────────────────────────────────────────────────────
 
-def _duplicates(ask):
-    """Same vendor and same bill number in one financial year (sure sign), or same vendor, date and amount."""
+def duplicate_groups(codes=None, vendor_ids=None, ok=lambda day, amount: True):
+    """[(reason, [bills])]: same vendor and same bill number in one financial year (sure sign), or same
+    vendor, date and amount."""
     B = PurchaseBillMaster
-    first, last = ask.period(default=None)
-    _amount_label(ask)
     q = (db.session.query(B.id, B.purchase_bill_no, B.vendor_bill_no, func.coalesce(B.vendor_bill_date, B.processing_date),
                           B.vendor_id, Vendor.ledger_name, B.project_code, B.total_invoice_amount, B.workflow_status)
          .join(Vendor, Vendor.id == B.vendor_id)
          .filter(B.workflow_status.notin_(DEAD), func.coalesce(B.status, "Active") == "Active",
                  ~func.coalesce(B.mode, "").ilike("%proforma%")))
-    if ask.codes is not None:
-        q = q.filter(B.project_code.in_(ask.codes))
-    if ask.parties is not None:
-        q = q.filter(B.vendor_id.in_([p.id for p in ask.parties]))
+    if codes is not None:
+        q = q.filter(B.project_code.in_(codes))
+    if vendor_ids is not None:
+        q = q.filter(B.vendor_id.in_(vendor_ids))
     names, same_no, same_amount = _project_names(), defaultdict(list), defaultdict(list)
     for i, no, bill_no, day, vendor_id, vendor, project, total, status in q:
-        if (first and day < first) or (last and day > last) or not _amount_ok(ask, float(total or 0)):
+        if not ok(day, float(total or 0)):
             continue
         row = {"docType": "PURCHASE_BILL", "docId": i, "no": no, "billNo": bill_no, "date": _iso(day), "party": vendor,
-               "amount": float(total or 0), "status": status, "project": names.get(project) or project}
+               "amount": float(total or 0), "status": status, "project": names.get(project) or project, "code": project}
         plain = re.sub(r"[^A-Z0-9]", "", (bill_no or "").upper()).lstrip("0")
         if plain:
             same_no[vendor_id, plain, fy_start(day)].append(row)
         if total:
             same_amount[vendor_id, day, total].append(row)
-    rows, seen, extra, groups = [], set(), 0.0, 0
+    out, seen = [], set()
     for reason, found in (("Same bill number", same_no), ("Same date and amount", same_amount)):
         for group in found.values():
-            fresh = [r for r in group if r["docId"] not in seen]
-            if len(group) < 2 or len(fresh) < 2:
-                continue
-            groups += 1
-            seen.update(r["docId"] for r in fresh)
-            extra += sum(sorted(r["amount"] for r in fresh)[:-1])
-            rows += [{**r, "reason": reason} for r in sorted(fresh, key=lambda r: r["docId"])]
-    if not rows:
+            fresh = sorted((r for r in group if r["docId"] not in seen), key=lambda r: r["docId"])
+            if len(fresh) > 1:
+                seen.update(r["docId"] for r in fresh)
+                out.append((reason, fresh))
+    return out
+
+
+def _duplicates(ask):
+    first, last = ask.period(default=None)
+    _amount_label(ask)
+    groups = duplicate_groups(ask.codes, None if ask.parties is None else [p.id for p in ask.parties],
+                              lambda day, amount: not ((first and day < first) or (last and day > last)) and _amount_ok(ask, amount))
+    if not groups:
         return {"findings": ["No purchase bill looks like it was entered twice."]}
+    rows = [{**r, "reason": reason} for reason, group in groups for r in group]
+    extra = sum(sum(sorted(r["amount"] for r in group)[:-1]) for _, group in groups)
     return {"summary": {"count": len(rows), "amount": round(sum(r["amount"] for r in rows), 2)},
-            "findings": [f"{groups} group(s) of bills look alike. If they are duplicates, about {rupees(extra)} is counted twice.",
+            "findings": [f"{len(groups)} group(s) of bills look alike. If they are duplicates, about {rupees(extra)} is counted twice.",
                          "Please open and compare them: two real bills can also have the same date and amount."],
             **_table(ask, [["no", "ERP number", "link"], ["billNo", "Vendor bill", "text"], ["amount", "Amount", "amount"],
                            ["reason", "Why", "text"], ["date", "Date", "date"], ["party", "Party", "text"], ["project", "Project", "text"],
