@@ -27,6 +27,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 MODULE_CODE = "dlr"
 
@@ -273,7 +274,7 @@ def get_dlr_details(dlr_id):
 # ── EDIT ──────────────────────────────────────────────────────────
 
 def edit_dlr(dlr_id, request):
-    d = DlrMaster.query.get(dlr_id)
+    d = locked(DlrMaster, dlr_id)
     if not d:
         return res("DLR not found", [], 404)
     if d.locked or d.workflow_status not in ("Draft", "Rebacked"):
@@ -331,7 +332,7 @@ def edit_dlr(dlr_id, request):
 # ── SUBMIT ────────────────────────────────────────────────────────
 
 def submit_dlr(dlr_id, user_id, project_code):
-    d = DlrMaster.query.get(dlr_id)
+    d = locked(DlrMaster, dlr_id)
     if not d:
         return res("DLR not found", [], 404)
     if d.workflow_status not in ("Draft", "Rebacked"):
@@ -376,7 +377,7 @@ def submit_dlr(dlr_id, user_id, project_code):
 
 def approve_dlr(dlr_id, user_id, project_code, comments=None):
     try:
-        d = DlrMaster.query.get(dlr_id)
+        d = locked(DlrMaster, dlr_id)
         if not d:
             return res("DLR not found", [], 404)
         if not d.workflow_status.startswith("Pending"):
@@ -447,7 +448,7 @@ def approve_dlr(dlr_id, user_id, project_code, comments=None):
 
 def reback_dlr(dlr_id, user_id, project_code, comments=None):
     try:
-        d = DlrMaster.query.get(dlr_id)
+        d = locked(DlrMaster, dlr_id)
         if not d:
             return res("DLR not found", [], 404)
         if not d.workflow_status.startswith("Pending"):
@@ -497,7 +498,7 @@ def reback_dlr(dlr_id, user_id, project_code, comments=None):
 
 def reject_dlr(dlr_id, user_id, project_code, comments=None):
     try:
-        d = DlrMaster.query.get(dlr_id)
+        d = locked(DlrMaster, dlr_id)
         if not d:
             return res("DLR not found", [], 404)
         if not d.workflow_status.startswith("Pending"):
@@ -795,7 +796,7 @@ def get_dlr_report(request):
 
 def delete_dlr(dlr_id):
     try:
-        dlr = DlrMaster.query.get(dlr_id)
+        dlr = locked(DlrMaster, dlr_id)
         if not dlr:
             return res("DLR not found", [], 404)
         if dlr.locked:

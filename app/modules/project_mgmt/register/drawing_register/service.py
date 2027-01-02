@@ -22,6 +22,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -245,7 +246,7 @@ def get_drawing_register_details(dr_id):
 def edit_drawing_register(dr_id, data, user_id, files=None):
     try:
 
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
 
         if not dr:
             return res("Drawing Register not found", [], 404)
@@ -335,7 +336,7 @@ def edit_drawing_register(dr_id, data, user_id, files=None):
 def submit_drawing_register(dr_id, submitted_by=None):
     try:
 
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
 
         if not dr:
             return res("Drawing Register not found", [], 404)
@@ -421,7 +422,7 @@ def submit_drawing_register(dr_id, submitted_by=None):
 def approve_drawing_register(dr_id, approved_by=None, comments=None):
     try:
 
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
 
         if not dr:
             return res("Drawing Register not found", [], 404)
@@ -539,7 +540,7 @@ def approve_drawing_register(dr_id, approved_by=None, comments=None):
 def reback_drawing_register(dr_id, reback_by=None, comments=None):
     try:
 
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
 
         if not dr:
             return res("Drawing Register not found", [], 404)
@@ -620,7 +621,7 @@ def reback_drawing_register(dr_id, reback_by=None, comments=None):
 def reject_drawing_register(dr_id, rejected_by=None, comments=None):
     try:
 
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
 
         if not dr:
             return res("Drawing Register not found", [], 404)
@@ -761,7 +762,7 @@ def get_drawing_register_my_approval_status(dr_id, user_id):
 
 def delete_drawing_register(dr_id):
     try:
-        dr = DrawingRegister.query.get(dr_id)
+        dr = locked(DrawingRegister, dr_id)
         if not dr:
             return res("Drawing Register not found", [], 404)
         if dr.locked:

@@ -32,6 +32,7 @@ from app.models.companies import Company
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+from app.utils.row_lock import locked
 
 CUSTOMER_SUPPLY_CATEGORY = "Customer_Supply_Order"
 SITE_TRANSFER_CATEGORY   = "Site_Transfer_Order"
@@ -1018,9 +1019,7 @@ def submit_order(
 
     try:
 
-        order = OrderMaster.query.get(
-            order_id
-        )
+        order = locked(OrderMaster, order_id)
 
         if not order:
 
@@ -1206,9 +1205,7 @@ def approve_order(
 
     try:
 
-        order = OrderMaster.query.get(
-            order_id
-        )
+        order = locked(OrderMaster, order_id)
 
         if not order:
 
@@ -1408,9 +1405,7 @@ def reback_order(
 
     try:
 
-        order = OrderMaster.query.get(
-            order_id
-        )
+        order = locked(OrderMaster, order_id)
 
         if not order:
 
@@ -1551,9 +1546,7 @@ def reject_order(
 
     try:
 
-        order = OrderMaster.query.get(
-            order_id
-        )
+        order = locked(OrderMaster, order_id)
 
         if not order:
 
@@ -1695,9 +1688,7 @@ def delete_order(
 
     try:
 
-        order=OrderMaster.query.get(
-            order_id
-        )
+        order=locked(OrderMaster, order_id)
 
         if not order:
 
@@ -2190,7 +2181,7 @@ def get_order_by_uuid(order_uuid):
 def edit_order(order_id, data, user_id, files=None):
     try:
 
-        order = OrderMaster.query.get(order_id)
+        order = locked(OrderMaster, order_id)
 
         if not order:
             return res("Order not found", [], 404)

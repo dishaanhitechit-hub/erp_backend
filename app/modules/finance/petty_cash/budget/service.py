@@ -26,6 +26,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "petty_cash"
 
@@ -270,7 +271,7 @@ def get_petty_cash_budget_by_uuid(budget_uuid):
 
 def edit_petty_cash_budget(budget_id, data, user_id, files=None):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if budget.locked:
@@ -346,7 +347,7 @@ def edit_petty_cash_budget(budget_id, data, user_id, files=None):
 
 def submit_petty_cash_budget(budget_id, user_id):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if budget.workflow_status not in ("Draft", "Reback"):
@@ -402,7 +403,7 @@ def submit_petty_cash_budget(budget_id, user_id):
 
 def approve_petty_cash_budget(budget_id, approved_by, comments=None):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -457,7 +458,7 @@ def approve_petty_cash_budget(budget_id, approved_by, comments=None):
 
 def reback_petty_cash_budget(budget_id, reback_by, comments=None):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -498,7 +499,7 @@ def reback_petty_cash_budget(budget_id, reback_by, comments=None):
 
 def reject_petty_cash_budget(budget_id, rejected_by, comments=None):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -593,7 +594,7 @@ def get_petty_cash_budget_my_approval_status(budget_id, user_id):
 
 def revise_petty_cash_budget(budget_id, data, user_id):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty cash budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -690,7 +691,7 @@ def get_petty_cash_budget_revision_history(budget_id):
 
 def delete_petty_cash_budget(budget_id):
     try:
-        budget = PettyCashBudget.query.get(budget_id)
+        budget = locked(PettyCashBudget, budget_id)
         if not budget:
             return res("Petty Cash Budget not found", [], 404)
         if budget.locked:

@@ -25,6 +25,7 @@ from app.modules.work_flow import (
 )
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
+from app.utils.row_lock import locked
 
 # the page's code: Settings saves the creators and approvers under it
 MODULE_CODE = "logistics_bill_register"
@@ -328,7 +329,7 @@ def create_lb(data, user_id, files=None):
 
 def update_lb(lb_id, data, user_id, files=None):
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if lb.workflow_status not in ("Draft", "Correction"):
@@ -588,7 +589,7 @@ def get_lb_detail(lb_id):
 
 def submit_lb(lb_id, submitted_by):
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if lb.workflow_status not in ("Draft", "Correction"):
@@ -626,7 +627,7 @@ def submit_lb(lb_id, submitted_by):
 
 def approve_lb(lb_id, approved_by, comments=None):
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if not (lb.workflow_status or "").startswith("Pending"):
@@ -673,7 +674,7 @@ def approve_lb(lb_id, approved_by, comments=None):
 
 def reback_lb(lb_id, reback_by, comments=None):
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if not (lb.workflow_status or "").startswith("Pending"):
@@ -703,7 +704,7 @@ def reback_lb(lb_id, reback_by, comments=None):
 
 def reject_lb(lb_id, rejected_by, comments=None):
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if not (lb.workflow_status or "").startswith("Pending"):
@@ -768,7 +769,7 @@ def delete_lb(lb_id):
                                        voucher_id, then delete can proceed.
     """
     try:
-        lb = LogisticsBill.query.get(lb_id)
+        lb = locked(LogisticsBill, lb_id)
         if not lb:
             return res("Logistics Bill not found", [], 404)
         if lb.voucher_id:

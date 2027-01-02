@@ -29,6 +29,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 # workflow alias — set in workflow_module_alias table with module_code="srn"
 # _MODULE = "srn"
@@ -522,7 +523,7 @@ def get_srn_details(srn_id):
 def submit_srn(srn_id, submitted_by=None):
     try:
 
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
 
         if not srn:
             return res("SRN not found", [], 404)
@@ -613,7 +614,7 @@ def submit_srn(srn_id, submitted_by=None):
 def approve_srn(srn_id, approved_by=None, comments=None):
     try:
 
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
 
         if not srn:
             return res("SRN not found", [], 404)
@@ -729,7 +730,7 @@ def approve_srn(srn_id, approved_by=None, comments=None):
 def reback_srn(srn_id, reback_by=None, comments=None):
     try:
 
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
 
         if not srn:
             return res("SRN not found", [], 404)
@@ -808,7 +809,7 @@ def reback_srn(srn_id, reback_by=None, comments=None):
 def reject_srn(srn_id, rejected_by=None, comments=None):
     try:
 
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
 
         if not srn:
             return res("SRN not found", [], 404)
@@ -889,7 +890,7 @@ def reject_srn(srn_id, rejected_by=None, comments=None):
 def edit_srn(srn_id, data, user_id, files=None):
     try:
 
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
 
         if not srn:
             return res("SRN not found", [], 404)
@@ -1276,7 +1277,7 @@ def get_srn_my_approval_status(srn_id, user_id):
 
 def delete_srn(srn_id):
     try:
-        srn = SrnMaster.query.get(srn_id)
+        srn = locked(SrnMaster, srn_id)
         if not srn:
             return res("SRN not found", [], 404)
         if srn.locked:

@@ -20,6 +20,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "contra"
 
@@ -303,7 +304,7 @@ def get_contra_entry_details(entry_id):
 
 def edit_contra_entry(entry_id, data, user_id):
     try:
-        entry = ContraEntryMaster.query.get(entry_id)
+        entry = locked(ContraEntryMaster, entry_id)
         if not entry:
             return res("Contra entry not found", [], 404)
         if entry.locked:
@@ -376,7 +377,7 @@ def edit_contra_entry(entry_id, data, user_id):
 
 def submit_contra_entry(entry_id, user_id):
     try:
-        entry = ContraEntryMaster.query.get(entry_id)
+        entry = locked(ContraEntryMaster, entry_id)
         if not entry:
             return res("Contra entry not found", [], 404)
         if entry.workflow_status not in ("Draft", "Reback"):
@@ -443,7 +444,7 @@ def submit_contra_entry(entry_id, user_id):
 
 def approve_contra_entry(entry_id, approved_by, comments=None):
     try:
-        entry = ContraEntryMaster.query.get(entry_id)
+        entry = locked(ContraEntryMaster, entry_id)
         if not entry:
             return res("Contra entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):
@@ -510,7 +511,7 @@ def approve_contra_entry(entry_id, approved_by, comments=None):
 
 def reback_contra_entry(entry_id, reback_by, comments=None):
     try:
-        entry = ContraEntryMaster.query.get(entry_id)
+        entry = locked(ContraEntryMaster, entry_id)
         if not entry:
             return res("Contra entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):
@@ -555,7 +556,7 @@ def reback_contra_entry(entry_id, reback_by, comments=None):
 
 def reject_contra_entry(entry_id, rejected_by, comments=None):
     try:
-        entry = ContraEntryMaster.query.get(entry_id)
+        entry = locked(ContraEntryMaster, entry_id)
         if not entry:
             return res("Contra entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):
@@ -668,7 +669,7 @@ def get_contra_entry_by_uuid(entry_uuid):
 
 def delete_contra_entry(contra_id):
     try:
-        contra = ContraEntryMaster.query.get(contra_id)
+        contra = locked(ContraEntryMaster, contra_id)
         if not contra:
             return res("Contra Entry not found", [], 404)
         if contra.locked:

@@ -25,6 +25,7 @@ from app.modules.work_flow import (
 )
 from app.alias_helper import get_approval_module
 from app.utils.date_utils import parse_entry_date
+from app.utils.row_lock import locked
 
 MODULE = "sale_claim_bill"
 
@@ -658,7 +659,7 @@ def get_ua_details(ua_id):
 
 def edit_ua(ua_id, data, user_id):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain allocation not found", [], 404)
 
@@ -716,7 +717,7 @@ def edit_ua(ua_id, data, user_id):
 
 def submit_ua(ua_id, submitted_by=None):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain allocation not found", [], 404)
         if ua.workflow_status not in ["Draft", "Reback"]:
@@ -778,7 +779,7 @@ def submit_ua(ua_id, submitted_by=None):
 
 def approve_ua(ua_id, approved_by=None, comments=None):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain allocation not found", [], 404)
         if not ua.workflow_status.startswith("Pending"):
@@ -837,7 +838,7 @@ def approve_ua(ua_id, approved_by=None, comments=None):
 
 def reback_ua(ua_id, reback_by=None, comments=None):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain allocation not found", [], 404)
         if not ua.workflow_status.startswith("Pending"):
@@ -876,7 +877,7 @@ def reback_ua(ua_id, reback_by=None, comments=None):
 
 def reject_ua(ua_id, rejected_by=None, comments=None):
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain allocation not found", [], 404)
         if not ua.workflow_status.startswith("Pending"):
@@ -983,7 +984,7 @@ def get_ua_by_uuid(ua_uuid):
 def delete_uncertain_allocation(ua_id):
     from sqlalchemy.exc import SQLAlchemyError
     try:
-        ua = UncertainAllocationMaster.query.get(ua_id)
+        ua = locked(UncertainAllocationMaster, ua_id)
         if not ua:
             return res("Uncertain Allocation not found", [], 404)
         if ua.locked:

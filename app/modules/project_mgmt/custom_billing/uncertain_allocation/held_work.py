@@ -278,6 +278,7 @@ def _check_date(bill_date, statements):
 def create_claim_from_holds(ua_id, data, user_id):
     from app.modules.project_mgmt.custom_billing.billing import service as billing
     try:
+        billing.generate_billing_no(CLAIM)          # locks the numbers first, then the statement: see utils/row_lock.py
         # locked: two people can not take the same hold at once
         ua = UncertainAllocationMaster.query.filter_by(id=ua_id).with_for_update().first()
         if not ua:

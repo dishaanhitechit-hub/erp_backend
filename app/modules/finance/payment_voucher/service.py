@@ -21,6 +21,7 @@ from app.modules.work_flow import (
 )
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
+from app.utils.row_lock import locked
 
 _MODULE = "payment"
 
@@ -300,7 +301,7 @@ def get_payment_voucher_by_uuid(voucher_uuid):
 
 def edit_payment_voucher(pvm_id, data, user_id):
     try:
-        pvm = PaymentVoucherMaster.query.get(pvm_id)
+        pvm = locked(PaymentVoucherMaster, pvm_id)
         if not pvm:
             return res("Payment voucher not found", [], 404)
         if pvm.locked:
@@ -391,7 +392,7 @@ def edit_payment_voucher(pvm_id, data, user_id):
 
 def submit_payment_voucher(pvm_id, user_id):
     try:
-        pvm = PaymentVoucherMaster.query.get(pvm_id)
+        pvm = locked(PaymentVoucherMaster, pvm_id)
         if not pvm:
             return res("Payment voucher not found", [], 404)
         if pvm.workflow_status not in ("Draft", "Reback"):
@@ -475,7 +476,7 @@ def submit_payment_voucher(pvm_id, user_id):
 
 def approve_payment_voucher(pvm_id, approved_by, comments=None):
     try:
-        pvm = PaymentVoucherMaster.query.get(pvm_id)
+        pvm = locked(PaymentVoucherMaster, pvm_id)
         if not pvm:
             return res("Payment voucher not found", [], 404)
         if not pvm.workflow_status.startswith("Pending"):
@@ -571,7 +572,7 @@ def approve_payment_voucher(pvm_id, approved_by, comments=None):
 
 def reback_payment_voucher(pvm_id, reback_by, comments=None):
     try:
-        pvm = PaymentVoucherMaster.query.get(pvm_id)
+        pvm = locked(PaymentVoucherMaster, pvm_id)
         if not pvm:
             return res("Payment voucher not found", [], 404)
         if not pvm.workflow_status.startswith("Pending"):
@@ -633,7 +634,7 @@ def reback_payment_voucher(pvm_id, reback_by, comments=None):
 
 def reject_payment_voucher(pvm_id, rejected_by, comments=None):
     try:
-        pvm = PaymentVoucherMaster.query.get(pvm_id)
+        pvm = locked(PaymentVoucherMaster, pvm_id)
         if not pvm:
             return res("Payment voucher not found", [], 404)
         if not pvm.workflow_status.startswith("Pending"):
@@ -745,7 +746,7 @@ def get_payment_voucher_my_approval_status(pvm_id, user_id):
 
 def delete_payment_voucher(voucher_id):
     try:
-        voucher = PaymentVoucherMaster.query.get(voucher_id)
+        voucher = locked(PaymentVoucherMaster, voucher_id)
         if not voucher:
             return res("Payment Voucher not found", [], 404)
         if voucher.locked:

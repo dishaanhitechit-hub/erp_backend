@@ -23,6 +23,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 MODULE_CODE = "bbs_register"
 
@@ -240,7 +241,7 @@ def get_bbs_register_by_uuid(bbs_uuid):
 
 def edit_bbs_register(bbs_id, data, user_id, files=None):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 
@@ -304,7 +305,7 @@ def edit_bbs_register(bbs_id, data, user_id, files=None):
 
 def submit_bbs_register(bbs_id, submitted_by):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 
@@ -380,7 +381,7 @@ def submit_bbs_register(bbs_id, submitted_by):
 
 def approve_bbs_register(bbs_id, approved_by, comments=None):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 
@@ -476,7 +477,7 @@ def approve_bbs_register(bbs_id, approved_by, comments=None):
 
 def reback_bbs_register(bbs_id, reback_by, comments=None):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 
@@ -544,7 +545,7 @@ def reback_bbs_register(bbs_id, reback_by, comments=None):
 
 def reject_bbs_register(bbs_id, rejected_by, comments=None):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 
@@ -614,7 +615,7 @@ def reject_bbs_register(bbs_id, rejected_by, comments=None):
 
 def delete_bbs_register(bbs_id):
     try:
-        bbs = BbsRegister.query.get(bbs_id)
+        bbs = locked(BbsRegister, bbs_id)
         if not bbs:
             return res("BBS Register not found", [], 404)
 

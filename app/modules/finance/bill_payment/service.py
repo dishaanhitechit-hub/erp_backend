@@ -46,6 +46,7 @@ from app.modules.work_flow import (
 )
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
+from app.utils.row_lock import locked
 
 _MODULE = "payment"
 
@@ -1464,6 +1465,8 @@ def _create_advance_payment(data, user_id, project_code):
         return res("paymentRequestId required for advance payment", [], 400)
 
     try:
+        # the number first, then what it uses: see utils/row_lock.py
+        receipt_no = _generate_receipt_no()
         pr = _lock_advance_request(int(data["paymentRequestId"]))
         if not pr:
             raise ValueError("Advance Payment Request not found")
@@ -1471,7 +1474,7 @@ def _create_advance_payment(data, user_id, project_code):
         _validate_advance_payment(pr, project_code, amount)
 
         r = BillPaymentReceiptMaster(
-            receipt_no         = _generate_receipt_no(),
+            receipt_no         = receipt_no,
             receipt_uuid       = str(_uuid.uuid4()),
             payment_type       = "advance",
             payment_date       = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
@@ -1578,6 +1581,8 @@ def create_bill_payment_receipt(data, user_id):
 
         gst_lines = data.get("gstLines", [])
 
+        # the number first, then what it uses: see utils/row_lock.py
+        receipt_no = _generate_receipt_no()
         limit_err = _check_bill_advance_limit(purchase_bill_ids, items, gst_lines)
         if limit_err:
             return res(limit_err, [], 400)
@@ -1597,7 +1602,7 @@ def create_bill_payment_receipt(data, user_id):
         )
 
         r = BillPaymentReceiptMaster(
-            receipt_no       = _generate_receipt_no(),
+            receipt_no       = receipt_no,
             receipt_uuid     = str(_uuid.uuid4()),
             payment_type     = "bill",
             payment_date     = parse_entry_date(data.get("paymentDate"), "Payment date") or today_ist(),
@@ -1780,7 +1785,7 @@ def get_bill_payment_by_uuid(receipt_uuid):
 
 def edit_bill_payment_receipt(receipt_id, data, user_id):
     try:
-        r = BillPaymentReceiptMaster.query.get(receipt_id)
+        r = locked(BillPaymentReceiptMaster, receipt_id)
         if not r:
             return res("Bill payment receipt not found", [], 404)
         if r.locked:
@@ -1984,7 +1989,7 @@ def _edit_advance_payment(r, data, user_id):
 
 def submit_bill_payment(receipt_id, user_id):
     try:
-        r = BillPaymentReceiptMaster.query.get(receipt_id)
+        r = locked(BillPaymentReceiptMaster, receipt_id)
         if not r:
             return res("Bill payment receipt not found", [], 404)
         if r.workflow_status not in ("Draft", "Reback"):
@@ -2075,7 +2080,7 @@ def submit_bill_payment(receipt_id, user_id):
 
 def approve_bill_payment(receipt_id, approved_by, comments=None):
     try:
-        r = BillPaymentReceiptMaster.query.get(receipt_id)
+        r = locked(BillPaymentReceiptMaster, receipt_id)
         if not r:
             return res("Bill payment receipt not found", [], 404)
         if not r.workflow_status.startswith("Pending"):
@@ -2179,7 +2184,7 @@ def approve_bill_payment(receipt_id, approved_by, comments=None):
 
 def reback_bill_payment(receipt_id, reback_by, comments=None):
     try:
-        r = BillPaymentReceiptMaster.query.get(receipt_id)
+        r = locked(BillPaymentReceiptMaster, receipt_id)
         if not r:
             return res("Bill payment receipt not found", [], 404)
         if not r.workflow_status.startswith("Pending"):
@@ -2241,7 +2246,7 @@ def reback_bill_payment(receipt_id, reback_by, comments=None):
 
 def reject_bill_payment(receipt_id, rejected_by, comments=None):
     try:
-        r = BillPaymentReceiptMaster.query.get(receipt_id)
+        r = locked(BillPaymentReceiptMaster, receipt_id)
         if not r:
             return res("Bill payment receipt not found", [], 404)
         if not r.workflow_status.startswith("Pending"):
@@ -2354,7 +2359,7 @@ def get_bill_payment_my_approval_status(receipt_id, user_id):
 
 def delete_bill_payment(receipt_id):
     try:
-        receipt = BillPaymentReceiptMaster.query.get(receipt_id)
+        receipt = locked(BillPaymentReceiptMaster, receipt_id)
         if not receipt:
             return res("Bill Payment not found", [], 404)
         if receipt.locked:

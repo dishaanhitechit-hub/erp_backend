@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "petty_cash"
 
@@ -393,7 +394,7 @@ def get_journal_voucher_by_uuid(voucher_uuid):
 
 def edit_journal_voucher(journal_id, data, user_id):
     try:
-        jv = PettyCashJournalVoucher.query.get(journal_id)
+        jv = locked(PettyCashJournalVoucher, journal_id)
         if not jv:
             return res("Journal voucher not found", [], 404)
         if jv.locked:
@@ -461,7 +462,7 @@ def edit_journal_voucher(journal_id, data, user_id):
 
 def submit_journal_voucher(journal_id, user_id):
     try:
-        jv = PettyCashJournalVoucher.query.get(journal_id)
+        jv = locked(PettyCashJournalVoucher, journal_id)
         if not jv:
             return res("Journal voucher not found", [], 404)
         if jv.workflow_status not in ("Draft", "Reback"):
@@ -513,7 +514,7 @@ def submit_journal_voucher(journal_id, user_id):
 
 def approve_journal_voucher(journal_id, approved_by, comments=None):
     try:
-        jv = PettyCashJournalVoucher.query.get(journal_id)
+        jv = locked(PettyCashJournalVoucher, journal_id)
         if not jv:
             return res("Journal voucher not found", [], 404)
         if not jv.workflow_status.startswith("Pending"):
@@ -567,7 +568,7 @@ def approve_journal_voucher(journal_id, approved_by, comments=None):
 
 def reback_journal_voucher(journal_id, reback_by, comments=None):
     try:
-        jv = PettyCashJournalVoucher.query.get(journal_id)
+        jv = locked(PettyCashJournalVoucher, journal_id)
         if not jv:
             return res("Journal voucher not found", [], 404)
         if not jv.workflow_status.startswith("Pending"):
@@ -606,7 +607,7 @@ def reback_journal_voucher(journal_id, reback_by, comments=None):
 
 def reject_journal_voucher(journal_id, rejected_by, comments=None):
     try:
-        jv = PettyCashJournalVoucher.query.get(journal_id)
+        jv = locked(PettyCashJournalVoucher, journal_id)
         if not jv:
             return res("Journal voucher not found", [], 404)
         if not jv.workflow_status.startswith("Pending"):

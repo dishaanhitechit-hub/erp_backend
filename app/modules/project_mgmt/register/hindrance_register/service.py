@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 MODULE_CODE = "hindrance_register"
 
@@ -249,7 +250,7 @@ def get_hindrance_register_by_uuid(hr_uuid):
 
 def edit_hindrance_register(hr_id, data, user_id, files=None):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 
@@ -318,7 +319,7 @@ def edit_hindrance_register(hr_id, data, user_id, files=None):
 
 def submit_hindrance_register(hr_id, submitted_by):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 
@@ -394,7 +395,7 @@ def submit_hindrance_register(hr_id, submitted_by):
 
 def approve_hindrance_register(hr_id, approved_by, comments=None):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 
@@ -490,7 +491,7 @@ def approve_hindrance_register(hr_id, approved_by, comments=None):
 
 def reback_hindrance_register(hr_id, reback_by, comments=None):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 
@@ -558,7 +559,7 @@ def reback_hindrance_register(hr_id, reback_by, comments=None):
 
 def reject_hindrance_register(hr_id, rejected_by, comments=None):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 
@@ -628,7 +629,7 @@ def reject_hindrance_register(hr_id, rejected_by, comments=None):
 
 def delete_hindrance_register(hr_id):
     try:
-        hr = HindranceRegister.query.get(hr_id)
+        hr = locked(HindranceRegister, hr_id)
         if not hr:
             return res("Hindrance Register not found", [], 404)
 

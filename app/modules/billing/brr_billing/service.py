@@ -36,6 +36,7 @@ from app.alias_helper import get_approval_module
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+from app.utils.row_lock import locked
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -865,7 +866,7 @@ def get_brb_by_uuid(brb_uuid):
 
 def edit_brb(brb_id, data, user_id):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("Billing not found", [], 404)
 
@@ -1062,7 +1063,7 @@ def _module(data_or_brb):
 
 def submit_brb(brb_id, submitted_by=None):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("Billing not found", [], 404)
         if brb.workflow_status not in ["Draft", "Reback"]:
@@ -1134,7 +1135,7 @@ def submit_brb(brb_id, submitted_by=None):
 
 def approve_brb(brb_id, approved_by=None, comments=None):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("Billing not found", [], 404)
         if not brb.workflow_status.startswith("Pending"):
@@ -1213,7 +1214,7 @@ def approve_brb(brb_id, approved_by=None, comments=None):
 
 def reback_brb(brb_id, reback_by=None, comments=None):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("Billing not found", [], 404)
         if not brb.workflow_status.startswith("Pending"):
@@ -1270,7 +1271,7 @@ def reback_brb(brb_id, reback_by=None, comments=None):
 
 def reject_brb(brb_id, rejected_by=None, comments=None):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("Billing not found", [], 404)
         if not brb.workflow_status.startswith("Pending"):
@@ -1386,7 +1387,7 @@ def get_brb_my_approval_status(brb_id, user_id):
 
 def delete_brb(brb_id):
     try:
-        brb = BrbMaster.query.get(brb_id)
+        brb = locked(BrbMaster, brb_id)
         if not brb:
             return res("BRB not found", [], 404)
         if brb.locked:

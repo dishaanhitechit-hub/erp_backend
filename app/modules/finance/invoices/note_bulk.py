@@ -5,7 +5,8 @@ One row = one line of a note; rows with the same Site and Note No are one note. 
 every site (project) the user may create them in: each row is checked against the rights of its own site
 (sites_of), and its number and invoice have to be of that site. The other rules are those of the
 form, by the same functions (notes.read_line, notes.plan_note, note_numbers): nothing can be uploaded
-that the form would refuse. Notes of one file share what is left on an invoice, in the order of the file.
+that the form would refuse. All notes on one invoice are added up first: when together they are more than
+what is left on it, every one of them is stopped, never only the later ones (_together).
 
   options   what the page and the template offer: open invoices, reasons, CC codes, the next number
   validate  a check without any write
@@ -32,12 +33,13 @@ from app.response import res
 from app.utils.date_utils import fmt_date, parse_entry_date, today_ist
 from . import note_numbers as numbers
 from .balance import MODEL, active_invoices, check_usable, figures, find_in_sites, invoice_no
-from .journal_link import ZERO
+from .journal_link import ZERO, d2
 from .notes import MAX_GST, MODES, LineError, _gst_account, _in_profit_and_loss, is_cost, load_ccs, plan_note, put_plan, read_line
 from .reasons import COST, NEVER, NOT_A_NOTE, RATE, RULES, reason_rows
 from .service import accounts_of, gst_of, nature_of, orders_of, used_on_ccs
 
 MAX_ROWS, MAX_NOTES, MAX_LINES = 2000, 500, 100
+PAISE = Decimal("0.02")
 MODULE = {"purchase": "debit_note", "sale": "credit_note"}
 WORD = {"purchase": "debit note", "sale": "credit note"}
 OTHER = {"purchase": "credit_note", "sale": "debit_note"}
@@ -325,6 +327,70 @@ def _group(kind, rows, sites):
     return out
 
 
+def _limit_error(e):
+    text = str(e)
+    return _bad("date" if "date is before" in text else "gstType" if "GST type" in text or "account in CC" in text
+                else "invoiceNo" if "is of" in text else "basic", text)
+
+
+def _too_much(kind, bill, f, notes, some, alone):
+    """Why the notes of one invoice do not fit together, or None. some: [(index, basic, total)]"""
+    def say(what, taken, left, which):
+        names = [f"{notes[i]['fullNo']} {amount:,.2f}" for i, amount in which]
+        return (f"{len(which)} {WORD[kind]}s here take {taken:,.2f} {what} from invoice {f['invoiceNo']}, but only {left:,.2f} is left: "
+                + ", ".join(names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "")
+                + ". Lower or take out some of them: none of them is saved until they fit")
+
+    basic, left = sum((b for _, b, _ in some), ZERO), max(d2(bill.basic_amount) - f["_note_basic"], ZERO)
+    if basic > left:
+        return say("basic", basic, left, [(i, b) for i, b, _ in some])
+    total, left = sum((t for *_, t in some), ZERO), max(f["_open"], ZERO)
+    if total > left + abs(d2(bill.round_off)) + PAISE * len(some):          # paise of rounding: plan_note settles them
+        return say("with GST", total, left, [(i, t) for i, _, t in some])
+    per_cc = {}
+    for i, *_ in some:
+        for line in alone[i]["items"] if i in alone else ():
+            per_cc.setdefault(line["ccCode"].upper(), {}).setdefault(i, ZERO)
+            per_cc[line["ccCode"].upper()][i] += line["basicAmount"]
+    for code, by_note in per_cc.items():
+        mine = alone[next(iter(by_note))]["own"].get(code)
+        if mine and len(by_note) > 1 and sum(by_note.values()) > mine["remainingBasic"]:
+            return say(f"basic on {code}", sum(by_note.values()), mine["remainingBasic"], list(by_note.items()))
+    return None
+
+
+def _together(kind, notes, alone, sharing, gst_account):
+    """{index: plan} of the notes that are right and fit on their invoice together with all others on it."""
+    plans = {}
+    for bill, site, some in sharing.values():
+        f = site.figures[bill.id]
+        problem = _too_much(kind, bill, f, notes, some, alone) if len(some) > 1 else None
+        made = {}
+        for i, *_ in some if not problem else ():
+            if i not in alone:
+                continue
+            a, before = alone[i], float(max(f["_open"], ZERO))
+            try:
+                plan = plan_note(kind, bill, f, a["items"], a["day"], a["mode"], None, gst_account)
+            except ValueError as e:
+                problem = str(e)
+                break
+            warnings = _warnings(kind, bill, f, a["own"], plan, a["mode"])
+            site.take(bill, plan)
+            made[i] = (plan, warnings, before, float(max(f["_open"], ZERO)))
+        if problem:
+            for i, *_ in some:
+                notes[i]["errors"].append(_bad("basic", problem))
+            continue
+        for i, (plan, warnings, before, after) in made.items():
+            a = alone[i]
+            notes[i]["invoice"].update(remaining=before, after=after)
+            notes[i].update(valid=True, warnings=warnings, basicAmount=float(plan["basic"]), gstAmount=float(plan["gst"]), totalAmount=float(plan["total"]),
+                            gstShown=" + ".join(g["gstType"] for g in plan["gstRows"] if g["isSelected"]))
+            plans[i] = {**plan, **{k: a[k] for k in ("site", "number", "refNo", "refDate", "remarks")}}
+    return dict(sorted(plans.items()))
+
+
 def check(kind, sites, rows, lock=False):
     """([notes as the page shows them], {index: plan of a good one}). sites: sites_of the user."""
     groups = _group(kind, rows, sites)
@@ -348,10 +414,10 @@ def check(kind, sites, rows, lock=False):
     taken = {n.id: n for n in Note.query.filter(Note.id.in_(ids))} if ids else {}
     highest = {code: max([*used.get(code, {}), *(g["number"] for g in groups if g["site"] == code and g["number"])], default=0) for code in wanted}
 
-    notes, plans = [], {}
+    notes, alone, sharing = [], {}, {}
     for index, g in enumerate(groups):
         site, number, lines, errors = g["site"], g["number"], g["rows"], g["errors"]
-        bill, own, about, plan, warnings = None, {}, None, None, []
+        bill, own, about, plan = None, {}, None, None
         if number in used.get(site, {}):
             errors.append(_bad("noteNo", numbers.taken_message(kind, site, taken[used[site][number]], [highest[site]])))
         head = {}
@@ -389,7 +455,7 @@ def check(kind, sites, rows, lock=False):
             except ValueError as e:
                 errors.append(_bad("invoiceNo", str(e)))
 
-        nature, on_cc, items, shown = about["nature"] if about else None, {}, [], []
+        nature, on_cc, items, shown, taxed = about["nature"] if about else None, {}, [], [], []
         for n, r in enumerate(lines, start=1):
             line, wrong = _read_row(kind, r, reasons, ccs, bill, own)
             if bill and not wrong:
@@ -397,6 +463,7 @@ def check(kind, sites, rows, lock=False):
                     items.append(read_line(kind, n, line, own, ccs, nature, on_cc))
                 except LineError as e:
                     wrong.append(_bad(COLUMN.get(e.field, e.field), e.text))
+            taxed.append((line["basicAmount"], line["gstPercent"]))
             cc = ccs.get(line["ccCode"].upper())
             # a cell that was wrong keeps what was typed, so that it can be put right
             shown.append({**r, "site": site or g["siteText"], "noteNo": g["text"], "reason": line["reasonCode"] or r["reason"], "ccCode": line["ccCode"],
@@ -404,27 +471,26 @@ def check(kind, sites, rows, lock=False):
                           "basic": r["basic"] if wrong else float(line["basicAmount"]),
                           "gstPercent": r["gstPercent"] if wrong or not bill else float(line["gstPercent"]), "errors": wrong})
         if not errors and not any(r["errors"] for r in shown):
-            try:
-                f = invoices[site].figures[bill.id]
-                plan = plan_note(kind, bill, f, items, day, mode, None, gst_account)
-                warnings = _warnings(kind, bill, f, own, plan, mode)
-                invoices[site].take(bill, plan)
-                about["after"] = float(max(f["_open"], ZERO))
-                plans[index] = {**plan, "site": site, "number": number, "refNo": head["refNo"] or None, "refDate": ref_day, "remarks": head["remarks"] or None}
+            try:                                               # on its own, as if it were the only one
+                plan = plan_note(kind, bill, invoices[site].figures[bill.id], items, day, mode, None, gst_account)
+                alone[index] = {"items": items, "day": day, "mode": mode, "own": own, "number": number, "site": site,
+                                "refNo": head["refNo"] or None, "refDate": ref_day, "remarks": head["remarks"] or None}
             except ValueError as e:
-                text = str(e)
-                errors.append(_bad("date" if "date is before" in text else "gstType" if "GST type" in text or "account in CC" in text
-                                   else "invoiceNo" if "is of" in text else "basic", text))
+                errors.append(_limit_error(e))
+        # also a note with another mistake counts, or the invoice would be full once that is put right
+        if bill and not {e["field"] for e in [*errors, *(e for r in shown for e in r["errors"])]} & {"site", "noteNo", "invoiceNo", "basic", "gstPercent"}:
+            basic = sum((b for b, _ in taxed), ZERO)
+            total = plan["total"] if plan else basic + sum((d2(b * p / 100) for b, p in taxed), ZERO)
+            sharing.setdefault(bill.id, (bill, invoices[site], []))[2].append((index, basic, total))
         notes.append({
             "site": site or g["siteText"], "noteNo": g["text"], "fullNo": numbers.full_number(kind, site, number) if number else None,
             "date": _fmt(day) or head["date"], "invoiceNo": head["invoiceNo"], "gstType": mode if mode is not None else head["gstType"],
-            "gstShown": " + ".join(g["gstType"] for g in plan["gstRows"] if g["isSelected"]) if plan else "",
+            "gstShown": "",
             "refNo": head["refNo"], "refDate": _fmt(ref_day) or head["refDate"], "remarks": head["remarks"], "invoice": about,
-            "basicAmount": float(plan["basic"]) if plan else None, "gstAmount": float(plan["gst"]) if plan else None,
-            "totalAmount": float(plan["total"]) if plan else None,
-            "valid": plan is not None, "errors": errors, "warnings": warnings, "rows": shown,
+            "basicAmount": None, "gstAmount": None, "totalAmount": None,
+            "valid": False, "errors": errors, "warnings": [], "rows": shown,
         })
-    return notes, plans
+    return notes, _together(kind, notes, alone, sharing, gst_account)
 
 
 # ── the three calls ──────────────────────────────────────────────

@@ -35,6 +35,7 @@ from app.modules.asset_management.common import AssetError
 from app.modules.finance.accounting.stock_ledger_service import StockLedgerError
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_entry_date, today_ist
+from app.utils.row_lock import locked
 
 logger = logging.getLogger(__name__)
 
@@ -829,7 +830,7 @@ def get_gin_details(gin_id):
 def submit_gin(gin_id, submitted_by=None):
     try:
 
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
 
         if not gin:
             return res("GIN not found", [], 404)
@@ -946,7 +947,7 @@ def submit_gin(gin_id, submitted_by=None):
 def approve_gin(gin_id, approved_by=None, comments=None):
     try:
 
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
 
         if not gin:
             return res("GIN not found", [], 404)
@@ -1091,7 +1092,7 @@ def approve_gin(gin_id, approved_by=None, comments=None):
 def reback_gin(gin_id, reback_by=None, comments=None):
     try:
 
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
 
         if not gin:
             return res("GIN not found", [], 404)
@@ -1172,7 +1173,7 @@ def reback_gin(gin_id, reback_by=None, comments=None):
 def reject_gin(gin_id, rejected_by=None, comments=None):
     try:
 
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
 
         if not gin:
             return res("GIN not found", [], 404)
@@ -1255,7 +1256,7 @@ def reject_gin(gin_id, rejected_by=None, comments=None):
 def edit_gin(gin_id, data, user_id, files=None):
     try:
 
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
 
         if not gin:
             return res("GIN not found", [], 404)
@@ -1684,7 +1685,7 @@ def get_gin_my_approval_status(gin_id, user_id):
 
 def delete_gin(gin_id):
     try:
-        gin = GinMaster.query.get(gin_id)
+        gin = locked(GinMaster, gin_id)
         if not gin:
             return res("GIN not found", [], 404)
         if gin.locked:

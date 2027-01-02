@@ -26,6 +26,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "billing_by_srn"
 
@@ -587,7 +588,7 @@ def get_bss_details(bss_id):
 def edit_bss(bss_id, data, user_id):
     try:
 
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
 
@@ -719,7 +720,7 @@ def edit_bss(bss_id, data, user_id):
 def submit_bss(bss_id, submitted_by=None):
     try:
 
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
 
@@ -806,7 +807,7 @@ def submit_bss(bss_id, submitted_by=None):
 def approve_bss(bss_id, approved_by=None, comments=None):
     try:
 
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
 
@@ -914,7 +915,7 @@ def approve_bss(bss_id, approved_by=None, comments=None):
 def reback_bss(bss_id, reback_by=None, comments=None):
     try:
 
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
 
@@ -989,7 +990,7 @@ def reback_bss(bss_id, reback_by=None, comments=None):
 def reject_bss(bss_id, rejected_by=None, comments=None):
     try:
 
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
 
@@ -1123,7 +1124,7 @@ def get_bss_my_approval_status(bss_id, user_id):
 
 def delete_bss(bss_id):
     try:
-        bss = BssMaster.query.get(bss_id)
+        bss = locked(BssMaster, bss_id)
         if not bss:
             return res("BSS not found", [], 404)
         if bss.locked:

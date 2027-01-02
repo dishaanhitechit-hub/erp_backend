@@ -29,6 +29,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "receipt"
 
@@ -486,6 +487,7 @@ def _add_srb(parent, sale_bill, data, user_id):
     round_off = Decimal(str(data.get("roundOff")  or 0))
     total     = basic_total + gst_total - discount + round_off
 
+    srb_no = _generate_srb_no()          # the number first, then the invoice: see utils/row_lock.py
     # locked: a credit note, journal or other receipt can't take the same balance meanwhile
     SaleBillMaster.query.filter_by(id=sale_bill.id).with_for_update().first()
     problem = save_problem(parent, project_code, invoice_no, basic_total + gst_total, total)
@@ -496,7 +498,7 @@ def _add_srb(parent, sale_bill, data, user_id):
     sale_order_date = og_so.og_sale_order_date if og_so else None
 
     srb = SaleReceiptBillingMaster(
-        srb_no             = _generate_srb_no(),
+        srb_no             = srb_no,
         srb_uuid           = str(_uuid.uuid4()),
         srb_date           = parse_entry_date(data.get("srbDate"), "Date") if data.get("srbDate") else None,
         receipt_id         = parent.id,
@@ -771,7 +773,7 @@ def get_srb_details(srb_id):
 
 def edit_srb(srb_id, data, user_id):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale receipt billing not found", [], 404)
         if srb.locked:
@@ -922,7 +924,7 @@ def _submit(srb, user_id):
 
 def submit_srb(srb_id, user_id):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale receipt billing not found", [], 404)
         if srb.workflow_status not in ("Draft", "Reback"):
@@ -952,7 +954,7 @@ def submit_srb(srb_id, user_id):
 
 def approve_srb(srb_id, approved_by, comments=None):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale receipt billing not found", [], 404)
         if not srb.workflow_status.startswith("Pending"):
@@ -1022,7 +1024,7 @@ def approve_srb(srb_id, approved_by, comments=None):
 
 def reback_srb(srb_id, reback_by, comments=None):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale receipt billing not found", [], 404)
         if not srb.workflow_status.startswith("Pending"):
@@ -1070,7 +1072,7 @@ def reback_srb(srb_id, reback_by, comments=None):
 
 def reject_srb(srb_id, rejected_by, comments=None):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale receipt billing not found", [], 404)
         if not srb.workflow_status.startswith("Pending"):
@@ -1194,7 +1196,7 @@ def get_srb_by_uuid(srb_uuid):
 
 def delete_sale_receipt_billing(srb_id):
     try:
-        srb = SaleReceiptBillingMaster.query.get(srb_id)
+        srb = locked(SaleReceiptBillingMaster, srb_id)
         if not srb:
             return res("Sale Receipt Billing not found", [], 404)
         if srb.locked:

@@ -27,6 +27,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "billing_by_grn"
 
@@ -598,7 +599,7 @@ def get_bvs_details(bvs_id):
 def edit_bvs(bvs_id, data, user_id):
     try:
 
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
 
@@ -730,7 +731,7 @@ def edit_bvs(bvs_id, data, user_id):
 def submit_bvs(bvs_id, submitted_by=None):
     try:
 
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
 
@@ -817,7 +818,7 @@ def submit_bvs(bvs_id, submitted_by=None):
 def approve_bvs(bvs_id, approved_by=None, comments=None):
     try:
 
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
 
@@ -927,7 +928,7 @@ def approve_bvs(bvs_id, approved_by=None, comments=None):
 def reback_bvs(bvs_id, reback_by=None, comments=None):
     try:
 
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
 
@@ -1002,7 +1003,7 @@ def reback_bvs(bvs_id, reback_by=None, comments=None):
 def reject_bvs(bvs_id, rejected_by=None, comments=None):
     try:
 
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
 
@@ -1136,7 +1137,7 @@ def get_bvs_my_approval_status(bvs_id, user_id):
 
 def delete_bvs(bvs_id):
     try:
-        bvs = BvsMaster.query.get(bvs_id)
+        bvs = locked(BvsMaster, bvs_id)
         if not bvs:
             return res("BVS not found", [], 404)
         if bvs.locked:

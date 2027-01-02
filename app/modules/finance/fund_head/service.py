@@ -47,6 +47,7 @@ from .loans import (
     HUNDRED, apply_receipt_parts, default_parts, existing_repayments, next_transfer_no, percent_rows,
     plan_repayments, repayments_for_edit,
 )
+from app.utils.row_lock import locked
 
 MODULE = "fund_head"
 SOURCE_LABELS = {"sale_receipt": "Sale Receipt", "bill_payment": "Bill Payment",
@@ -664,7 +665,7 @@ def create_transfer(data, user_id):
 
 def edit_transfer(transfer_id, data, user_id):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if t.workflow_status not in ("Draft", "Reback"):
@@ -733,7 +734,7 @@ def _commit_or_400(t, message):
 
 def submit_transfer(transfer_id, user_id):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if t.workflow_status not in ("Draft", "Reback"):
@@ -767,7 +768,7 @@ def submit_transfer(transfer_id, user_id):
 
 def approve_transfer(transfer_id, user_id, comments=None):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if not (t.workflow_status or "").startswith("Pending"):
@@ -800,7 +801,7 @@ def approve_transfer(transfer_id, user_id, comments=None):
 
 def reback_transfer(transfer_id, user_id, comments=None):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if not (t.workflow_status or "").startswith("Pending"):
@@ -820,7 +821,7 @@ def reback_transfer(transfer_id, user_id, comments=None):
 
 def reject_transfer(transfer_id, user_id, comments=None):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if not (t.workflow_status or "").startswith("Pending"):
@@ -841,7 +842,7 @@ def reject_transfer(transfer_id, user_id, comments=None):
 
 def delete_transfer(transfer_id, user_id):
     try:
-        t = FundHeadTransfer.query.get(transfer_id)
+        t = locked(FundHeadTransfer, transfer_id)
         if not t:
             return res("Fund head transfer not found", [], 404)
         if t.workflow_status not in ("Draft", "Reback", "Rejected"):

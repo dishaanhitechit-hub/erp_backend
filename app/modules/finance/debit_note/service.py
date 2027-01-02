@@ -14,6 +14,7 @@ from app.response import res
 from app.modules.finance.invoices.note_files import NoteFile
 from app.modules.finance.invoices.note_numbers import save_error, set_number
 from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
+from app.utils.row_lock import locked
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
     is_creator,
@@ -204,7 +205,7 @@ def get_debit_note_details(dn_id):
 def edit_debit_note(dn_id, data, user_id, file=None):
     stored = NoteFile()
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
         if dn.locked:
@@ -247,7 +248,7 @@ def edit_debit_note(dn_id, data, user_id, file=None):
 
 def submit_debit_note(dn_id, user_id):
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
         if dn.workflow_status not in ("Draft", "Reback"):
@@ -311,7 +312,7 @@ def submit_debit_note(dn_id, user_id):
 
 def approve_debit_note(dn_id, approved_by, comments=None):
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
         if not dn.workflow_status.startswith("Pending"):
@@ -376,7 +377,7 @@ def approve_debit_note(dn_id, approved_by, comments=None):
 
 def reback_debit_note(dn_id, reback_by, comments=None):
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
         if not dn.workflow_status.startswith("Pending"):
@@ -417,7 +418,7 @@ def reback_debit_note(dn_id, reback_by, comments=None):
 
 def reject_debit_note(dn_id, rejected_by, comments=None):
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
         if not dn.workflow_status.startswith("Pending"):
@@ -522,7 +523,7 @@ def get_debit_note_by_uuid(dn_uuid):
 
 def delete_debit_note(dn_id):
     try:
-        dn = DebitNoteMaster.query.get(dn_id)
+        dn = locked(DebitNoteMaster, dn_id)
         if not dn:
             return res("Debit Note not found", [], 404)
         if dn.locked:
