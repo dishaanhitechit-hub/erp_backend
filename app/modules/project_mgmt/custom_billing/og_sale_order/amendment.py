@@ -59,6 +59,7 @@ from app.modules.work_flow import (
     is_creator, is_current_approver, get_first_approver, get_next_approver,
     get_gap_level, create_history, get_history, get_approval_steps, get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _APPROVAL = "sale_order"             # creators / approvers come from the Sale Order path
 _HISTORY = "sale_order_amendment"    # approval_history.module_code for amendments
@@ -675,7 +676,7 @@ def _header_changed(e):
 def revise_amendment(amd_id, form, files, user_id):
     """Edit an Approved amendment: saved as a Draft edit beside it. The order changes on its approval."""
     try:
-        a = OgSaleOrderAmendment.query.get(amd_id)
+        a = locked(OgSaleOrderAmendment, amd_id)
         if not a:
             return res("Amendment not found", [], 404)
         so = OgSaleOrderMaster.query.filter_by(id=a.og_sale_order_id).with_for_update().first()
@@ -724,7 +725,7 @@ def revise_amendment(amd_id, form, files, user_id):
 
 def edit_amendment(amd_id, form, files, user_id):
     try:
-        a = OgSaleOrderAmendment.query.get(amd_id)
+        a = locked(OgSaleOrderAmendment, amd_id)
         if not a:
             return res("Amendment not found", [], 404)
         if a.workflow_status not in OPEN_STATUSES:
@@ -771,7 +772,7 @@ def edit_amendment(amd_id, form, files, user_id):
 
 def delete_amendment(amd_id, user_id):
     try:
-        a = OgSaleOrderAmendment.query.get(amd_id)
+        a = locked(OgSaleOrderAmendment, amd_id)
         if not a:
             return res("Amendment not found", [], 404)
         if a.workflow_status not in OPEN_STATUSES:

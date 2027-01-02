@@ -14,6 +14,7 @@ from app.response import res
 from app.modules.finance.invoices.note_files import NoteFile
 from app.modules.finance.invoices.note_numbers import save_error, set_number
 from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
+from app.utils.row_lock import locked
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
     is_creator,
@@ -202,7 +203,7 @@ def get_credit_note_details(cn_id):
 def edit_credit_note(cn_id, data, user_id, file=None):
     stored = NoteFile()
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
         if cn.locked:
@@ -245,7 +246,7 @@ def edit_credit_note(cn_id, data, user_id, file=None):
 
 def submit_credit_note(cn_id, user_id):
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
         if cn.workflow_status not in ("Draft", "Reback"):
@@ -309,7 +310,7 @@ def submit_credit_note(cn_id, user_id):
 
 def approve_credit_note(cn_id, approved_by, comments=None):
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
         if not cn.workflow_status.startswith("Pending"):
@@ -374,7 +375,7 @@ def approve_credit_note(cn_id, approved_by, comments=None):
 
 def reback_credit_note(cn_id, reback_by, comments=None):
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
         if not cn.workflow_status.startswith("Pending"):
@@ -415,7 +416,7 @@ def reback_credit_note(cn_id, reback_by, comments=None):
 
 def reject_credit_note(cn_id, rejected_by, comments=None):
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
         if not cn.workflow_status.startswith("Pending"):
@@ -520,7 +521,7 @@ def get_credit_note_by_uuid(cn_uuid):
 
 def delete_credit_note(cn_id):
     try:
-        cn = CreditNoteMaster.query.get(cn_id)
+        cn = locked(CreditNoteMaster, cn_id)
         if not cn:
             return res("Credit Note not found", [], 404)
         if cn.locked:

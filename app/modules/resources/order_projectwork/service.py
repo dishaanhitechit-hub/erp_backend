@@ -56,6 +56,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -480,7 +481,7 @@ def edit_pw_order(order_id, data, user_id, files=None):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order not found", [], 404)
 
@@ -877,7 +878,7 @@ def submit_pw_order(order_id: int, submitted_by=None):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order not found", [], 404)
 
@@ -966,7 +967,7 @@ def approve_pw_order(order_id: int, approved_by=None, comments=None):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order not found", [], 404)
 
@@ -1078,7 +1079,7 @@ def reback_pw_order(order_id: int, reback_by=None, comments=None):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order not found", [], 404)
 
@@ -1154,7 +1155,7 @@ def reject_pw_order(order_id: int, rejected_by=None, comments=None):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order not found", [], 404)
 
@@ -1232,7 +1233,7 @@ def delete_pw_order(order_id: int):
 
     try:
 
-        order = ProjectWorkOrderMaster.query.get(order_id)
+        order = locked(ProjectWorkOrderMaster, order_id)
         if not order:
             return res("Service order order not found", [], 404)
 

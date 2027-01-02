@@ -461,12 +461,12 @@ def import_bulk_journal(data, user_id):
         project, rows, err = _precheck(data, user_id)
         if err:
             return err
+        from app.modules.finance.journal_entry.service import next_voucher_nos
+        next_voucher_nos("new_voucher", 1)          # locks the numbers first, then the invoices: see utils/row_lock.py
         vouchers = _validate(rows, project.project_code, lock=True)
         if len(vouchers) > MAX_VOUCHERS:
             db.session.rollback()
             return res(f"Too many vouchers ({len(vouchers)}). Max {MAX_VOUCHERS} per upload.", [], 400)
-
-        from app.modules.finance.journal_entry.service import next_voucher_nos
 
         # All good vouchers are saved together: after an error nothing is half saved,
         # and the same file can be sent again.

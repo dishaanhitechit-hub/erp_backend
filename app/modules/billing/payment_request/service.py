@@ -71,6 +71,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE_BRR     = "payment_request"          # approval path / page code (BRR requests)
 _MODULE_JOURNAL = "payment_request_journal"  # approval path / page code (journal requests)
@@ -871,6 +872,8 @@ def create_payment_request(data, user_id, files=None):
             created_by       = user_id,
         )
 
+        # the number first, then what it uses: see utils/row_lock.py
+        pr_no = generate_pr_no()
         if source_type == SRC_BRR:
             brr_id = data.get("brrId")
             if not brr_id:
@@ -916,7 +919,7 @@ def create_payment_request(data, user_id, files=None):
         pr.previously_requested = previous
         _apply_common_fields(pr, data)
 
-        pr.pr_no = generate_pr_no()
+        pr.pr_no = pr_no
 
         doc_file = files.get("attachedDoc") if files else None
         if doc_file:
@@ -1036,7 +1039,7 @@ def get_payment_request_by_uuid(pr_uuid, user_id=None):
 
 def edit_payment_request(pr_id, data, user_id, files=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, user_id, "EDIT")
@@ -1109,7 +1112,7 @@ def edit_payment_request(pr_id, data, user_id, files=None):
 
 def submit_payment_request(pr_id, submitted_by=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, submitted_by, "EDIT")
@@ -1191,7 +1194,7 @@ def submit_payment_request(pr_id, submitted_by=None):
 
 def approve_payment_request(pr_id, approved_by=None, comments=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, approved_by, "VIEW")
@@ -1290,7 +1293,7 @@ def approve_payment_request(pr_id, approved_by=None, comments=None):
 
 def reback_payment_request(pr_id, reback_by=None, comments=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, reback_by, "VIEW")
@@ -1352,7 +1355,7 @@ def reback_payment_request(pr_id, reback_by=None, comments=None):
 
 def reject_payment_request(pr_id, rejected_by=None, comments=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, rejected_by, "VIEW")
@@ -1471,7 +1474,7 @@ def get_payment_request_my_approval_status(pr_id, user_id):
 
 def delete_payment_request(pr_id, user_id=None):
     try:
-        pr = PaymentRequestMaster.query.get(pr_id)
+        pr = locked(PaymentRequestMaster, pr_id)
         if not pr:
             return res("Payment Request not found", [], 404)
         _guard(pr, user_id, "EDIT")

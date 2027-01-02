@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 MODULE_CODE = "batching"
 
@@ -279,7 +280,7 @@ def get_batching_plant_by_uuid(bp_uuid):
 
 def submit_batching_plant(bp_id, submitted_by):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 
@@ -355,7 +356,7 @@ def submit_batching_plant(bp_id, submitted_by):
 
 def approve_batching_plant(bp_id, approved_by, comments=None):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 
@@ -451,7 +452,7 @@ def approve_batching_plant(bp_id, approved_by, comments=None):
 
 def reback_batching_plant(bp_id, reback_by, comments=None):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 
@@ -519,7 +520,7 @@ def reback_batching_plant(bp_id, reback_by, comments=None):
 
 def reject_batching_plant(bp_id, rejected_by, comments=None):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 
@@ -589,7 +590,7 @@ def reject_batching_plant(bp_id, rejected_by, comments=None):
 
 def edit_batching_plant(bp_id, data, user_id):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 
@@ -642,7 +643,7 @@ def edit_batching_plant(bp_id, data, user_id):
 
 def delete_batching_plant(bp_id):
     try:
-        bp = BatchingPlantMaster.query.get(bp_id)
+        bp = locked(BatchingPlantMaster, bp_id)
         if not bp:
             return res("Batching plant docket not found", [], 404)
 

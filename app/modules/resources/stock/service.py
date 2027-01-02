@@ -4,6 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from collections import defaultdict
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload
+from app.utils.row_lock import locked
 from app.extensions import db
 
 from app.models.grnMaster import GrnMaster, GrnItem
@@ -763,7 +764,7 @@ def create_closing_stock(project_code, financial_year_id, closing_date, descript
 def finalize_closing_stock(closing_stock_id, user_id):
     from app.models.closingStock import ClosingStockMaster
 
-    master = ClosingStockMaster.query.get(closing_stock_id)
+    master = locked(ClosingStockMaster, closing_stock_id)
     if not master:
         return res("Closing stock not found", None, 404)
     if master.status == "Finalized":

@@ -28,6 +28,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "bill_receive_register"
 
@@ -484,7 +485,7 @@ def get_brr_by_uuid(brr_uuid):
 
 def edit_brr(brr_id, data, user_id, files=None):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
 
@@ -584,7 +585,7 @@ def edit_brr(brr_id, data, user_id, files=None):
 
 def submit_brr(brr_id, submitted_by=None):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
 
@@ -663,7 +664,7 @@ def submit_brr(brr_id, submitted_by=None):
 
 def approve_brr(brr_id, approved_by=None, comments=None):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
 
@@ -764,7 +765,7 @@ def approve_brr(brr_id, approved_by=None, comments=None):
 
 def reback_brr(brr_id, reback_by=None, comments=None):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
 
@@ -836,7 +837,7 @@ def reback_brr(brr_id, reback_by=None, comments=None):
 
 def reject_brr(brr_id, rejected_by=None, comments=None):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
 
@@ -968,7 +969,7 @@ def get_brr_my_approval_status(brr_id, user_id):
 
 def delete_brr(brr_id):
     try:
-        brr = BrrMaster.query.get(brr_id)
+        brr = locked(BrrMaster, brr_id)
         if not brr:
             return res("BRR not found", [], 404)
         if brr.locked:

@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 
 def _fmt_date(d):
@@ -172,7 +173,7 @@ def update_registry(registry_id, request, user_id=None):
     data = request.form
     file = request.files
     try:
-        registry = ConcreteRegistry.query.get(registry_id)
+        registry = locked(ConcreteRegistry, registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
 
@@ -247,7 +248,7 @@ def update_registry(registry_id, request, user_id=None):
 
 def submit_registry(registry_id, submitted_by=None):
     try:
-        registry = ConcreteRegistry.query.get(registry_id)
+        registry = locked(ConcreteRegistry, registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
 
@@ -331,7 +332,7 @@ def submit_registry(registry_id, submitted_by=None):
 
 def approve_registry(registry_id, approved_by=None, comments=None):
     try:
-        registry = ConcreteRegistry.query.get(registry_id)
+        registry = locked(ConcreteRegistry, registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
 
@@ -447,7 +448,7 @@ def approve_registry(registry_id, approved_by=None, comments=None):
 
 def reback_registry(registry_id, reback_by=None, comments=None):
     try:
-        registry = ConcreteRegistry.query.get(registry_id)
+        registry = locked(ConcreteRegistry, registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
 
@@ -526,7 +527,7 @@ def reback_registry(registry_id, reback_by=None, comments=None):
 
 def reject_registry(registry_id, rejected_by=None, comments=None):
     try:
-        registry = ConcreteRegistry.query.get(registry_id)
+        registry = locked(ConcreteRegistry, registry_id)
         if not registry:
             return res("Concrete Registry not found", [], 404)
 

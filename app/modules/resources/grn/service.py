@@ -37,6 +37,7 @@ from app.modules.asset_management.common import AssetError
 from app.modules.asset_management.registration import asset_tracking, grn_line_tracking, grn_tracking_out
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date, parse_datetime as _parse_datetime, parse_entry_date, today_ist
+from app.utils.row_lock import locked
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -661,7 +662,7 @@ def get_grn_details(grn_id):
 def submit_grn(grn_id, submitted_by=None):
     try:
 
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
 
         if not grn:
             return res("GRN not found", [], 404)
@@ -790,7 +791,7 @@ def submit_grn(grn_id, submitted_by=None):
 def approve_grn(grn_id, approved_by=None, comments=None):
     try:
 
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
 
         if not grn:
             return res("GRN not found", [], 404)
@@ -937,7 +938,7 @@ def approve_grn(grn_id, approved_by=None, comments=None):
 def reback_grn(grn_id, reback_by=None, comments=None):
     try:
 
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
 
         if not grn:
             return res("GRN not found", [], 404)
@@ -1021,7 +1022,7 @@ def reback_grn(grn_id, reback_by=None, comments=None):
 def reject_grn(grn_id, rejected_by=None, comments=None):
     try:
 
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
 
         if not grn:
             return res("GRN not found", [], 404)
@@ -1107,7 +1108,7 @@ def reject_grn(grn_id, rejected_by=None, comments=None):
 def edit_grn(grn_id, data, user_id, files=None):
     try:
 
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
 
         if not grn:
             return res("GRN not found", [], 404)
@@ -1581,7 +1582,7 @@ def get_grn_my_approval_status(grn_id, user_id):
 
 def delete_grn(grn_id):
     try:
-        grn = GrnMaster.query.get(grn_id)
+        grn = locked(GrnMaster, grn_id)
         if not grn:
             return res("GRN not found", [], 404)
         if grn.locked:

@@ -28,6 +28,7 @@ from app.modules.work_flow import (
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+from app.utils.row_lock import locked
 
 _MODULE      = "sale"
 VALID_MODES  = ("Sale Invoice", "Proforma Invoice")
@@ -737,7 +738,7 @@ def get_sale_bill_details(bill_id):
 
 def edit_sale_bill(bill_id, data, user_id):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale bill not found", [], 404)
         if bill.locked:
@@ -880,7 +881,7 @@ def edit_sale_bill(bill_id, data, user_id):
 
 def submit_sale_bill(bill_id, user_id):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale bill not found", [], 404)
         if bill.workflow_status not in ("Draft", "Reback"):
@@ -968,7 +969,7 @@ def submit_sale_bill(bill_id, user_id):
 
 def approve_sale_bill(bill_id, approved_by, comments=None):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1067,7 +1068,7 @@ def approve_sale_bill(bill_id, approved_by, comments=None):
 
 def reback_sale_bill(bill_id, reback_by, comments=None):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1132,7 +1133,7 @@ def reback_sale_bill(bill_id, reback_by, comments=None):
 
 def reject_sale_bill(bill_id, rejected_by, comments=None):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1273,7 +1274,7 @@ def get_sale_bill_by_uuid(sale_bill_uuid):
 
 def delete_sale_bill(bill_id):
     try:
-        bill = SaleBillMaster.query.get(bill_id)
+        bill = locked(SaleBillMaster, bill_id)
         if not bill:
             return res("Sale Bill not found", [], 404)
         if bill.locked:

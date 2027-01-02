@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "sale_order"
 MAX_TITLE = 500          # og_sale_order_master.order_title; budget and L1 keep a copy of the same size
@@ -468,7 +469,7 @@ def get_og_sale_order_details(so_id):
 
 def edit_og_sale_order(so_id, request, user_id):
     try:
-        og_so = OgSaleOrderMaster.query.get(so_id)
+        og_so = locked(OgSaleOrderMaster, so_id)
         if not og_so:
             return res("OG Sale Order not found", [], 404)
 
@@ -572,7 +573,7 @@ def edit_og_sale_order(so_id, request, user_id):
 
 def submit_og_sale_order(so_id, submitted_by):
     try:
-        og_so = OgSaleOrderMaster.query.get(so_id)
+        og_so = locked(OgSaleOrderMaster, so_id)
         if not og_so:
             return res("OG Sale Order not found", [], 404)
         if og_so.workflow_status not in ("Draft", "Reback"):
@@ -649,7 +650,7 @@ def submit_og_sale_order(so_id, submitted_by):
 
 def approve_og_sale_order(so_id, approved_by, comments=None):
     try:
-        og_so = OgSaleOrderMaster.query.get(so_id)
+        og_so = locked(OgSaleOrderMaster, so_id)
         if not og_so:
             return res("OG Sale Order not found", [], 404)
         if not og_so.workflow_status.startswith("Pending"):
@@ -740,7 +741,7 @@ def approve_og_sale_order(so_id, approved_by, comments=None):
 
 def reback_og_sale_order(so_id, reback_by, comments=None):
     try:
-        og_so = OgSaleOrderMaster.query.get(so_id)
+        og_so = locked(OgSaleOrderMaster, so_id)
         if not og_so:
             return res("OG Sale Order not found", [], 404)
         if not og_so.workflow_status.startswith("Pending"):
@@ -804,7 +805,7 @@ def reback_og_sale_order(so_id, reback_by, comments=None):
 
 def reject_og_sale_order(so_id, rejected_by, comments=None):
     try:
-        og_so = OgSaleOrderMaster.query.get(so_id)
+        og_so = locked(OgSaleOrderMaster, so_id)
         if not og_so:
             return res("OG Sale Order not found", [], 404)
         if not og_so.workflow_status.startswith("Pending"):
@@ -935,7 +936,7 @@ def get_og_sale_order_by_uuid(so_uuid):
 
 def delete_og_sale_order(order_id):
     try:
-        order = OgSaleOrderMaster.query.get(order_id)
+        order = locked(OgSaleOrderMaster, order_id)
         if not order:
             return res("OG Sale Order not found", [], 404)
         if order.locked:

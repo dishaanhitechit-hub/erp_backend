@@ -13,6 +13,7 @@ from app.models.journalVoucher import PettyCashJournalVoucher, PettyCashJournalL
 from app.response import res
 from app.modules.finance.invoices.journal_link import check_link, check_saved
 from app.utils.date_utils import parse_entry_date, today_ist
+from app.utils.row_lock import locked
 
 def _resolve_ref_bill_doc_no(ref_bill_type, ref_bill_id):
     """Return a display doc number for the linked adjustment bill reference."""
@@ -269,6 +270,8 @@ def create_journal_entry(data, user_id):
             is_rec, rec_day, rec_end = parse_recurring_fields(data, entry_mode, entry_date)
         except ValueError as ve:
             return res(str(ve), [], 400)
+        # the number first, then what it uses: see utils/row_lock.py
+        voucher_no = _generate_voucher_no(entry_mode)
         try:
             check_link(ref_type, ref_id, project_code, entry_mode, entry_date, lines_data, recurring=is_rec)
         except ValueError as ve:
@@ -276,7 +279,7 @@ def create_journal_entry(data, user_id):
             return res(str(ve), [], 400)
 
         entry = JournalEntryMaster(
-            voucher_no      = _generate_voucher_no(entry_mode),
+            voucher_no      = voucher_no,
             journal_uuid    = str(_uuid.uuid4()),
             entry_date      = entry_date,
             project_code    = project_code,
@@ -446,7 +449,7 @@ def get_journal_entry_by_uuid(entry_uuid):
 
 def edit_journal_entry(entry_id, data, user_id):
     try:
-        entry = JournalEntryMaster.query.get(entry_id)
+        entry = locked(JournalEntryMaster, entry_id)
         if not entry:
             return res("Journal entry not found", [], 404)
         if entry.locked:
@@ -537,7 +540,7 @@ def edit_journal_entry(entry_id, data, user_id):
 
 def submit_journal_entry(entry_id, user_id):
     try:
-        entry = JournalEntryMaster.query.get(entry_id)
+        entry = locked(JournalEntryMaster, entry_id)
         if not entry:
             return res("Journal entry not found", [], 404)
         if entry.workflow_status not in ("Draft", "Reback"):
@@ -613,7 +616,7 @@ def submit_journal_entry(entry_id, user_id):
 
 def approve_journal_entry(entry_id, approved_by, comments=None):
     try:
-        entry = JournalEntryMaster.query.get(entry_id)
+        entry = locked(JournalEntryMaster, entry_id)
         if not entry:
             return res("Journal entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):
@@ -685,7 +688,7 @@ def approve_journal_entry(entry_id, approved_by, comments=None):
 
 def reback_journal_entry(entry_id, reback_by, comments=None):
     try:
-        entry = JournalEntryMaster.query.get(entry_id)
+        entry = locked(JournalEntryMaster, entry_id)
         if not entry:
             return res("Journal entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):
@@ -730,7 +733,7 @@ def reback_journal_entry(entry_id, reback_by, comments=None):
 
 def reject_journal_entry(entry_id, rejected_by, comments=None):
     try:
-        entry = JournalEntryMaster.query.get(entry_id)
+        entry = locked(JournalEntryMaster, entry_id)
         if not entry:
             return res("Journal entry not found", [], 404)
         if not entry.workflow_status.startswith("Pending"):

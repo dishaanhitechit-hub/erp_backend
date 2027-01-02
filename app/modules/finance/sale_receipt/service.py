@@ -20,6 +20,7 @@ from app.modules.finance.bank_statement.service import (
     LinkError, sync_line as _sync_bank_line, reconcile_line as _reconcile_bank_line,
     release_line as _release_bank_line, line_payload as _bank_line_payload, set_receipt_date,
 )
+from app.utils.row_lock import locked
 
 
 def _fmt_date(d):
@@ -317,7 +318,7 @@ def edit_sale_receipt(receipt_id, data, user_id):
 
 def delete_sale_receipt(receipt_id, user_id):
     try:
-        receipt = SaleReceiptMaster.query.get(receipt_id)
+        receipt = locked(SaleReceiptMaster, receipt_id)
         if not receipt:
             return res("Sale receipt not found", [], 404)
 

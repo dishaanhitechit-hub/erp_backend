@@ -30,6 +30,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "log_sheet"           # approval path (creators, approvers) of log books and log entries
 _ENTRY_HISTORY = "log_entry"    # log entries keep their own approval history; log books use _MODULE
@@ -232,7 +233,7 @@ def get_log_book_details(log_book_id):
 def edit_log_book(log_book_id, data, user_id):
     try:
 
-        lb = MachineryLogBook.query.get(log_book_id)
+        lb = locked(MachineryLogBook, log_book_id)
         if not lb:
             return res("Log Book not found", [], 404)
 
@@ -288,7 +289,7 @@ def edit_log_book(log_book_id, data, user_id):
 def submit_log_book(log_book_id, submitted_by=None):
     try:
 
-        lb = MachineryLogBook.query.get(log_book_id)
+        lb = locked(MachineryLogBook, log_book_id)
         if not lb:
             return res("Log Book not found", [], 404)
 
@@ -351,7 +352,7 @@ def submit_log_book(log_book_id, submitted_by=None):
 def approve_log_book(log_book_id, approved_by=None, comments=None):
     try:
 
-        lb = MachineryLogBook.query.get(log_book_id)
+        lb = locked(MachineryLogBook, log_book_id)
         if not lb:
             return res("Log Book not found", [], 404)
 
@@ -424,7 +425,7 @@ def approve_log_book(log_book_id, approved_by=None, comments=None):
 def reback_log_book(log_book_id, reback_by=None, comments=None):
     try:
 
-        lb = MachineryLogBook.query.get(log_book_id)
+        lb = locked(MachineryLogBook, log_book_id)
         if not lb:
             return res("Log Book not found", [], 404)
 
@@ -480,7 +481,7 @@ def reback_log_book(log_book_id, reback_by=None, comments=None):
 def reject_log_book(log_book_id, rejected_by=None, comments=None):
     try:
 
-        lb = MachineryLogBook.query.get(log_book_id)
+        lb = locked(MachineryLogBook, log_book_id)
         if not lb:
             return res("Log Book not found", [], 404)
 
@@ -814,7 +815,7 @@ def get_log_entry_details(entry_id):
 def edit_log_entry(entry_id, data, user_id):
     try:
 
-        entry = LogBookEntry.query.get(entry_id)
+        entry = locked(LogBookEntry, entry_id)
         if not entry:
             return res("Log Entry not found", [], 404)
 
@@ -882,7 +883,7 @@ def edit_log_entry(entry_id, data, user_id):
 def submit_log_entry(entry_id, submitted_by=None):
     try:
 
-        entry = LogBookEntry.query.get(entry_id)
+        entry = locked(LogBookEntry, entry_id)
         if not entry:
             return res("Log Entry not found", [], 404)
 
@@ -948,7 +949,7 @@ def submit_log_entry(entry_id, submitted_by=None):
 def approve_log_entry(entry_id, approved_by=None, comments=None):
     try:
 
-        entry = LogBookEntry.query.get(entry_id)
+        entry = locked(LogBookEntry, entry_id)
         if not entry:
             return res("Log Entry not found", [], 404)
 
@@ -1021,7 +1022,7 @@ def approve_log_entry(entry_id, approved_by=None, comments=None):
 def reback_log_entry(entry_id, reback_by=None, comments=None):
     try:
 
-        entry = LogBookEntry.query.get(entry_id)
+        entry = locked(LogBookEntry, entry_id)
         if not entry:
             return res("Log Entry not found", [], 404)
 
@@ -1077,7 +1078,7 @@ def reback_log_entry(entry_id, reback_by=None, comments=None):
 def reject_log_entry(entry_id, rejected_by=None, comments=None):
     try:
 
-        entry = LogBookEntry.query.get(entry_id)
+        entry = locked(LogBookEntry, entry_id)
         if not entry:
             return res("Log Entry not found", [], 404)
 

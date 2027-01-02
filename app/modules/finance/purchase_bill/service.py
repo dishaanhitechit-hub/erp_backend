@@ -34,6 +34,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE     = "purchases"
 VALID_MODES = ("purchase_invoice", "proforma_invoice")
@@ -804,7 +805,7 @@ def get_purchase_bill_details(bill_id):
 
 def edit_purchase_bill(bill_id, data, user_id):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase bill not found", [], 404)
         if bill.locked:
@@ -908,7 +909,7 @@ def edit_purchase_bill(bill_id, data, user_id):
 
 def submit_purchase_bill(bill_id, user_id):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase bill not found", [], 404)
         if bill.workflow_status not in ("Draft", "Reback"):
@@ -998,7 +999,7 @@ def submit_purchase_bill(bill_id, user_id):
 
 def approve_purchase_bill(bill_id, approved_by, comments=None):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1098,7 +1099,7 @@ def approve_purchase_bill(bill_id, approved_by, comments=None):
 
 def reback_purchase_bill(bill_id, reback_by, comments=None):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1163,7 +1164,7 @@ def reback_purchase_bill(bill_id, reback_by, comments=None):
 
 def reject_purchase_bill(bill_id, rejected_by, comments=None):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase bill not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1287,7 +1288,7 @@ def get_purchase_bill_my_approval_status(bill_id, user_id):
 
 def delete_purchase_bill(bill_id):
     try:
-        bill = PurchaseBillMaster.query.get(bill_id)
+        bill = locked(PurchaseBillMaster, bill_id)
         if not bill:
             return res("Purchase Bill not found", [], 404)
         if bill.locked:

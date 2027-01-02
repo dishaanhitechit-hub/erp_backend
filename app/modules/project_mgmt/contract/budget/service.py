@@ -24,6 +24,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "budget_master"
 
@@ -656,7 +657,7 @@ def get_budget_by_uuid(budget_uuid):
 
 def edit_budget(budget_id, data, user_id):
     try:
-        budget = BudgetMaster.query.get(budget_id)
+        budget = locked(BudgetMaster, budget_id)
         if not budget:
             return res("Budget not found", [], 404)
         if budget.locked:
@@ -703,7 +704,7 @@ def edit_budget(budget_id, data, user_id):
 
 def submit_budget(budget_id, submitted_by):
     try:
-        budget = BudgetMaster.query.get(budget_id)
+        budget = locked(BudgetMaster, budget_id)
         if not budget:
             return res("Budget not found", [], 404)
         if budget.workflow_status not in ("Draft", "Reback"):
@@ -780,7 +781,7 @@ def submit_budget(budget_id, submitted_by):
 
 def approve_budget(budget_id, approved_by, comments=None):
     try:
-        budget = BudgetMaster.query.get(budget_id)
+        budget = locked(BudgetMaster, budget_id)
         if not budget:
             return res("Budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -871,7 +872,7 @@ def approve_budget(budget_id, approved_by, comments=None):
 
 def reback_budget(budget_id, reback_by, comments=None):
     try:
-        budget = BudgetMaster.query.get(budget_id)
+        budget = locked(BudgetMaster, budget_id)
         if not budget:
             return res("Budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):
@@ -935,7 +936,7 @@ def reback_budget(budget_id, reback_by, comments=None):
 
 def reject_budget(budget_id, rejected_by, comments=None):
     try:
-        budget = BudgetMaster.query.get(budget_id)
+        budget = locked(BudgetMaster, budget_id)
         if not budget:
             return res("Budget not found", [], 404)
         if not budget.workflow_status.startswith("Pending"):

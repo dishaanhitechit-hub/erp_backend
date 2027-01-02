@@ -7,6 +7,7 @@ from app.utils.pagination import paginate_query
 from app.models.planning import PlanMonthlyPlan, PlanMonthlyItem
 from app.response import res
 from app.utils.date_utils import created_ts
+from app.utils.row_lock import locked
 from . import common as c
 from .l1 import current_activities, achieved_by_key
 
@@ -92,8 +93,8 @@ def _detail(doc):
     }
 
 
-def _get(mid):
-    doc = PlanMonthlyPlan.query.get(mid)
+def _get(mid, lock=False):
+    doc = locked(PlanMonthlyPlan, mid) if lock else PlanMonthlyPlan.query.get(mid)
     if not doc:
         raise c.PlanError("Monthly plan not found", 404)
     return doc
@@ -208,7 +209,7 @@ def get_monthly(mid):
 
 @c.wrap
 def edit_monthly(mid, data, user_id):
-    doc = _get(mid)
+    doc = _get(mid, lock=True)
     c.require_editable(doc)
     if "remarks" in data:
         doc.remarks = data.get("remarks") or None
@@ -221,7 +222,7 @@ def edit_monthly(mid, data, user_id):
 
 @c.wrap
 def delete_monthly(mid, user_id):
-    doc = _get(mid)
+    doc = _get(mid, lock=True)
     if doc.workflow_status != "Draft" or doc.submitted_at:
         raise c.PlanError("Only a Draft that was never submitted can be deleted")
     db.session.delete(doc)
@@ -232,7 +233,7 @@ def delete_monthly(mid, user_id):
 @c.wrap
 def revise_monthly(mid, user_id):
     user_id = c.uid(user_id)
-    doc = _get(mid)
+    doc = _get(mid, lock=True)
     if doc.workflow_status != "Approved" or not doc.is_current:
         raise c.PlanError("Only the current Approved plan can be revised")
     open_rev = PlanMonthlyPlan.query.filter(PlanMonthlyPlan.parent_id == doc.id,
@@ -254,22 +255,22 @@ def revise_monthly(mid, user_id):
 
 @c.wrap
 def submit_monthly(mid, user_id):
-    return c.submit(_get(mid), MODULE, c.uid(user_id), _check_submit)
+    return c.submit(_get(mid, lock=True), MODULE, c.uid(user_id), _check_submit)
 
 
 @c.wrap
 def approve_monthly(mid, user_id, comments=None):
-    return c.approve(_get(mid), MODULE, c.uid(user_id), comments)
+    return c.approve(_get(mid, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap
 def reback_monthly(mid, user_id, comments=None):
-    return c.reback(_get(mid), MODULE, c.uid(user_id), comments)
+    return c.reback(_get(mid, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap
 def reject_monthly(mid, user_id, comments=None):
-    return c.reject(_get(mid), MODULE, c.uid(user_id), comments)
+    return c.reject(_get(mid, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap

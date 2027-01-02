@@ -38,6 +38,7 @@ from app.modules.finance.bank_statement.service import (
     current_txn_id,
     docket_link_payload,
 )
+from app.utils.row_lock import locked
 
 _MODULE = "petty_cash"
 
@@ -437,7 +438,7 @@ def get_petty_cash_docket_voucher_by_uuid(voucher_uuid):
 
 def edit_petty_cash_docket_voucher(voucher_id, data, user_id, files=None):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Docket voucher not found", [], 404)
         if voucher.locked:
@@ -553,7 +554,7 @@ def edit_petty_cash_docket_voucher(voucher_id, data, user_id, files=None):
 
 def submit_petty_cash_docket_voucher(voucher_id, user_id):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Docket voucher not found", [], 404)
         if voucher.workflow_status not in ("Draft", "Reback"):
@@ -641,7 +642,7 @@ def _post_docket_or_error(voucher, user_id):
 
 def approve_petty_cash_docket_voucher(voucher_id, approved_by, comments=None):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Docket voucher not found", [], 404)
         if not voucher.workflow_status.startswith("Pending"):
@@ -709,7 +710,7 @@ def approve_petty_cash_docket_voucher(voucher_id, approved_by, comments=None):
 
 def reback_petty_cash_docket_voucher(voucher_id, reback_by, comments=None):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Docket voucher not found", [], 404)
         if not voucher.workflow_status.startswith("Pending"):
@@ -750,7 +751,7 @@ def reback_petty_cash_docket_voucher(voucher_id, reback_by, comments=None):
 
 def reject_petty_cash_docket_voucher(voucher_id, rejected_by, comments=None):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Docket voucher not found", [], 404)
         if not voucher.workflow_status.startswith("Pending"):
@@ -847,7 +848,7 @@ def get_petty_cash_docket_voucher_my_approval_status(voucher_id, user_id):
 
 def delete_petty_cash_voucher(voucher_id):
     try:
-        voucher = PettyCashDocketVoucher.query.get(voucher_id)
+        voucher = locked(PettyCashDocketVoucher, voucher_id)
         if not voucher:
             return res("Petty Cash Voucher not found", [], 404)
         if voucher.locked:

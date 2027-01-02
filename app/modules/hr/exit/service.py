@@ -16,6 +16,7 @@ from datetime import date, timedelta
 from flask_jwt_extended import get_jwt_identity
 from sqlalchemy import func
 
+from app.utils.row_lock import locked
 from app.extensions import db
 from app.utils.pagination import paginate_query
 from app.response import res
@@ -296,7 +297,7 @@ def update_exit(exit_id, data):
 
 
 def submit_exit(exit_id):
-    x = EmployeeExit.query.get(exit_id)
+    x = locked(EmployeeExit, exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
     if own_refused(x.employee_id):
@@ -320,7 +321,7 @@ def submit_exit(exit_id):
 def approve_exit(exit_id):
     if not _is_approver():
         return res("Only the F&F approver can approve a settlement", {}, 403)
-    x = EmployeeExit.query.get(exit_id)
+    x = locked(EmployeeExit, exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
     if own_refused(x.employee_id):
@@ -339,7 +340,7 @@ def approve_exit(exit_id):
 def send_back_exit(exit_id, data):
     if not _is_approver():
         return res("Only the F&F approver can send a settlement back", {}, 403)
-    x = EmployeeExit.query.get(exit_id)
+    x = locked(EmployeeExit, exit_id)
     if not x:
         return res("Exit record not found", {}, 404)
     if own_refused(x.employee_id):

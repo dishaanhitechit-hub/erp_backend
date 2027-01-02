@@ -32,6 +32,7 @@ from app.modules.work_flow import (
 )
 
 from . import ai, photos as ph
+from app.utils.row_lock import locked
 
 logger = logging.getLogger(__name__)
 
@@ -707,7 +708,7 @@ def get_details(report_id, user):
 
 
 def edit_report(report_id, data, user):
-    r = DailyProgressReport.query.get(report_id)
+    r = locked(DailyProgressReport, report_id)
     if not r:
         return res("Report not found", [], 404)
     if not can_add(_project(r.project_code), user):
@@ -742,7 +743,7 @@ def edit_report(report_id, data, user):
 # ── Workflow (same steps as the other registers) ──────────────────
 
 def submit_report(report_id, user_id):
-    r = DailyProgressReport.query.get(report_id)
+    r = locked(DailyProgressReport, report_id)
     if not r:
         return res("Report not found", [], 404)
     if r.workflow_status not in EDITABLE:
@@ -780,7 +781,7 @@ def _notify_final(r):
 
 
 def approve_report(report_id, user_id, comments=None):
-    r = DailyProgressReport.query.get(report_id)
+    r = locked(DailyProgressReport, report_id)
     if not r:
         return res("Report not found", [], 404)
     if not (r.workflow_status or "").startswith("Pending"):
@@ -809,7 +810,7 @@ def approve_report(report_id, user_id, comments=None):
 
 
 def reback_report(report_id, user_id, comments=None):
-    r = DailyProgressReport.query.get(report_id)
+    r = locked(DailyProgressReport, report_id)
     if not r:
         return res("Report not found", [], 404)
     if not (r.workflow_status or "").startswith("Pending"):
@@ -829,7 +830,7 @@ def reback_report(report_id, user_id, comments=None):
 
 
 def reject_report(report_id, user_id, comments=None):
-    r = DailyProgressReport.query.get(report_id)
+    r = locked(DailyProgressReport, report_id)
     if not r:
         return res("Report not found", [], 404)
     if not (r.workflow_status or "").startswith("Pending"):

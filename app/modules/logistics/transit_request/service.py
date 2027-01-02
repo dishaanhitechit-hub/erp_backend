@@ -30,6 +30,7 @@ from app.modules.work_flow import (
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
 from app.utils.date_utils import parse_date
+from app.utils.row_lock import locked
 
 MODULE_CODE = "transit_request"
 
@@ -316,7 +317,7 @@ def create_tr(data, user_id, files=None):
 
 def update_tr(tr_id, data, user_id, files=None):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if tr.workflow_status not in ("Draft", "Correction"):
@@ -610,7 +611,7 @@ def get_tr_detail(tr_id):
 
 def submit_tr(tr_id, submitted_by):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if tr.workflow_status not in ("Draft", "Correction"):
@@ -653,7 +654,7 @@ def submit_tr(tr_id, submitted_by):
 
 def approve_tr(tr_id, approved_by, comments=None):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if not (tr.workflow_status or "").startswith("Pending"):
@@ -697,7 +698,7 @@ def approve_tr(tr_id, approved_by, comments=None):
 
 def reback_tr(tr_id, reback_by, comments=None):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if not (tr.workflow_status or "").startswith("Pending"):
@@ -732,7 +733,7 @@ def reback_tr(tr_id, reback_by, comments=None):
 
 def reject_tr(tr_id, rejected_by, comments=None):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if not (tr.workflow_status or "").startswith("Pending"):
@@ -800,7 +801,7 @@ def get_tr_my_approval_status(tr_id, user_id):
 
 def delete_tr(tr_id):
     try:
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if tr.workflow_status not in ("Draft",):
@@ -828,7 +829,7 @@ def update_transit_status(tr_id, new_status, user_id):
         if new_status not in VALID_TRANSIT_STATUSES:
             return res(f"Invalid transit status. Allowed: {', '.join(VALID_TRANSIT_STATUSES)}", [], 400)
 
-        tr = TransitRequest.query.get(tr_id)
+        tr = locked(TransitRequest, tr_id)
         if not tr:
             return res("Transit Request not found", [], 404)
         if tr.workflow_status != "Approved":

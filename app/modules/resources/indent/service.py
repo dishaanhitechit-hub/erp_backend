@@ -28,6 +28,7 @@ from app.models.companies import Company
 from app.models.asset import Asset
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
+from app.utils.row_lock import locked
 
 
 
@@ -624,7 +625,7 @@ def update_indent(indent_id, data, files=None, updated_by=None):
 
     try:
 
-        indent = IndentMaster.query.get(indent_id)
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
             return res("Indent not found", [], 404)
@@ -803,9 +804,7 @@ def submit_indent(
 
     try:
 
-        indent = IndentMaster.query.get(
-            indent_id
-        )
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
             return res(
@@ -1001,7 +1000,7 @@ def delete_indent(indent_id):
 
     try:
 
-        indent = IndentMaster.query.get(indent_id)
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
             return res("Indent not found", [], 404)
@@ -1064,9 +1063,7 @@ def approve_indent(
 
     try:
 
-        indent = IndentMaster.query.get(
-            indent_id
-        )
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
 
@@ -1328,9 +1325,7 @@ def reback_indent(
 
     try:
 
-        indent = IndentMaster.query.get(
-            indent_id
-        )
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
 
@@ -1504,9 +1499,7 @@ def reject_indent(
 
     try:
 
-        indent = IndentMaster.query.get(
-            indent_id
-        )
+        indent = locked(IndentMaster, indent_id)
 
         if not indent:
 

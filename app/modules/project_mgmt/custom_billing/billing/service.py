@@ -32,6 +32,7 @@ from app.modules.work_flow import (
     get_approval_steps,
     get_my_approval_status,
 )
+from app.utils.row_lock import locked
 
 VALID_MODES = ("sale_claim_bill", "sale_certified_bill")
 
@@ -1032,6 +1033,7 @@ def create_billing(req, user_id):
             if not raw_claim_id:
                 return res("claimBillId required for certified bill", [], 400)
 
+            erp_no = generate_billing_no(mode)          # the number first, then the claim: see utils/row_lock.py
             claim_bill, err = _claim_to_certify(raw_claim_id, project_code)
             if err:
                 return err
@@ -1039,7 +1041,6 @@ def create_billing(req, user_id):
             check_certified_within_claim(claim_bill.id, _rows_qty(items_raw, boq_raw))
 
             # erp_no is auto-generated; billing_no copied from claim bill for display
-            erp_no        = generate_billing_no(mode)
             _assert_erp_no_unique(erp_no)
             billing_uuid  = str(_uuid.uuid4())
             pre_certified = _get_pre_certified(
@@ -1413,7 +1414,7 @@ def get_billing_details(bill_id):
 
 def edit_billing(bill_id, req, user_id):
     try:
-        bill = BillingMaster.query.get(bill_id)
+        bill = locked(BillingMaster, bill_id)
         if not bill:
             return res("Billing record not found", [], 404)
 
@@ -1533,7 +1534,7 @@ def edit_billing(bill_id, req, user_id):
 
 def submit_billing(bill_id, submitted_by):
     try:
-        bill = BillingMaster.query.get(bill_id)
+        bill = locked(BillingMaster, bill_id)
         if not bill:
             return res("Billing record not found", [], 404)
         if bill.workflow_status not in ("Draft", "Reback"):
@@ -1635,7 +1636,7 @@ def submit_billing(bill_id, submitted_by):
 
 def approve_billing(bill_id, approved_by, comments=None):
     try:
-        bill = BillingMaster.query.get(bill_id)
+        bill = locked(BillingMaster, bill_id)
         if not bill:
             return res("Billing record not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1731,7 +1732,7 @@ def approve_billing(bill_id, approved_by, comments=None):
 
 def reback_billing(bill_id, reback_by, comments=None):
     try:
-        bill = BillingMaster.query.get(bill_id)
+        bill = locked(BillingMaster, bill_id)
         if not bill:
             return res("Billing record not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1794,7 +1795,7 @@ def reback_billing(bill_id, reback_by, comments=None):
 
 def reject_billing(bill_id, rejected_by, comments=None):
     try:
-        bill = BillingMaster.query.get(bill_id)
+        bill = locked(BillingMaster, bill_id)
         if not bill:
             return res("Billing record not found", [], 404)
         if not bill.workflow_status.startswith("Pending"):
@@ -1925,7 +1926,7 @@ def get_billing_by_uuid(billing_uuid):
 
 def delete_billing(billing_id):
     try:
-        billing = BillingMaster.query.get(billing_id)
+        billing = locked(BillingMaster, billing_id)
         if not billing:
             return res("Billing not found", [], 404)
         if billing.locked:

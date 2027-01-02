@@ -9,6 +9,7 @@ from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.planning import PlanL1Schedule, PlanL1Activity, PlanProgressEntry
 from app.response import res
 from app.utils.date_utils import created_ts
+from app.utils.row_lock import locked
 from . import common as c
 
 MODULE = c.L1_MODULE
@@ -85,8 +86,8 @@ def _detail(doc):
     }
 
 
-def _get(l1_id):
-    doc = PlanL1Schedule.query.get(l1_id)
+def _get(l1_id, lock=False):
+    doc = locked(PlanL1Schedule, l1_id) if lock else PlanL1Schedule.query.get(l1_id)
     if not doc:
         raise c.PlanError("L1 Schedule not found", 404)
     return doc
@@ -230,7 +231,7 @@ def get_l1_by_uuid(l1_uuid):
 
 @c.wrap
 def edit_l1(l1_id, data, user_id):
-    doc = _get(l1_id)
+    doc = _get(l1_id, lock=True)
     c.require_editable(doc)
     if "title" in data:
         doc.title = (data.get("title") or "")[:200] or doc.title
@@ -245,7 +246,7 @@ def edit_l1(l1_id, data, user_id):
 
 @c.wrap
 def delete_l1(l1_id, user_id):
-    doc = _get(l1_id)
+    doc = _get(l1_id, lock=True)
     if doc.workflow_status != "Draft" or doc.submitted_at:
         raise c.PlanError("Only a Draft that was never submitted can be deleted")
     db.session.delete(doc)
@@ -257,7 +258,7 @@ def delete_l1(l1_id, user_id):
 def revise_l1(l1_id, user_id):
     """Approved & current → new Draft revision (copy). Old one stays live until the new one is approved."""
     user_id = c.uid(user_id)
-    doc = _get(l1_id)
+    doc = _get(l1_id, lock=True)
     if doc.workflow_status != "Approved" or not doc.is_current:
         raise c.PlanError("Only the current Approved L1 can be revised")
     open_rev = PlanL1Schedule.query.filter(PlanL1Schedule.parent_id == doc.id,
@@ -286,22 +287,22 @@ def revise_l1(l1_id, user_id):
 
 @c.wrap
 def submit_l1(l1_id, user_id):
-    return c.submit(_get(l1_id), MODULE, c.uid(user_id), _check_submit)
+    return c.submit(_get(l1_id, lock=True), MODULE, c.uid(user_id), _check_submit)
 
 
 @c.wrap
 def approve_l1(l1_id, user_id, comments=None):
-    return c.approve(_get(l1_id), MODULE, c.uid(user_id), comments)
+    return c.approve(_get(l1_id, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap
 def reback_l1(l1_id, user_id, comments=None):
-    return c.reback(_get(l1_id), MODULE, c.uid(user_id), comments)
+    return c.reback(_get(l1_id, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap
 def reject_l1(l1_id, user_id, comments=None):
-    return c.reject(_get(l1_id), MODULE, c.uid(user_id), comments)
+    return c.reject(_get(l1_id, lock=True), MODULE, c.uid(user_id), comments)
 
 
 @c.wrap

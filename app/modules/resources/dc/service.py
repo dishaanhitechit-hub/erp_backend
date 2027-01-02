@@ -33,6 +33,7 @@ import json
 
 from app.models.user import User
 from app.modules.communication import whatsapp_events as wa
+from app.utils.row_lock import locked
 
 MODULE_CODE = "delivery_challan"
 
@@ -568,7 +569,7 @@ def _dc_project_code(dc):
 
 def submit_dc(dc_id, submitted_by=None):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
 
@@ -661,7 +662,7 @@ def submit_dc(dc_id, submitted_by=None):
 
 def approve_dc(dc_id, approved_by=None, comments=None):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
 
@@ -776,7 +777,7 @@ def approve_dc(dc_id, approved_by=None, comments=None):
 
 def reback_dc(dc_id, reback_by=None, comments=None):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
 
@@ -854,7 +855,7 @@ def reback_dc(dc_id, reback_by=None, comments=None):
 
 def reject_dc(dc_id, rejected_by=None, comments=None):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
 
@@ -986,7 +987,7 @@ def get_dc_my_approval_status(dc_id, user_id):
 
 def delete_dc(dc_id):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
         if dc.locked:
@@ -1011,7 +1012,7 @@ def delete_dc(dc_id):
 
 def update_dc(dc_id, data, user_id, files=None):
     try:
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("DC not found", [], 404)
         if dc.locked:
@@ -1136,7 +1137,7 @@ def update_dc_transit_status(dc_id, new_status, user_id):
                 f"Invalid transit status. Allowed: {', '.join(VALID_TRANSIT_STATUSES)}",
                 [], 400,
             )
-        dc = DcMaster.query.get(dc_id)
+        dc = locked(DcMaster, dc_id)
         if not dc:
             return res("Delivery Challan not found", [], 404)
         if dc.workflow_status != "Approved":
