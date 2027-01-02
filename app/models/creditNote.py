@@ -28,6 +28,7 @@ class CreditNoteMaster(db.Model):
     total_amount = db.Column(db.Numeric(14, 2), default=0)
 
     remarks = db.Column(db.Text, nullable=True)
+    attachment = db.Column(db.Text, nullable=True)   # one document, not required
 
     workflow_status = db.Column(db.String(30), default="Draft")
     status          = db.Column(db.String(30), default="Active")

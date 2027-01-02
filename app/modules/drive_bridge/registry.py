@@ -41,6 +41,8 @@ SOURCES = (
     Source("bbs_register", ("attachment",), ("bbs_register",), ("project_code",)),
     Source("petty_cash_budget", ("attachment",), ("petty_cash",), ("project_code",)),
     Source("petty_cash_docket_voucher", ("attachment",), ("petty_cash",), ("project_code",)),
+    Source("debit_note_master", ("attachment",), ("debit_note",), ("project_code",)),
+    Source("credit_note_master", ("attachment",), ("credit_note",), ("project_code",)),
     Source("site_photos", ("file_url",), ("daily_progress_report",), ("project_code",)),
     # ── company-wide documents ───────────────────────────────────
     Source("companies", ("pan_file", "gstn_file"), ("company_details",)),
@@ -57,6 +59,7 @@ FOLDER_LABELS = {
     "order": "Material Order", "order_pdf": "Order PDFs", "pw_order": "Service Order", "dlr": "DLR",
     "dc": "Delivery Challan", "brr": "Bill Receive Register", "billing": "Billing",
     "payment_request": "Payment Request", "og_sale_order": "Sale Order",
+    "debit_note": "Debit Note", "credit_note": "Credit Note",
     "hindrance_register": "Hindrance Register", "drawing_register": "Drawing Register",
     "concrete_register": "Concrete Register", "bbs_register": "BBS Register", "petty_cash": "Petty Cash",
     "ledger": "Vendors", "manpower": "Labour", "company": "Company", "pm": "Plant & Machinery",

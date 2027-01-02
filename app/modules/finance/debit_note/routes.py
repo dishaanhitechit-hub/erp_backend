@@ -1,5 +1,6 @@
 from flask import Blueprint, request, g
 from app.middleware.auth_middleware import login_required
+from app.modules.finance.invoices.note_files import read_form
 from app.modules.finance.debit_note.service import (
     create_debit_note,
     get_debit_note_list,
@@ -21,9 +22,9 @@ debit_note_bp = Blueprint("debit_note", __name__)
 @debit_note_bp.route("/create", methods=["POST"])
 @login_required
 def api_create_debit_note():
-    data    = request.get_json() or {}
+    data, file = read_form()
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
-    return create_debit_note(data, user_id)
+    return create_debit_note(data, user_id, file)
 
 
 # ── 2. LIST ───────────────────────────────────────────────────────
@@ -44,9 +45,9 @@ def api_debit_note_details(dn_id):
 @debit_note_bp.route("/edit/<int:dn_id>", methods=["PUT"])
 @login_required
 def api_edit_debit_note(dn_id):
-    data    = request.get_json() or {}
+    data, file = read_form()
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
-    return edit_debit_note(dn_id, data, user_id)
+    return edit_debit_note(dn_id, data, user_id, file)
 
 
 # ── 5. SUBMIT ─────────────────────────────────────────────────────

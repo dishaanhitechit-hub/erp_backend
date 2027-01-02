@@ -554,6 +554,7 @@ DEPENDENCY_MAP = {
     "CREDIT_NOTE": {
         "model_class":  CreditNoteMaster,
         "doc_no_field": "credit_note_no",
+        "files": ("attachment",),          # uploaded files that go with the record
         "project_field": "project_code",
         "children": [],  # leaf — references bill/order by string only
     },
@@ -561,6 +562,7 @@ DEPENDENCY_MAP = {
     "DEBIT_NOTE": {
         "model_class":  DebitNoteMaster,
         "doc_no_field": "debit_note_no",
+        "files": ("attachment",),
         "project_field": "project_code",
         "children": [],  # leaf — references bill/order by string only
     },

@@ -1,5 +1,6 @@
 from flask import Blueprint, request, g
 from app.middleware.auth_middleware import login_required
+from app.modules.finance.invoices.note_files import read_form
 from app.modules.finance.credit_note.service import (
     create_credit_note,
     get_credit_note_list,
@@ -21,9 +22,9 @@ credit_note_bp = Blueprint("credit_note", __name__)
 @credit_note_bp.route("/create", methods=["POST"])
 @login_required
 def api_create_credit_note():
-    data    = request.get_json() or {}
+    data, file = read_form()
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
-    return create_credit_note(data, user_id)
+    return create_credit_note(data, user_id, file)
 
 
 # ── 2. LIST ───────────────────────────────────────────────────────
@@ -44,9 +45,9 @@ def api_credit_note_details(cn_id):
 @credit_note_bp.route("/edit/<int:cn_id>", methods=["PUT"])
 @login_required
 def api_edit_credit_note(cn_id):
-    data    = request.get_json() or {}
+    data, file = read_form()
     user_id = g.current_user.get("id") if hasattr(g, "current_user") else None
-    return edit_credit_note(cn_id, data, user_id)
+    return edit_credit_note(cn_id, data, user_id, file)
 
 
 # ── 5. SUBMIT ─────────────────────────────────────────────────────

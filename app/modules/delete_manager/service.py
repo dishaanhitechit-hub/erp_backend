@@ -381,11 +381,16 @@ def _do_delete_record(module_code: str, record_id: int, config: dict):
                 owned_model.query.filter(
                     getattr(owned_model, fk_col) == record_id
                 ).delete(synchronize_session=False)
+            files = [getattr(record, c) for c in config.get("files", ())]
             db.session.delete(record)
             db.session.commit()
         except Exception:
             db.session.rollback()
             raise
+        # only once the record is really gone
+        from app.cloudinary_uploader import delete_file_from_storage
+        for url in files:
+            delete_file_from_storage(url)
 
 
 # Only these statuses are physically deleted. Anything past Draft (Pending_Lx,

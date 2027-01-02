@@ -9,7 +9,9 @@ import uuid as _uuid
 from app.models.debitNote import DebitNoteMaster, DebitNoteItem, DebitNoteGst
 from app.models.purchaseBill import PurchaseBillMaster
 from app.models.vendor import Vendor as VendorModel
+from app.cloudinary_uploader import delete_file_from_storage
 from app.response import res
+from app.modules.finance.invoices.note_files import NoteFile
 from app.modules.finance.invoices.note_numbers import save_error, set_number
 from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
 from app.utils.date_utils import parse_date, fmt_date
@@ -82,7 +84,8 @@ def _build_dn_payload(dn):
 # 1. CREATE
 # ══════════════════════════════════════════════════════════════════
 
-def create_debit_note(data, user_id):
+def create_debit_note(data, user_id, file=None):
+    stored = NoteFile()
     try:
         project_code = (data.get("projectCode") or "").strip()
         if not project_code:
@@ -105,17 +108,21 @@ def create_debit_note(data, user_id):
         )
         set_number(KIND, dn, data.get("noteNumber"))
         fill_note(KIND, dn, data)
+        stored.put(KIND, dn.debit_note_uuid or str(dn.id), dn, file, data.get("clearAttachment"))
 
         db.session.commit()
+        stored.done()
 
         return res("Debit note created", {
             "id":            dn.id,
             "debitNoteNo":   dn.debit_note_no,
             "debitNoteUuid": dn.debit_note_uuid,
+            "attachment":    dn.attachment,
         }, 201)
 
     except Exception as e:
         db.session.rollback()
+        stored.undo()
         message, code = save_error(KIND, e)
         return res(message, [], code)
 
@@ -185,7 +192,7 @@ def get_debit_note_details(dn_id):
         dn = DebitNoteMaster.query.get(dn_id)
         if not dn:
             return res("Debit note not found", [], 404)
-        return res("Debit note details fetched", _build_dn_payload(dn), 200)
+        return res("Debit note details fetched", {**_build_dn_payload(dn), "attachment": dn.attachment}, 200)
     except Exception as e:
         return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
@@ -194,7 +201,8 @@ def get_debit_note_details(dn_id):
 # 4. EDIT
 # ══════════════════════════════════════════════════════════════════
 
-def edit_debit_note(dn_id, data, user_id):
+def edit_debit_note(dn_id, data, user_id, file=None):
+    stored = NoteFile()
     try:
         dn = DebitNoteMaster.query.get(dn_id)
         if not dn:
@@ -214,6 +222,7 @@ def edit_debit_note(dn_id, data, user_id):
             dn.credit_note_date = parse_date(data["creditNoteDate"])
         set_number(KIND, dn, data.get("noteNumber"))
         fill_note(KIND, dn, data)
+        stored.put(KIND, dn.debit_note_uuid or str(dn.id), dn, file, data.get("clearAttachment"))
 
         if dn.workflow_status == "Reback":
             dn.correction_sent_at = None
@@ -222,10 +231,12 @@ def edit_debit_note(dn_id, data, user_id):
         dn.updated_at = datetime.utcnow()
 
         db.session.commit()
-        return res("Debit note updated", {"id": dn.id, "debitNoteNo": dn.debit_note_no}, 200)
+        stored.done()
+        return res("Debit note updated", {"id": dn.id, "debitNoteNo": dn.debit_note_no, "attachment": dn.attachment}, 200)
 
     except Exception as e:
         db.session.rollback()
+        stored.undo()
         message, code = save_error(KIND, e)
         return res(message, [], code)
 
@@ -522,8 +533,10 @@ def delete_debit_note(dn_id):
             return res(msg, [], 400)
         DebitNoteGst.query.filter_by(debit_note_id=dn.id).delete()
         DebitNoteItem.query.filter_by(debit_note_id=dn.id).delete()
+        saved = dn.attachment
         db.session.delete(dn)
         db.session.commit()
+        delete_file_from_storage(saved)
         from app.modules.delete_manager.service import auto_complete_check
         auto_complete_check("DEBIT_NOTE", dn_id)
         return res("Debit Note deleted successfully", [], 200)

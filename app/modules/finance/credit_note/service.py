@@ -9,7 +9,9 @@ import uuid as _uuid
 from app.models.creditNote import CreditNoteMaster, CreditNoteItem, CreditNoteGst
 from app.models.saleBill import SaleBillMaster
 from app.models.vendor import Vendor as VendorModel
+from app.cloudinary_uploader import delete_file_from_storage
 from app.response import res
+from app.modules.finance.invoices.note_files import NoteFile
 from app.modules.finance.invoices.note_numbers import save_error, set_number
 from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
 from app.utils.date_utils import parse_date, fmt_date
@@ -82,7 +84,8 @@ def _build_cn_payload(cn):
 # 1. CREATE
 # ══════════════════════════════════════════════════════════════════
 
-def create_credit_note(data, user_id):
+def create_credit_note(data, user_id, file=None):
+    stored = NoteFile()
     try:
         project_code = (data.get("projectCode") or "").strip()
         if not project_code:
@@ -105,17 +108,21 @@ def create_credit_note(data, user_id):
         )
         set_number(KIND, cn, data.get("noteNumber"))
         fill_note(KIND, cn, data)
+        stored.put(KIND, cn.credit_note_uuid or str(cn.id), cn, file, data.get("clearAttachment"))
 
         db.session.commit()
+        stored.done()
 
         return res("Credit note created", {
             "id":             cn.id,
             "creditNoteNo":   cn.credit_note_no,
             "creditNoteUuid": cn.credit_note_uuid,
+            "attachment":    cn.attachment,
         }, 201)
 
     except Exception as e:
         db.session.rollback()
+        stored.undo()
         message, code = save_error(KIND, e)
         return res(message, [], code)
 
@@ -183,7 +190,7 @@ def get_credit_note_details(cn_id):
         cn = CreditNoteMaster.query.get(cn_id)
         if not cn:
             return res("Credit note not found", [], 404)
-        return res("Credit note details fetched", _build_cn_payload(cn), 200)
+        return res("Credit note details fetched", {**_build_cn_payload(cn), "attachment": cn.attachment}, 200)
     except Exception as e:
         return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
 
@@ -192,7 +199,8 @@ def get_credit_note_details(cn_id):
 # 4. EDIT
 # ══════════════════════════════════════════════════════════════════
 
-def edit_credit_note(cn_id, data, user_id):
+def edit_credit_note(cn_id, data, user_id, file=None):
+    stored = NoteFile()
     try:
         cn = CreditNoteMaster.query.get(cn_id)
         if not cn:
@@ -212,6 +220,7 @@ def edit_credit_note(cn_id, data, user_id):
             cn.debit_note_date = parse_date(data["debitNoteDate"])
         set_number(KIND, cn, data.get("noteNumber"))
         fill_note(KIND, cn, data)
+        stored.put(KIND, cn.credit_note_uuid or str(cn.id), cn, file, data.get("clearAttachment"))
 
         if cn.workflow_status == "Reback":
             cn.correction_sent_at = None
@@ -220,10 +229,12 @@ def edit_credit_note(cn_id, data, user_id):
         cn.updated_at = datetime.utcnow()
 
         db.session.commit()
-        return res("Credit note updated", {"id": cn.id, "creditNoteNo": cn.credit_note_no}, 200)
+        stored.done()
+        return res("Credit note updated", {"id": cn.id, "creditNoteNo": cn.credit_note_no, "attachment": cn.attachment}, 200)
 
     except Exception as e:
         db.session.rollback()
+        stored.undo()
         message, code = save_error(KIND, e)
         return res(message, [], code)
 
@@ -520,8 +531,10 @@ def delete_credit_note(cn_id):
             return res(msg, [], 400)
         CreditNoteGst.query.filter_by(credit_note_id=cn.id).delete()
         CreditNoteItem.query.filter_by(credit_note_id=cn.id).delete()
+        saved = cn.attachment
         db.session.delete(cn)
         db.session.commit()
+        delete_file_from_storage(saved)
         from app.modules.delete_manager.service import auto_complete_check
         auto_complete_check("CREDIT_NOTE", cn_id)
         return res("Credit Note deleted successfully", [], 200)
