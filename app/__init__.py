@@ -47,6 +47,7 @@ def create_app():
     from .models import delete_request  # noqa — registers DeleteRequest with Alembic
     from .models import rebackRequest  # noqa — registers RebackRequest with Alembic
     from .models import runtime_store  # noqa — registers RuntimeStore with Alembic
+    from .models import aiUsage  # noqa — registers AiUsage with Alembic
 
     # request id + one log line per request (registered before the maintenance
     # guard, so requests it blocks are logged too)

@@ -1836,6 +1836,8 @@ def get_outstanding_payables(params):
         q = q.filter(AccountingLedger.posting_date <= as_of_date)
     if project_code:
         q = q.filter(AccountingLedger.project_code == project_code)
+    if isinstance(params.get("project_codes"), list):  # from ai/finance_ask.py; never from a URL
+        q = q.filter(AccountingLedger.project_code.in_(params["project_codes"]))
     q = q.group_by(AccountingLedgerLine.vendor_id)
 
     rows = []
@@ -1893,6 +1895,8 @@ def get_outstanding_receivables(params):
         q = q.filter(AccountingLedger.posting_date <= as_of_date)
     if project_code:
         q = q.filter(AccountingLedger.project_code == project_code)
+    if isinstance(params.get("project_codes"), list):  # from ai/finance_ask.py; never from a URL
+        q = q.filter(AccountingLedger.project_code.in_(params["project_codes"]))
     q = q.group_by(AccountingLedgerLine.vendor_id)
 
     rows = []

@@ -1,7 +1,7 @@
 # app/utils/resilience.py
 """
 Circuit breakers for outside services (WhatsApp, e-mail, Firebase push,
-Anthropic AI, Groq search parser).
+Anthropic AI, Sarvam AI, Groq search parser).
 
 Why: when an outside service is down, every call waits for its timeout
 (10–30 s). With a few workers that quickly ties up the whole backend, and
@@ -51,6 +51,7 @@ LABELS = {
     "email": "E-mail",
     "firebase": "Push notifications",
     "anthropic": "The AI service",
+    "sarvam": "The AI question box",
     "groq": "The AI search parser",
 }
 
