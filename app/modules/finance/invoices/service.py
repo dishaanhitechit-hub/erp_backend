@@ -124,14 +124,28 @@ def gst_of(bill):
     return types, percent
 
 
-def accounts_of(kind, bill, exclude_note=None):
+def used_on_ccs(kind, bill_ids, exclude_note=None):
+    """{invoice id: {CC code: basic its notes already took}} of many invoices in one query."""
+    from sqlalchemy import func
+    from app.extensions import db
+    N, fk = NOTE[kind]
+    Item = N.items.property.mapper.class_
+    q = (db.session.query(fk, func.upper(Item.cc_code), func.sum(Item.basic_amount)).select_from(N).join(N.items)
+         .filter(fk.in_(list(bill_ids)), N.workflow_status.notin_(DEAD)))
+    if exclude_note:
+        q = q.filter(N.id != exclude_note)
+    out = {}
+    for i, code, amount in q.group_by(fk, func.upper(Item.cc_code)):
+        out.setdefault(i, {})[code] = d2(amount)
+    return out
+
+
+def accounts_of(kind, bill, exclude_note=None, used=None):
     """
     {CC code: {ccCode, ccName, basicAmount, remainingBasic, gstRates}} of an invoice. remainingBasic is
     without what its other notes already took from the CC. An invoice whose lines carry no rate of
-    their own (purchase) has one rate, the one of its GST rows.
+    their own (purchase) has one rate, the one of its GST rows. used: from used_on_ccs, when at hand.
     """
-    from sqlalchemy import func
-    from app.extensions import db
     types, percent = gst_of(bill)
     own_rate = any(d2(getattr(i, "gst_percent", None)) > 0 for i in bill.items)
     out = {}
@@ -141,13 +155,8 @@ def accounts_of(kind, bill, exclude_note=None):
         row = out.setdefault(i.cc_code.upper(), {"ccCode": i.cc_code, "ccName": i.cc_name, "basicAmount": ZERO, "gstRates": set()})
         row["basicAmount"] += d2(i.basic_amount)
         row["gstRates"].add(ZERO if not types else d2(i.gst_percent) if own_rate else percent)
-    N, fk = NOTE[kind]
-    Item = N.items.property.mapper.class_
-    q = (db.session.query(func.upper(Item.cc_code), func.sum(Item.basic_amount)).select_from(N).join(N.items)
-         .filter(fk == bill.id, N.workflow_status.notin_(DEAD)))
-    if exclude_note:
-        q = q.filter(N.id != exclude_note)
-    used = dict(q.group_by(func.upper(Item.cc_code)).all())
+    if used is None:
+        used = used_on_ccs(kind, [bill.id], exclude_note).get(bill.id, {})
     for code, row in out.items():
         row["remainingBasic"] = max(row["basicAmount"] - d2(used.get(code)), ZERO)
         row["gstRates"] = sorted(row["gstRates"], reverse=True)

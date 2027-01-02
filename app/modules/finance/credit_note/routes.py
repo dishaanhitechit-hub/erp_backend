@@ -1,5 +1,6 @@
 from flask import Blueprint, request, g
 from app.middleware.auth_middleware import login_required
+from app.modules.finance.invoices import note_bulk
 from app.modules.finance.invoices.note_files import read_form
 from app.modules.finance.credit_note.service import (
     create_credit_note,
@@ -111,3 +112,26 @@ def api_credit_note_by_uuid(cn_uuid):
 def api_delete_credit_note(cn_id):
     from .service import delete_credit_note
     return delete_credit_note(cn_id)
+
+
+# ── BULK UPLOAD (Excel / CSV or the grid on the page): rules in finance/invoices/note_bulk.py ──
+def _user_id():
+    return g.current_user.get("id") if hasattr(g, "current_user") else None
+
+
+@credit_note_bp.route("/bulk/options", methods=["GET"])
+@login_required
+def api_credit_note_bulk_options():
+    return note_bulk.options("sale", _user_id())
+
+
+@credit_note_bp.route("/bulk/validate", methods=["POST"])
+@login_required
+def api_credit_note_bulk_validate():
+    return note_bulk.validate("sale", request.get_json() or {}, _user_id())
+
+
+@credit_note_bp.route("/bulk/import", methods=["POST"])
+@login_required
+def api_credit_note_bulk_import():
+    return note_bulk.save("sale", request.get_json() or {}, _user_id())

@@ -46,10 +46,19 @@ def holder(kind, project_code, number, exclude_id=None):
 
 
 def _used(kind, project_code):
-    """{number: note id} of the project, read from the index alone (older notes are plain: 001)."""
+    """{number: note id} of the project."""
+    return used_in(kind, [project_code]).get(project_code, {})
+
+
+def used_in(kind, project_codes):
+    """{project: {number: note id}} in one query, read from the index alone (older notes are plain: 001)."""
     M, field = NUMBERS[kind][:2]
-    rows = db.session.query(M.id, getattr(M, field)).filter(M.project_code == project_code)
-    return {int(m.group(1)): i for i, no in rows if (m := re.search(r"([0-9]+)$", no or ""))}
+    out = {}
+    for code, i, no in db.session.query(M.project_code, M.id, getattr(M, field)).filter(M.project_code.in_(list(project_codes))):
+        m = re.search(r"([0-9]+)$", no or "")
+        if m:
+            out.setdefault(code, {})[int(m.group(1))] = i
+    return out
 
 
 def next_number(kind, project_code, used=None):
