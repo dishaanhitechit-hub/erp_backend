@@ -285,6 +285,8 @@ def get_general_ledger(params):
     def _project_filter(q):
         if project_code:
             q = q.filter(AccountingLedger.project_code == project_code)
+        if isinstance(params.get("project_codes"), list):  # from ai/finance_reports.py; never from a URL
+            q = q.filter(AccountingLedger.project_code.in_(params["project_codes"]))
         return q
 
     def _cancel_filter(q):

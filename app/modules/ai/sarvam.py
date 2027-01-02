@@ -53,7 +53,7 @@ def check_daily_limit(user_id, feature):
         raise AiError(f"You have used all {limit} AI questions for today. Please try again tomorrow.", 429)
 
 
-def ask_json(system_prompt, user_message, user_id, feature, max_tokens=400):
+def ask_json(system_prompt, user_message, user_id, feature, max_tokens=600):
     """The model's answer as a dict; None when it is not a JSON object. Records the tokens used."""
     client = _get_client()
     model = os.getenv("SARVAM_MODEL") or DEFAULT_MODEL
