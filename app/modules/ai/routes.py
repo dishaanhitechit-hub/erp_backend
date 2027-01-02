@@ -3,6 +3,7 @@ from flask_jwt_extended import jwt_required
 from . import ai_bp
 from .client import ask_claude
 from .finance_ask import ask
+from .gstr2b import match
 from .sarvam import AiError
 from app.extensions import db
 from app.middleware.auth_middleware import login_required
@@ -19,6 +20,17 @@ def finance_ask():
     data = request.get_json(silent=True) or {}
     try:
         return res("ok", ask(data.get("question"), g.current_user["id"]))
+    except AiError as exc:
+        return res(str(exc), [], exc.code)
+
+
+@ai_bp.route("/finance/gstr2b", methods=["POST"])
+@login_required
+def finance_gstr2b():
+    """Body: { "b2b": [[cell, …], …] } — the rows of the B2B sheet of a GSTR-2B Excel, see gstr2b.py"""
+    data = request.get_json(silent=True) or {}
+    try:
+        return res("ok", match(data.get("b2b"), g.current_user["id"]))
     except AiError as exc:
         return res(str(exc), [], exc.code)
 

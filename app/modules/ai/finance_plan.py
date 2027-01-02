@@ -64,6 +64,14 @@ REPORTS = {
         "title": "Customer reconciliation: invoices against ledger", "pages": ("sale",),
         "filters": ("party", "amount"), "views": ("list", "total"),
         "about": "reconcile / match customer invoices with the accounts, find differences"},
+    "gst_reconcile_purchases": {
+        "title": "GST reconciliation: purchase bills against ledger", "pages": ("accounting_gst_summary", "purchases"),
+        "filters": ("party", "amount"), "views": ("list", "total", "by_party", "by_month", "by_project"),
+        "about": "reconcile / match / check GST of purchase bills, input credit (ITC) bill by bill, GST of vendor bills"},
+    "gst_reconcile_sales": {
+        "title": "GST reconciliation: sales invoices against ledger", "pages": ("accounting_gst_summary", "gstr_1", "sale"),
+        "filters": ("party", "amount"), "views": ("list", "total", "by_party", "by_month", "by_project"),
+        "about": "reconcile / match / check GST of sales invoices, output GST invoice by invoice"},
     "bank_reconciliation": {
         "title": "Bank reconciliation", "pages": ("bank_statement",),
         "filters": ("amount",), "views": ("list", "total"),
@@ -92,7 +100,7 @@ REPORTS = {
         "filters": ("account",), "views": ("list", "total"), "about": "debit / credit balance of all accounts"},
     "gst_summary": {
         "title": "GST summary", "pages": ("accounting_gst_summary",),
-        "filters": (), "views": ("list", "total"), "about": "GST collected, input credit, net GST payable"},
+        "filters": (), "views": ("list", "total"), "about": "only the totals: GST collected, input credit, net GST payable; not for reconciling or bill wise GST"},
     "ledger": {
         "title": "Ledger", "pages": ("accounting_ledger", "accounting_vendor_ledger", "accounting_customer_ledger", "ledger_view",
                                      "accounting_bank_ledger", "accounting_cc_ledger"),
@@ -114,43 +122,52 @@ VIEW_NAMES = {"by_month": "by month", "by_party": "by party", "by_project": "by 
 FILTER_NAMES = {"party": "party", "doc_no": "document number", "status": "status", "amount": "amount",
                 "account": "account head", "older_than_days": "age"}
 
-PROMPT = """You turn a question about a company's finance records into ONE JSON filter. You never answer the question yourself.
+MAX_STEPS = 4
+
+PROMPT = """You plan how to answer a question about a company's finance records. You choose reports; you never answer the question yourself.
 Today is {today}. The financial year runs 1 April to 31 March. Money is in INR (1 lakh = 100000, 1 crore = 10000000).
 The question may be in English, Hindi, Bengali or a mix, with spelling mistakes.
 
-Return only this JSON object. Use null for anything the question does not say; never guess a value.
+Return only JSON: {{"steps": [step, ...]}}.
+One step when one report answers the question. When it needs thinking (why, what to do, is it healthy, can we pay, what is wrong,
+risk, full picture), choose 2 to {max_steps} steps whose results together answer it, the most important first.
+A step has these keys. Leave out every key the question says nothing about; never guess a value.
 {{
  "report": one name from the list below, or "none",
  "view": one of {views},
- "party": vendor or customer name as written, or null,
- "account": expense head, bank, cash or account name as written, or null,
- "project": project or site name or code as written, or null,
- "doc_no": document number or part of it, or null,
- "status": approval status, one of {statuses}, or null,
- "period": one of {periods}, or null,
+ "party": vendor or customer name as written,
+ "account": expense head, bank, cash or account name as written,
+ "project": project or site name or code as written,
+ "doc_no": document number or part of it,
+ "status": approval status, one of {statuses},
+ "period": one of {periods},
  "date_from": "YYYY-MM-DD" or null, "date_to": "YYYY-MM-DD" or null (both only with period "custom"),
  "compare": "previous" (the period before) or "last_year", only with view "compare", else null,
  "older_than_days": number or null (only for unpaid invoices),
  "amount_min": number or null, "amount_max": number or null,
- "sort": one of {sorts}, or null,
- "limit": number of rows asked for, or null,
- "not_covered": short English text naming any condition in the question this filter cannot express, or null
+ "sort": one of {sorts},
+ "limit": number of rows asked for,
+ "not_covered": any condition in the question this filter cannot express, in a few plain words for an office user (never a report
+   or field name), or null. Matching with the GST portal or GSTR-2B / 2A is always not covered
 }}
-Reports:
+Reports, each with the views it has:
 {reports}
 Use "none" when the question is not about these (for example tax advice, stock, HR, or a request to change data).
 View: "list" shows the details, "total" when only how much / how many is asked, "by_..." when a split is asked,
 "compare" for increase, decrease, growth, or why a figure changed. "Top vendors" = by_party with sort largest.
 Examples:
-"ABC Traders last month purchase" -> purchase_bills, list, party "ABC Traders", period last_month
-"is mahine kitna sale hua" -> sales_invoices, total, period this_month
-"bills above 5 lakh pending approval" -> purchase_bills, list, status pending, amount_min 500000
-"why did purchase go up last month" -> purchase_bills, compare, period last_month, compare previous
-"which vendor bills are unpaid for 60 days" -> unpaid_purchases, list, older_than_days 60
-"ABC ka hisab milao" -> reconcile_vendors, list, party "ABC"
-"does our bank match with the erp" -> bank_reconciliation, list
-"diesel kharcha month wise" -> expenses, by_month, account "diesel"
-"which site is in loss" -> profit_loss, by_project
+"ABC Traders last month purchase" -> {{"steps":[{{"report":"purchase_bills","view":"list","party":"ABC Traders","period":"last_month"}}]}}
+"is mahine kitna sale hua" -> {{"steps":[{{"report":"sales_invoices","view":"total","period":"this_month"}}]}}
+"bills above 5 lakh pending approval" -> {{"steps":[{{"report":"purchase_bills","view":"list","status":"pending","amount_min":500000}}]}}
+"ABC ka hisab milao" -> {{"steps":[{{"report":"reconcile_vendors","view":"list","party":"ABC"}}]}}
+"gst reconcile against purchase bill" -> {{"steps":[{{"report":"gst_reconcile_purchases","view":"list"}}]}}
+"diesel kharcha month wise" -> {{"steps":[{{"report":"expenses","view":"by_month","account":"diesel"}}]}}
+"which vendor bills are unpaid for 60 days" -> {{"steps":[{{"report":"unpaid_purchases","view":"list","older_than_days":60}}]}}
+"which site is in loss" -> {{"steps":[{{"report":"profit_loss","view":"by_project"}}]}}
+"why did profit fall last month" -> {{"steps":[{{"report":"profit_loss","view":"compare","period":"last_month"}},{{"report":"expenses","view":"compare","period":"last_month"}},{{"report":"sales_invoices","view":"compare","period":"last_month"}}]}}
+"can we pay all vendors now" -> {{"steps":[{{"report":"bank_balances","view":"list"}},{{"report":"unpaid_purchases","view":"by_age"}},{{"report":"unpaid_sales","view":"by_party"}}]}}
+"what is wrong in our accounts" -> {{"steps":[{{"report":"books_check","view":"list"}},{{"report":"reconcile_vendors","view":"list"}},{{"report":"bank_reconciliation","view":"list"}},{{"report":"duplicate_bills","view":"list"}}]}}
+"how is the company doing" -> {{"steps":[{{"report":"profit_loss","view":"by_month"}},{{"report":"bank_balances","view":"list"}},{{"report":"unpaid_sales","view":"by_party"}},{{"report":"unpaid_purchases","view":"by_party"}}]}}
 """
 
 
@@ -167,8 +184,16 @@ BAD_DATES = "I could not understand the dates. Please write them like 01-12-2026
 
 def build_prompt(today):
     return PROMPT.format(today=today.strftime("%A, %Y-%m-%d"), views=list(VIEWS), statuses=list(STATUSES),
-                         periods=list(PERIODS), sorts=list(SORTS),
-                         reports="\n".join(f"- {name}: {r['about']}" for name, r in REPORTS.items()))
+                         periods=list(PERIODS), sorts=list(SORTS), max_steps=MAX_STEPS,
+                         reports="\n".join(f"- {name}: {r['about']} [{', '.join(r['views'])}]" for name, r in REPORTS.items()))
+
+
+def steps_of(raw):
+    """The steps of the AI's answer, without repeats; a single filter counts as one step."""
+    steps = raw.get("steps") if isinstance(raw, dict) and "steps" in raw else [raw]
+    if not isinstance(steps, list) or not steps:
+        raise CannotAnswer(OUTSIDE if steps == [] else NOT_UNDERSTOOD)
+    return [s for i, s in enumerate(steps) if s not in steps[:i]][:MAX_STEPS]
 
 
 def clean_plan(raw, today):
@@ -206,7 +231,8 @@ def clean_plan(raw, today):
         if value and name not in spec["filters"]:
             raise CannotAnswer(f"{spec['title']}: this cannot be filtered by {FILTER_NAMES[name]}.")
     if plan["view"] not in spec["views"]:
-        raise CannotAnswer(f"{spec['title']}: this cannot be shown {VIEW_NAMES[plan['view']]}.")
+        plan["view_note"] = f"This cannot be shown {VIEW_NAMES[plan['view']]}, so here is the list."
+        plan["view"] = "list"
     return plan
 
 

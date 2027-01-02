@@ -9,7 +9,9 @@ only the projects and pages he or she has permission for (same rule as the 360 s
 Here: the entry point, document lists and ledger balances. finance_reports.py: unpaid invoices,
 reconciliation, checks, profit and loss, ledgers…
 """
+import logging
 import re
+import time
 from datetime import datetime
 
 from sqlalchemy import Numeric, and_, case, cast, func, literal, null, or_, select, union_all
@@ -21,9 +23,9 @@ from app.models.ogSaleOrder import OgSaleOrderMaster
 from app.models.project import Project
 from app.models.saleBill import SaleBillMaster, SaleBillSource
 from app.models.vendor import Vendor
-from app.modules.ai import finance_reports
+from app.modules.ai import finance_reports, finance_think
 from app.modules.ai.finance_plan import (
-    DEFAULT_ROWS, MAX_ROWS, REPORTS, CannotAnswer, build_prompt, clean_plan, compare_periods,
+    DEFAULT_ROWS, MAX_ROWS, REPORTS, CannotAnswer, build_prompt, clean_plan, compare_periods, steps_of,
 )
 from app.modules.ai.finance_reports import change_rows, change_findings, date_label, rupees
 from app.modules.ai.sarvam import IST, AiError, ask_json, check_daily_limit
@@ -32,8 +34,12 @@ from app.modules.search.deep_service import _meta, _pages
 from app.modules.traceability.access import TraceAccess
 from app.modules.traceability.workbench_service import _like
 
+log = logging.getLogger(__name__)
+
 FEATURE = "finance_ask"
 MAX_QUESTION = 300
+MAX_SECONDS = 26  # for the whole answer; Gunicorn ends a request after 30
+NARROW = ("party", "account", "doc_no", "status", "amount_min", "amount_max", "older_than_days", "from", "to")
 STATUS_LABELS = {"approved": "Approved", "pending": "Waiting for approval", "draft": "Draft",
                  "rejected": "Rejected", "sent_back": "Sent back", "any": "Any status"}
 
@@ -53,12 +59,37 @@ def ask(question, user_id):
         raise AiError("You do not have permission to see finance records", 403)
     check_daily_limit(user_id, FEATURE)
 
+    started = time.monotonic()
     today = (datetime.utcnow() + IST).date()
-    plan = ask_json(build_prompt(today), question, user_id, FEATURE)
+    raw = ask_json(build_prompt(today), question, user_id, FEATURE, max_tokens=900)
     try:
-        return run_plan(clean_plan(plan, today), access, user_id)
+        answer = run_steps(steps_of(raw), today, access, user_id)
     except CannotAnswer as exc:
+        log.info("Ask Finance could not answer: %s", question)  # shows which report to add next
         return {"message": str(exc)}
+    advice = finance_think.advise(question, answer, user_id, MAX_SECONDS - (time.monotonic() - started))
+    return {**answer, "advice": advice} if advice else answer
+
+
+def run_steps(steps, today, access, user_id):
+    """One step: its answer. Several: {parts, findings}, where a step that cannot be answered only says why."""
+    done = []
+    for raw in steps:
+        try:
+            plan = clean_plan(raw, today)
+            done.append((plan, run_plan(plan, access, user_id)))
+        except CannotAnswer as exc:
+            done.append((None, {"message": str(exc)}))
+    answers = [a for p, a in done if p]
+    if not answers:
+        raise CannotAnswer(done[0][1]["message"])
+    for plan, _ in done:
+        if plan and plan["not_covered"]:
+            log.info("Ask Finance left out: %s", plan["not_covered"])
+    if len(done) == 1:
+        return answers[0]
+    return {"parts": [a for _, a in done],
+            "findings": finance_think.together([(p["report"], any(p[k] is not None for k in NARROW), a) for p, a in done if p])}
 
 
 def _report_pages(report):
@@ -99,6 +130,9 @@ def run_plan(plan, access, user_id):
         filters.append(["Party", names([p.ledger_name for p in parties])])
     if plan["not_covered"]:
         notes.append(f"This part of the question is not applied: {plan['not_covered']}")
+
+    if plan.get("view_note"):
+        notes.append(plan["view_note"])
 
     vendor_ids = None if parties is None else [p.id for p in parties]
     if "types" in spec:
@@ -351,7 +385,7 @@ def _run_balances(plan, codes, vendor_ids, filters, notes):
 
 def _bank_rows(as_of, codes):
     signed = case((AccountingLedgerLine.dr_cr == "Dr", AccountingLedgerLine.amount), else_=-AccountingLedgerLine.amount)
-    stmt = (select(BankCash, func.sum(signed))
+    stmt = (select(BankCash.bank_account_number, func.coalesce(BankCash.bank_name, BankCash.bank_holder_name, BankCash.bank_code), func.sum(signed))
             .join(AccountingLedgerLine, AccountingLedgerLine.bank_cash_id == BankCash.id)
             .join(AccountingLedger, AccountingLedger.id == AccountingLedgerLine.posting_id)
             .where(AccountingLedgerLine.account_type == "BankCash", AccountingLedger.is_reversal.is_(False),
@@ -361,8 +395,7 @@ def _bank_rows(as_of, codes):
     if codes is not None:
         stmt = stmt.where(AccountingLedger.project_code.in_(codes))
     rows = []
-    for bank, amount in db.session.execute(stmt).all():
-        last = (bank.bank_account_number or "")[-4:]
-        name = bank.bank_name or bank.bank_holder_name or bank.bank_code
+    for account_no, name, amount in db.session.execute(stmt).all():
+        last = (account_no or "")[-4:]
         rows.append({"name": f"{name} (…{last})" if last else name, "amount": float(amount)})
     return rows

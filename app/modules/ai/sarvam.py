@@ -1,7 +1,8 @@
 """
 Sarvam AI (https://docs.sarvam.ai): one call that answers with a JSON object.
 
-Environment: SARVAM_API_KEY (required), SARVAM_MODEL, AI_DAILY_LIMIT_PER_USER.
+Environment: SARVAM_API_KEY (required), SARVAM_MODEL, AI_DAILY_LIMIT_PER_USER,
+AI_EXPLAIN=on (the AI may see figures and give a conclusion, see finance_think.py).
 """
 import json
 import logging
@@ -53,12 +54,12 @@ def check_daily_limit(user_id, feature):
         raise AiError(f"You have used all {limit} AI questions for today. Please try again tomorrow.", 429)
 
 
-def ask_json(system_prompt, user_message, user_id, feature, max_tokens=600):
+def ask_json(system_prompt, user_message, user_id, feature, max_tokens=600, timeout=TIMEOUT):
     """The model's answer as a dict; None when it is not a JSON object. Records the tokens used."""
     client = _get_client()
     model = os.getenv("SARVAM_MODEL") or DEFAULT_MODEL
     db.session.rollback()  # give the connection back: the call can take seconds
-    answer = _call(client, model, system_prompt, user_message, max_tokens)
+    answer = _call(client, model, system_prompt, user_message, max_tokens, timeout)
 
     usage = answer.usage
     db.session.add(AiUsage(
@@ -70,7 +71,7 @@ def ask_json(system_prompt, user_message, user_id, feature, max_tokens=600):
     return _json_object(answer.choices[0].message.content if answer.choices else None)
 
 
-def _call(client, model, system_prompt, user_message, max_tokens):
+def _call(client, model, system_prompt, user_message, max_tokens, timeout):
     refused = None
     with breaker("sarvam").protect():
         try:
@@ -81,7 +82,7 @@ def _call(client, model, system_prompt, user_message, max_tokens):
                 reasoning_effort="none",  # thinking is billed as output
                 max_tokens=max_tokens,
                 response_format={"type": "json_object"},
-                request_options={"max_retries": 0},
+                request_options={"max_retries": 0, "timeout_in_seconds": timeout},
             )
         except ApiError as exc:
             if exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500:

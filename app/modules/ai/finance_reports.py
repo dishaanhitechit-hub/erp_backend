@@ -17,7 +17,7 @@ from datetime import date
 from sqlalchemy import func, or_
 
 from app.extensions import db
-from app.models.accounting import AccountingLedger
+from app.models.accounting import AccountingLedger, AccountingLedgerLine
 from app.models.bankCash import BankCash
 from app.models.bankStatement import BankTransaction, BankTransactionLink
 from app.models.billPaymentReceipt import BillPaymentReceiptMaster
@@ -313,6 +313,154 @@ def _reconcile(ask):
                                     ["date", "Date", "date"], ["party", "Party", "text"]],
                         "rows": details[:LEDGER_ROWS], "totalRows": len(details)}]
     return out
+
+
+GSTIN = re.compile(r"\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]Z[0-9A-Z]")
+GST_TYPES = ("IGST", "CGST", "SGST")
+GST_RESULT = ("Not in ledger", "Different", "No bill", "Matched")  # the order they are listed in
+
+
+def _gst_documents(kind, codes):
+    """{(ledger source, id): row} of every approved document that should be on the GST accounts:
+    bills add GST, their debit / credit notes take it back."""
+    from sqlalchemy.orm import joinedload, selectinload
+    from app.models.creditNote import CreditNoteMaster
+    from app.models.debitNote import DebitNoteMaster
+    from app.models.saleBill import SaleBillMaster, SaleBillSource
+    from app.models.brrMaster import BrrMaster
+    from app.modules.finance.accounting.perpetual_inventory_config import PB_NO_VENDOR_PAYABLE_CATEGORIES
+    B, S = PurchaseBillMaster, SaleBillMaster
+    if kind == "purchase":
+        N = DebitNoteMaster
+        bills = (B.query.options(joinedload(B.vendor), selectinload(B.gst_lines)).outerjoin(BrrMaster, BrrMaster.id == B.brr_id)
+                 .filter(func.trim(func.coalesce(BrrMaster.order_category, "")).notin_(PB_NO_VENDOR_PAYABLE_CATEGORIES)))  # never posted
+        sources = ((B, bills, "purchase_bill", "PURCHASE_BILL", "purchase_bill_no", "processing_date", 1),
+                   (N, N.query.options(joinedload(N.vendor), selectinload(N.gst_lines)), "debit_note", "DEBIT_NOTE", "debit_note_no", "entry_date", -1))
+    else:
+        N = CreditNoteMaster
+        bills = S.query.options(joinedload(S.og_so), selectinload(S.sources).joinedload(SaleBillSource.og_so), selectinload(S.gst_lines))
+        sources = ((S, bills, "sale_bill", "SALE_BILL", "sale_bill_no", "invoice_date", 1),
+                   (N, N.query.options(joinedload(N.vendor), selectinload(N.gst_lines)), "credit_note", "CREDIT_NOTE", "credit_note_no", "entry_date", -1))
+    out = {}
+    for M, q, source, doc_type, no, day, sign in sources:
+        q = q.filter(M.workflow_status == "Approved", func.coalesce(M.status, "Active") == "Active")
+        if hasattr(M, "mode"):
+            q = q.filter(~func.coalesce(M.mode, "").ilike("%proforma%"))
+        if codes is not None:
+            q = q.filter(M.project_code.in_(codes))
+        for d in q:
+            tax = dict.fromkeys(GST_TYPES, 0.0)
+            for g in d.gst_lines:
+                if g.is_selected and g.gst_type in tax:
+                    tax[g.gst_type] += sign * float(g.gst_amount or 0)
+            if M is S:
+                party = next((o.debtor for o in [d.og_so, *(x.og_so for x in d.sources)] if o and o.debtor), None)
+            else:
+                party = d.vendor
+            out[source, d.id] = {
+                "docType": doc_type, "docId": d.id, "no": getattr(d, no), "day": getattr(d, day), "code": d.project_code,
+                "billNo": getattr(d, "vendor_bill_no", None), "partyId": party.id if party else None,
+                "party": party.ledger_name if party else None, "gstin": ((party.gstin if party else None) or "").strip().upper(),
+                "tax": tax, "basic": sign * float(d.basic_amount or 0), "header": sign * float(d.gst_amount or 0)}
+    return out
+
+
+def _gst_booked(kind, codes):
+    """{(ledger source, id): {tax, no, day, code}}: what stands on the input / output GST accounts."""
+    A, L = AccountingLedger, AccountingLedgerLine
+    wanted = "Input" if kind == "purchase" else "Output"
+    accounts = {i: t for i, (direction, t) in ledgers._gst_ccs().items() if direction == wanted}
+    plus = "Dr" if kind == "purchase" else "Cr"
+    q = (db.session.query(A.source_type, A.source_id, L.cc_id, func.min(A.voucher_no), func.min(A.posting_date), func.min(A.project_code),
+                          func.sum(db.case((L.dr_cr == plus, L.amount), else_=-L.amount)))
+         .join(A, A.id == L.posting_id)
+         .filter(L.account_type == "CC", L.cc_id.in_(list(accounts)), A.is_reversal.is_(False), A.is_reversed.is_(False))
+         .group_by(A.source_type, A.source_id, L.cc_id))
+    if codes is not None:
+        q = q.filter(A.project_code.in_(codes))
+    out = {}
+    for source, source_id, cc_id, no, day, code, amount in q:
+        row = out.setdefault((source, source_id), {"tax": defaultdict(float), "no": no, "day": day, "code": code})
+        row["tax"][accounts[cc_id]] += float(amount or 0)
+    return out, bool(accounts)
+
+
+def _gst_reconcile(ask):
+    """GST of each bill against the GST its posting put on the GST accounts."""
+    kind = "purchase" if ask.plan["report"] == "gst_reconcile_purchases" else "sale"
+    bill_word = "purchase bill" if kind == "purchase" else "sales invoice"
+    first, last = ask.period()
+    _amount_label(ask)
+    docs = _gst_documents(kind, ask.codes)
+    booked, has_accounts = _gst_booked(kind, ask.codes)
+    if not has_accounts:
+        return {"findings": [f"No account is marked as {'input' if kind == 'purchase' else 'output'} GST in the CC Code master, so there is nothing to match with."]}
+    wanted = None if ask.parties is None else {p.id for p in ask.parties}
+    names, rows = _project_names(), []
+    for key in {*docs, *booked}:
+        d, b = docs.get(key), booked.get(key)
+        day = (d or b)["day"]
+        if (first and day < first) or (last and day > last) or (wanted is not None and (d is None or d["partyId"] not in wanted)):
+            continue
+        tax, ledger = d["tax"] if d else {}, b["tax"] if b else {}
+        gst, held = round(sum(tax.values()), 2), round(sum(ledger.values()), 2)
+        if not gst and not held and not any(round(v, 2) for v in ledger.values()):
+            continue  # no GST on it at all
+        same = all(abs(tax.get(t, 0) - ledger.get(t, 0)) < 0.01 for t in {*tax, *ledger})
+        result = "No bill" if d is None else "Matched" if same else "Not in ledger" if b is None else "Different"
+        row = {"no": (d or b)["no"], "result": result, "gst": gst, "ledger": held, "difference": round(held - gst, 2),
+               "date": _iso(day), "project": names.get((d or b)["code"]) or (d or b)["code"],
+               **{t.lower(): round(tax.get(t, 0), 2) for t in GST_TYPES}}
+        if d:
+            row.update({k: d[k] for k in ("docType", "docId", "billNo", "party", "gstin", "basic", "header")})
+        else:
+            row.update(docType=SOURCE_DOC_TYPES.get(key[0]), docId=key[1], party=ledgers.SOURCE_TYPE_LABELS.get(key[0], key[0]))
+        if _amount_ok(ask, abs(gst) or abs(held)):
+            rows.append(row)
+    if not rows:
+        return {"findings": [f"No {bill_word} has GST in this period."]}
+
+    total, ledger = sum(r["gst"] for r in rows), sum(r["ledger"] for r in rows)
+    by_result = defaultdict(list)
+    for r in rows:
+        by_result[r["result"]].append(r)
+    bills = [r for r in rows if r["result"] != "No bill"]
+    findings = [f"{len(by_result['Matched'])} of {len(bills)} documents with GST match the ledger."]
+    for result, text in (("Not in ledger", "GST is on the document, but not in the ledger"),
+                         ("Different", "GST amount or type in the ledger is different"),
+                         ("No bill", f"GST is in the ledger, but not from a {bill_word} or its note (for example a journal)")):
+        if by_result[result]:
+            findings.append(f"{text}: {len(by_result[result])} document(s), {rupees(sum(r['difference'] for r in by_result[result]))}.")
+    wrong_total = [r for r in bills if abs(r["header"] - r["gst"]) >= 0.01]
+    if wrong_total:
+        findings.append(f"The GST total does not agree with the IGST / CGST / SGST lines on {len(wrong_total)} document(s): "
+                        f"{', '.join(r['no'] for r in wrong_total[:5])}.")
+    no_gstin = [r for r in bills if r["gst"] > 0 and not GSTIN.fullmatch(r["gstin"])]
+    if no_gstin:
+        findings.append(f"{len(no_gstin)} document(s) with {rupees(sum(r['gst'] for r in no_gstin))} GST have no valid GSTIN in the "
+                        f"{'vendor' if kind == 'purchase' else 'customer'} master.")
+    if kind == "purchase":
+        ask.notes.append("This matches your bills with your own ledger. To check the GST portal too, use the “Match GSTR-2B file” button.")
+    out = {"cards": [["GST on documents", total], ["GST in ledger", ledger], ["Difference", ledger - total]], "findings": findings}
+
+    figures = [["gst", "GST on bills", "amount"], ["ledger", "In ledger", "amount"], ["difference", "Difference", "amount"]]
+    if ask.plan["view"] in ("by_party", "by_month", "by_project"):
+        label, type_, key = {"by_party": ("Party", "text", lambda r: r["party"] or "No party"), "by_month": ("Month", "month", lambda r: r["date"][:7]),
+                             "by_project": ("Project", "text", lambda r: r["project"] or "No project")}[ask.plan["view"]]
+        groups = {}
+        for r in rows:
+            g = groups.setdefault(key(r), {"name": key(r), "count": 0, "gst": 0.0, "ledger": 0.0, "difference": 0.0})
+            g["count"] += 1
+            for k in ("gst", "ledger", "difference"):
+                g[k] = round(g[k] + r[k], 2)
+        lines = sorted(groups.values(), key=lambda g: g["name"]) if type_ == "month" else _sorted(ask, list(groups.values()), key="gst")
+        return {**out, **_table(ask, [["name", label, type_], ["count", "Documents", "number"], *figures], lines, ask.plan["limit"] or 100)}
+    rows = _sorted(ask, rows, key="gst", day="date", default="newest")
+    rows.sort(key=lambda r: GST_RESULT.index(r["result"]))  # what needs work comes first
+    columns = [["no", "Number", "link"], ["result", "Result", "text"], *figures, ["party", "Party", "text"], ["gstin", "GSTIN", "text"],
+               *([["billNo", "Vendor bill", "text"]] if kind == "purchase" else []), ["date", "Date", "date"], ["basic", "Basic", "amount"],
+               ["igst", "IGST", "amount"], ["cgst", "CGST", "amount"], ["sgst", "SGST", "amount"], ["project", "Project", "text"]]
+    return {**out, **_table(ask, columns, [_public(r, columns) for r in rows], ask.plan["limit"] or 100)}
 
 
 def _party_position(ask):
@@ -795,6 +943,7 @@ def _cash_flow(ask):
 
 
 RUNNERS = {
+    "gst_reconcile_purchases": _gst_reconcile, "gst_reconcile_sales": _gst_reconcile,
     "unpaid_purchases": _unpaid, "unpaid_sales": _unpaid, "party_position": _party_position,
     "reconcile_vendors": _reconcile, "reconcile_customers": _reconcile, "bank_reconciliation": _bank_reconciliation,
     "duplicate_bills": _duplicates, "books_check": _books_check, "profit_loss": _profit_loss, "expenses": _expenses,
