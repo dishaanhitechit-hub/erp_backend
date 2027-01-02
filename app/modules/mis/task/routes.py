@@ -184,6 +184,13 @@ def api_person_dashboard():
     return people.person_dashboard(request.args, get_jwt_identity())
 
 
+@mis_task_bp.route("/my-days", methods=["GET"])
+@jwt_required()
+def api_person_days():
+    # ?from= &to= (at most 62 days) &userId=<me or someone below me> &projectCode=<code>|company
+    return people.person_days(request.args, get_jwt_identity())
+
+
 @mis_task_bp.route("/people", methods=["GET"])
 @jwt_required()
 def api_people():

@@ -3,19 +3,22 @@ MIS — task dashboards.
 
   person_dashboard  one person: overdue / today / upcoming / no date / completed + the week's workload.
                     Everyone opens their own; a superior opens those of people below them.
+  person_days       the same person's tasks of a period (calendar view): scheduled, added or finished in it.
   people_overview   a superior's people: pending, delayed, completed per person, project and team.
 
 Who sees whom is decided only by service._scope (Organization Structure + project permissions). Every task
 is checked again on its own, so another project's work stays hidden even inside a person's dashboard.
 """
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
-from app.models.misTask import OPEN_STATUSES, MisTask, MisTaskMember, MisTaskSeries, _d, _t, local_to_utc
+from app.models.misTask import (
+    APP_TZ, OPEN_STATUSES, MisActivity, MisTask, MisTaskMember, MisTaskSeries, _d, _t, local_to_utc,
+)
 from app.models.og_team import Team
 from app.models.project_role import ProjectUserRole
 from app.models.user import User
@@ -28,6 +31,7 @@ _Err, _wrap, _uid = svc._Err, svc._wrap, svc._uid
 UPCOMING_DAYS = 14
 DONE_DAYS = 7
 WEEK = 7
+MAX_DAYS = 62
 
 
 # ─────────────────────────────── whose work ────────────────────────────
@@ -96,6 +100,42 @@ def _bucket(t, part, today):
 
 # ─────────────────────────────── one person ────────────────────────────
 
+def _local_day(at):
+    """Stored UTC → the local date."""
+    return at.replace(tzinfo=timezone.utc).astimezone(APP_TZ).date() if at else None
+
+
+def _given(task_ids):
+    """{task_id: when it was last given to its owner (UTC)} — only tasks given by somebody."""
+    return dict(db.session.query(MisActivity.entity_id, func.max(MisActivity.created_at)).filter(
+        MisActivity.entity_type == svc.ENTITY, MisActivity.action == "ASSIGNED", MisActivity.entity_id.in_(task_ids),
+    ).group_by(MisActivity.entity_id)) if task_ids else {}
+
+
+def _added(t, part, given):
+    """When the work came to this person. The first member of a chain made by Assign Next had it before."""
+    if part and not (part.user_id == t.owner_user_id == part.added_by):
+        return part.added_at
+    return given.get(t.id) or t.created_at
+
+
+def _person_rows(work, person_id, viewer, today):
+    """[(row, task, part)] of the tasks the viewer may see."""
+    work = [(t, part) for _, t, part in work if viewer.sees(t, person_id)]
+    given, out = _given([t.id for t, _ in work]), []
+    for t, part in work:
+        d = _row(t, part)
+        d["addedOn"] = _d(_local_day(_added(t, part, given)))
+        d["completedOn"] = _d(_local_day(part.completed_at if part else t.completed_at)) if d["status"] == "Done" else None
+        d["isOverdue"] = d["status"] != "Done" and t.is_overdue(today)
+        d["myPartWaiting"] = bool(part) and not svc._turn_ok(t, part)
+        if d["myPartWaiting"]:
+            now_with = svc._current_part(t)
+            d["withName"] = now_with.user.username if now_with and now_with.user else None
+        out.append((d, t, part))
+    return out
+
+
 def _row(t, part):
     return {
         "id": t.id, "taskCode": t.task_code, "title": t.title, "part": part.part if part else None,
@@ -115,13 +155,14 @@ def _row(t, part):
     }
 
 
-def _planned(person_id, project, viewer, today):
+def _planned(person_id, project, viewer, today, upto=None):
     """Coming dates of repeating tasks (no task exists yet)."""
+    upto = upto or today + timedelta(days=UPCOMING_DAYS)
     out = []
     for s in MisTaskSeries.query.filter_by(user_id=person_id, is_active=True):
         if not viewer.sees_series(s) or (project is not False and s.project_id != (project.id if project else None)):
             continue
-        for d in dates_of(s, today + timedelta(days=UPCOMING_DAYS)):
+        for d in dates_of(s, upto):
             if d > today:
                 out.append({"id": None, "seriesId": s.id, "title": s.title, "category": "solo", "status": "Planned",
                             "projectCode": s.project.project_code if s.project else None, "planned": True,
@@ -132,9 +173,8 @@ def _planned(person_id, project, viewer, today):
     return out
 
 
-@_wrap
-def person_dashboard(args, user_id):
-    user_id = _uid(user_id)
+def _whose(args, user_id):
+    """(viewer, person) of ?userId=; empty = me."""
     try:
         person_id = int(args.get("userId") or user_id)
     except ValueError:
@@ -143,21 +183,21 @@ def person_dashboard(args, user_id):
     person = db.session.get(User, person_id)
     if person is None or (person_id != user_id and person_id not in {u.id for u in viewer.people()}):
         raise _Err("You do not have access to this person's dashboard", 403)
+    return viewer, person
+
+
+@_wrap
+def person_dashboard(args, user_id):
+    user_id = _uid(user_id)
+    viewer, person = _whose(args, user_id)
+    person_id = person.id
     project, today = _project_arg(args.get("projectCode")), today_local()
 
     lists = {k: [] for k in ("overdue", "today", "upcoming", "noDate", "waiting", "completed")}
     since = local_to_utc(today - timedelta(days=DONE_DAYS - 1), time.min)
-    rows = []
-    for _, t, part in _work([person_id], project, since):
-        if viewer.sees(t, person_id):
-            d, where = _row(t, part), _bucket(t, part, today)
-            d["isOverdue"] = where == "overdue"
-            d["myPartWaiting"] = bool(part) and not svc._turn_ok(t, part)
-            if d["myPartWaiting"]:
-                now_with = svc._current_part(t)
-                d["withName"] = now_with.user.username if now_with and now_with.user else None
-            lists[where].append(d)
-            rows.append((d, t, part))
+    rows = _person_rows(_work([person_id], project, since), person_id, viewer, today)
+    for d, t, part in rows:
+        lists[_bucket(t, part, today)].append(d)
     from app.modules.mis.task.daily import with_completion
     solo = [(d, t) for d, t, part in rows if not part]
     with_completion([d for d, _ in solo], [t for _, t in solo])
@@ -188,6 +228,39 @@ def person_dashboard(args, user_id):
                    "toAccept": sum(1 for d, _, _ in rows if d["acceptStatus"] == "Pending" and d["status"] in OPEN_STATUSES)},
         "lists": lists, "workload": load,
     })
+
+
+@_wrap
+def person_days(args, user_id):
+    """One person's tasks of a period, finished ones included: scheduled in it, or given / finished in it."""
+    user_id = _uid(user_id)
+    lo, hi = svc._date(args.get("from"), "From"), svc._date(args.get("to"), "To")
+    if not lo or not hi or hi < lo or (hi - lo).days >= MAX_DAYS:
+        raise _Err(f"Choose a period of 1 to {MAX_DAYS} days")
+    viewer, person = _whose(args, user_id)
+    project, today = _project_arg(args.get("projectCode")), today_local()
+
+    a, b = local_to_utc(lo, time.min), local_to_utc(hi + timedelta(days=1), time.min)
+    inside = lambda col: and_(col >= a, col < b)                                               # noqa: E731
+    first, last = func.coalesce(MisTask.start_date, MisTask.due_date), func.coalesce(MisTask.due_date, MisTask.start_date)
+    dated = and_(first <= hi, last >= lo)
+    given = MisTask.id.in_(db.session.query(MisActivity.entity_id).filter(
+        MisActivity.entity_type == svc.ENTITY, MisActivity.action == "ASSIGNED", inside(MisActivity.created_at)))
+    base = [MisTask.is_deleted.is_(False), MisTask.work_item_type == "Task", MisTask.status != "Cancelled"]
+    if project is not False:
+        base.append(MisTask.project_id == project.id if project is not None else MisTask.project_id.is_(None))
+    opts = (joinedload(MisTask.project), joinedload(MisTask.creator), joinedload(MisTask.assigner))
+    work = [(person.id, t, None) for t in MisTask.query.options(*opts).filter(
+        *base, MisTask.is_team.is_(False), MisTask.owner_user_id == person.id,
+        or_(dated, inside(MisTask.created_at), inside(MisTask.completed_at), given))]
+    work += [(person.id, t, m) for m, t in db.session.query(MisTaskMember, MisTask).join(MisTask, MisTask.id == MisTaskMember.task_id)
+             .options(*opts).filter(*base, MisTask.is_team.is_(True), MisTaskMember.user_id == person.id,
+                                    MisTaskMember.is_removed.is_(False), MisTaskMember.status != "Closed",
+                                    or_(dated, inside(MisTask.created_at), inside(MisTaskMember.added_at),
+                                        inside(MisTaskMember.completed_at)))]
+    rows = [d for d, _, _ in _person_rows(work, person.id, viewer, today)]
+    rows += [r for r in _planned(person.id, project, viewer, today, hi) if r["dueDate"] >= lo.isoformat()]
+    return res("ok", {"today": today.isoformat(), "from": lo.isoformat(), "to": hi.isoformat(), "rows": rows})
 
 
 # ─────────────────────────────── my people ─────────────────────────────
