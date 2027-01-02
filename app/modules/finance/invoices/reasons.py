@@ -2,27 +2,36 @@
 Why a debit / credit note is made, and what each reason may do in the accounts.
 
 A note changes what the invoice was FOR, so it goes back to the accounts of that invoice. The reason
-decides how free the line is. A credit note only changes the sale, so it always stays on the invoice's
-own CC; what the client deducts for any other cause is a journal (ADFR):
+decides how free the line is. A credit note changes the sale, so it stays on the invoice's own CC.
+The exception is what the customer supplied and charges us for (CN-20, CN-21): that is our cost, the
+sale stays as it is. What the client deducts for any other cause is a journal (ADFR):
 
   account  INVOICE   only a CC of the invoice (rate, quantity, damage, return, correction)
            ANY_PL    a CC of the invoice, or another Profit & Loss CC: where the recovered cost was
                      booked (diesel, labour, plant …). Never a Balance Sheet CC.
+           COST      only a cost CC of the Profit & Loss, never the sale: Dr cost / Cr client. (Material
+                     received as Customer Supply enters stock at no cost, so it is not counted twice.)
   gst      RATE      starts at the invoice's rate; 0 = the tax stays as it is
            ZERO      starts at 0; the invoice's rate can be chosen
-           NEVER     a penalty is not a supply: always 0
+           NEVER     always 0: a penalty is not a supply, and the customer's supply does not change the
+                     GST of our own invoice
            (any other rate is refused: the tax follows the invoice)
+
+FITS: a reason that makes sense for material only, or for service / work only, is offered and accepted
+only on such an invoice (service.nature_of). Every other reason, and an invoice of unknown or mixed
+nature, is left alone: a reason is never hidden on a guess.
 
 TDS, retention, advances and payments made for somebody are no change of the sale or the cost. As a
 note they would lower P&L and GST, so they are commented out below: each one is a CC of its own, used
 in a journal on the invoice. NOT_A_NOTE is what an older note with such a code is told.
 """
-INVOICE, ANY_PL = "invoice", "any"
+INVOICE, ANY_PL, COST = "invoice", "any", "cost"
 RATE, ZERO, NEVER = "rate", "zero", "never"
 
 _FIX = (INVOICE, RATE)
 _RECOVER = (ANY_PL, ZERO)
 _PENALTY = (ANY_PL, NEVER)
+_SUPPLIED = (COST, NEVER)
 
 RULES = {
     "purchase": {
@@ -75,8 +84,26 @@ RULES = {
         # "CN-17": ("Subcontractor Recovery", ...),           CC ADFR
         "CN-18": ("Other Commercial Adjustment", INVOICE, ZERO),
         # "CN-19": ("Payment Made on Behalf of us", ...),     CC ARTH, or the vendor that was paid
+        "CN-20": ("Chargeable Materials Supply by Customer", *_SUPPLIED),
+        "CN-21": ("Chargeable Service by Customer", *_SUPPLIED),
     },
 }
+
+MATERIAL_RETURN = "DN-04"
+MATERIAL, SERVICE = "material", "service"
+FITS = {
+    "DN-01": MATERIAL, "DN-02": MATERIAL, "DN-04": MATERIAL,                       # shortage, damage, return
+    "DN-03": SERVICE, "DN-07": SERVICE, "DN-11": SERVICE, "DN-16": SERVICE,        # excess use, labour, stay, rework
+    "CN-05": MATERIAL,                                                             # return
+    "CN-04": SERVICE,                                                              # work deduction
+}
+
+
+def misfit(code, nature):
+    """What the reason is for, when that is not what the invoice is about; else None."""
+    only = FITS.get(code)
+    return only if only and nature and only != nature else None
+
 
 _ADVANCE = "Settle the vendor's advance with Advance Adjustment"
 NOT_A_NOTE = {
@@ -105,5 +132,5 @@ NOT_A_NOTE = {
 
 def reason_rows(kind):
     """What the form needs: the reasons to choose from, and the old ones with what to make instead."""
-    return ([{"code": c, "name": n, "account": a, "gst": g, "instead": None} for c, (n, a, g) in RULES[kind].items()]
-            + [{"code": c, "name": n, "account": INVOICE, "gst": ZERO, "instead": w} for c, (n, w) in NOT_A_NOTE[kind].items()])
+    return ([{"code": c, "name": n, "account": a, "gst": g, "instead": None, "only": FITS.get(c)} for c, (n, a, g) in RULES[kind].items()]
+            + [{"code": c, "name": n, "account": INVOICE, "gst": ZERO, "instead": w, "only": None} for c, (n, w) in NOT_A_NOTE[kind].items()])

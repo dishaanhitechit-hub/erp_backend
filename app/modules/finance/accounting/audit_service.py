@@ -187,11 +187,12 @@ def get_posting_audit(params):
         GROUP BY g.id HAVING SUM((gi.current_received_qty - COALESCE(b.billed,0)) * COALESCE(oi.rate,0)) > 0.5
         ORDER BY g.grn_date""", **p)
     unbilled_total = round(sum(_f(r["unbilled_value"]) for r in unbilled), 2)
-    # goods sent back to the vendor before billing (GIN return: Dr GRNC)
+    # goods sent back to the vendor before billing (GIN return: Dr GRNC), less the ones that were billed
+    # all the same and came back with a debit note (Cr GRNC)
     returned = _f(_one(f"""
-        SELECT COALESCE(SUM(l.amount),0) FROM accounting_ledger_lines l
+        SELECT COALESCE(SUM(CASE WHEN l.dr_cr='Dr' THEN l.amount ELSE -l.amount END),0) FROM accounting_ledger_lines l
         JOIN accounting_ledger a ON a.id=l.posting_id JOIN cc_codes c ON c.id=l.cc_id AND c.cc_code='GRNC'
-        WHERE {_ACTIVE} AND a.source_type='gin' AND l.dr_cr='Dr'{_proj('a', project_code)}""", **p))
+        WHERE {_ACTIVE} AND ((a.source_type='gin' AND l.dr_cr='Dr') OR (a.source_type='debit_note' AND l.dr_cr='Cr')){_proj('a', project_code)}""", **p))
     grnc = round(-cc_bal("GRNC"), 2)
     expected_grnc = round(unbilled_total - returned, 2)
     gap = round(grnc - expected_grnc, 2)

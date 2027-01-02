@@ -3,13 +3,14 @@ Picking an invoice on a debit note, credit note or journal: party → order → 
 still open on it. Figures and limits: balance.py.
 """
 
+from app.modules.billing.constants import SRN_CATEGORIES
 from app.response import res
 from app.utils.date_utils import fmt_date
 from .balance import (
     NOTE, active_invoices, figures, get_invoice, held_by_cc, invoice_date, party_of, public,
 )
 from .journal_link import DEAD, KIND, REF, ZERO, d2, journal_effect
-from .reasons import reason_rows
+from .reasons import MATERIAL, SERVICE, reason_rows
 
 GST_TYPES = ("IGST", "CGST", "SGST")
 
@@ -35,6 +36,28 @@ def orders_of(kind, bill):
     orders = {o.id: o for o in [bill.og_so, *(s.og_so for s in bill.sources)] if o}
     return [{"key": f"O{o.id}", "orderNo": o.order_no or o.erp_no, "erpNo": o.erp_no, "orderType": "Sale",
              "orderDate": fmt_date(o.og_sale_order_date), "title": o.order_title or ""} for o in orders.values()]
+
+
+# an order with one of these categories buys work, whichever order module it was made in
+SERVICE_ORDERS = SRN_CATEGORIES | {"Service_Order"}
+
+
+def nature_of(kind, bill):
+    """
+    'material' | 'service' | None (not known, or both on one invoice).
+    Purchase: what the order buys. Sale, or a purchase without order: the HSN / SAC of every line
+    (SAC = service, starts with 99).
+    """
+    if kind == "purchase" and bill.brr:
+        if bill.brr.pw_order_id or (bill.brr.order_type or "").upper() == "SRN":
+            return SERVICE
+        if bill.brr.order:
+            return SERVICE if (bill.brr.order.category_code or "").replace(" ", "_") in SERVICE_ORDERS else MATERIAL
+    codes = [(i.hsn_sac or "").strip() for i in bill.items]
+    if not codes or not all(c[:2].isdigit() for c in codes):
+        return None
+    natures = {SERVICE if c.startswith("99") else MATERIAL for c in codes}
+    return natures.pop() if len(natures) == 1 else None
 
 
 def _brief(kind, bill, f):
@@ -142,6 +165,7 @@ def invoice_detail(kind, bill, exclude_note=None, exclude_journal=None):
         **_brief(kind, bill, f),
         "remainingBasic": float(max(d2(bill.basic_amount) - f["_note_basic"], ZERO)),
         "remainingGst": float(max(d2(bill.gst_amount) - f["_note_gst"], ZERO)),
+        "nature": nature_of(kind, bill),                 # which reasons fit (reasons.FITS)
         "gstTypes": types, "gstPercent": float(percent) if types else 0.0,
         "ccs": ccs,
         "heldByCc": {str(k): float(v) for k, v in held_by_cc(kind, bill.id, exclude_journal).items() if v > 0},

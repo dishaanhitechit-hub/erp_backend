@@ -4,6 +4,10 @@ from datetime import datetime
 
 class DebitNoteMaster(db.Model):
     __tablename__ = "debit_note_master"
+    # DB/<project>/01: one number once per project (older plain numbers are left out)
+    __table_args__ = (db.Index("ix_debit_note_project_no", "project_code", "debit_note_no"),
+                      db.Index("ux_debit_note_project_no", "project_code", "debit_note_no", unique=True,
+                               postgresql_where=db.text("substr(debit_note_no, 1, 3) = 'DB/'"), sqlite_where=db.text("substr(debit_note_no, 1, 3) = 'DB/'")),)
 
     id              = db.Column(db.Integer, primary_key=True)
     debit_note_no   = db.Column(db.String(50), nullable=False)

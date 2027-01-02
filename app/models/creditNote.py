@@ -4,6 +4,10 @@ from datetime import datetime
 
 class CreditNoteMaster(db.Model):
     __tablename__ = "credit_note_master"
+    # CN/<project>/01: one number once per project (older plain numbers are left out)
+    __table_args__ = (db.Index("ix_credit_note_project_no", "project_code", "credit_note_no"),
+                      db.Index("ux_credit_note_project_no", "project_code", "credit_note_no", unique=True,
+                               postgresql_where=db.text("substr(credit_note_no, 1, 3) = 'CN/'"), sqlite_where=db.text("substr(credit_note_no, 1, 3) = 'CN/'")),)
 
     id               = db.Column(db.Integer, primary_key=True)
     credit_note_no   = db.Column(db.String(50), nullable=False)

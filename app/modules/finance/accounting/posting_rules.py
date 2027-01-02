@@ -1056,8 +1056,73 @@ def _post_contra_entry(source_id):
 # 10. Debit Note — reduces vendor payable
 # ---------------------------------------------------------------------------
 
+def _returned_then_billed(bill, exclude_note):
+    """
+    Value of goods on this bill that went back to the vendor BEFORE billing and were billed all the same.
+
+    Their cost was already taken back when they were returned (GIN: Dr GRNC / Cr cost), so GRN Clearing
+    holds them until the vendor's debit note comes. What earlier debit notes cleared is taken off.
+    """
+    from sqlalchemy import func
+    from app.extensions import db
+    from app.models.accounting import AccountingLedger as L, AccountingLedgerLine as LL
+    from app.models.brbMaster import BrbItem, BrbMaster
+    from app.models.cc_code import CCCode
+    from app.models.debitNote import DebitNoteMaster
+    from app.models.ginMaster import GinItem, GinMaster
+    from app.models.grnMaster import GrnItem, GrnMaster
+    from app.models.orderMaster import OrderItem
+    from app.models.purchaseBill import PurchaseBillMaster as PB
+    from .perpetual_inventory_config import GRNC_CC_CODE
+
+    if not bill or not bill.brr_id:
+        return Decimal("0")
+    value = func.sum(BrbItem.billing_qty * func.coalesce(OrderItem.rate, 0))
+    billed = (db.session.query(GrnItem.order_item_id, value)
+              .join(BrbItem, BrbItem.grn_item_id == GrnItem.id).join(OrderItem, OrderItem.id == GrnItem.order_item_id)
+              .join(BrbMaster, BrbMaster.id == BrbItem.brb_id).filter(BrbMaster.workflow_status == "Approved")
+              .group_by(GrnItem.order_item_id))
+    here = {i: _d(v) for i, v in billed.filter(BrbMaster.brr_id == bill.brr_id)}
+    if not here:
+        return Decimal("0")
+    in_books = (L.is_reversal.is_(False), L.is_reversed.is_(False))
+    returned = {i: _d(v) for i, v in db.session.query(GinItem.order_item_id, func.sum(LL.amount))
+                .join(LL, LL.source_line_id == GinItem.id).join(L, L.id == LL.posting_id)
+                .join(GinMaster, GinMaster.id == GinItem.gin_id)
+                .filter(L.source_type == "gin", L.source_id == GinMaster.id, *in_books, LL.dr_cr == "Cr",
+                        GinMaster.issue_category == "Return_to_Vendor", GinItem.order_item_id.in_(list(here)))
+                .group_by(GinItem.order_item_id)}
+    if not returned:                                     # nearly every note ends here
+        return Decimal("0")
+    received = {i: _d(v) for i, v in db.session.query(
+                    GrnItem.order_item_id, func.sum(GrnItem.current_received_qty * func.coalesce(OrderItem.rate, 0)))
+                .join(GrnMaster, GrnMaster.id == GrnItem.grn_id).join(OrderItem, OrderItem.id == GrnItem.order_item_id)
+                .filter(GrnItem.order_item_id.in_(list(returned)), GrnMaster.workflow_status == "Approved")
+                .group_by(GrnItem.order_item_id)}
+    tax_bills = (PB.workflow_status == "Approved", ~PB.mode.ilike("%proforma%"))
+    everywhere = {i: _d(v) for i, v in billed.join(PB, PB.brr_id == BrbMaster.brr_id)
+                  .filter(GrnItem.order_item_id.in_(list(returned)), *tax_bills)}
+    zero = Decimal("0")
+    # returned, less what the vendor still has not billed
+    open_ = {i: max(r - max(received.get(i, zero) - everywhere.get(i, zero), zero), zero) for i, r in returned.items()}
+    bills = {b for b, in db.session.query(PB.id).join(BrbMaster, BrbMaster.brr_id == PB.brr_id)
+             .join(BrbItem, BrbItem.brb_id == BrbMaster.id).join(GrnItem, GrnItem.id == BrbItem.grn_item_id)
+             .filter(GrnItem.order_item_id.in_(list(returned)))}
+    cleared = {b: _d(v) for b, v in db.session.query(DebitNoteMaster.purchase_bill_id, func.sum(LL.amount))
+               .join(L, db.and_(L.source_type == "debit_note", L.source_id == DebitNoteMaster.id))
+               .join(LL, LL.posting_id == L.id).join(CCCode, CCCode.id == LL.cc_id)
+               .filter(*in_books, LL.dr_cr == "Cr", CCCode.cc_code == GRNC_CC_CODE,
+                       DebitNoteMaster.purchase_bill_id.in_(bills), DebitNoteMaster.id != exclude_note)
+               .group_by(DebitNoteMaster.purchase_bill_id)}
+    of_bill = sum((min(v, here[i]) for i, v in open_.items()), zero) - cleared.get(bill.id, zero)
+    of_all = sum(open_.values(), zero) - sum(cleared.values(), zero)
+    return max(min(of_bill, of_all), zero).quantize(Decimal("0.01"))
+
+
 def _post_debit_note(source_id):
     from app.models.debitNote import DebitNoteMaster
+    from app.modules.finance.invoices.reasons import MATERIAL_RETURN
+    from .perpetual_inventory_config import GRNC_CC_CODE, material_cost_on_receipt
 
     dn = DebitNoteMaster.query.get(source_id)
     if not dn:
@@ -1076,9 +1141,22 @@ def _post_debit_note(source_id):
                       + (f", invoice {dn.purchase_bill.purchase_bill_no}" if dn.purchase_bill else ""),
         ))
 
-    # Cr CC-code (expense reversal) per item
+    # Cr CC-code (expense reversal) per item. Goods returned before they were billed already left the
+    # cost: that part clears GRN Clearing instead, or the cost would go down twice.
+    on_clearing = (_returned_then_billed(dn.purchase_bill, dn.id)
+                   if material_cost_on_receipt() and any(i.reason_code == MATERIAL_RETURN for i in dn.items) else Decimal("0"))
     for item in dn.items:
         amt = _d(item.basic_amount)
+        part = min(amt, on_clearing) if item.reason_code == MATERIAL_RETURN else Decimal("0")
+        if part > 0:
+            on_clearing -= part
+            amt -= part
+            lines.append(_cc_line(
+                GRNC_CC_CODE, "Cr", part,
+                project_code=dn.project_code,
+                source_line_id=item.id,
+                narration=f"Debit note {dn.debit_note_no}: {item.reason}, returned before billing",
+            ))
         if amt > 0:
             lines.append(_cc_line(
                 item.cc_code, "Cr", amt,

@@ -10,6 +10,7 @@ from app.models.creditNote import CreditNoteMaster, CreditNoteItem, CreditNoteGs
 from app.models.saleBill import SaleBillMaster
 from app.models.vendor import Vendor as VendorModel
 from app.response import res
+from app.modules.finance.invoices.note_numbers import save_error, set_number
 from app.modules.finance.invoices.notes import check_note, fill_note, invoice_payload, item_payload
 from app.utils.date_utils import parse_date, fmt_date
 from app.modules.work_flow import (
@@ -28,22 +29,6 @@ _MODULE = "credit_note"
 KIND = "sale"          # the invoice it is made on: rules in finance/invoices/notes.py
 
 
-
-
-def _generate_cn_no():
-    last = (
-        db.session.query(CreditNoteMaster.credit_note_no)
-        .order_by(CreditNoteMaster.id.desc())
-        .with_for_update()
-        .first()
-    )
-    num = 0
-    if last:
-        try:
-            num = int(last[0])
-        except Exception:
-            num = 0
-    return str(num + 1).zfill(3)
 
 
 def _build_cn_payload(cn):
@@ -108,7 +93,6 @@ def create_credit_note(data, user_id):
             return res("You are not authorized to create credit notes", [], 403)
 
         cn = CreditNoteMaster(
-            credit_note_no   = _generate_cn_no(),
             credit_note_uuid = str(_uuid.uuid4()),
             project_code     = project_code,
             debit_note_no   = data.get("debitNoteNo"),
@@ -119,6 +103,7 @@ def create_credit_note(data, user_id):
             locked           = False,
             created_by       = user_id,
         )
+        set_number(KIND, cn, data.get("noteNumber"))
         fill_note(KIND, cn, data)
 
         db.session.commit()
@@ -131,7 +116,8 @@ def create_credit_note(data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
+        message, code = save_error(KIND, e)
+        return res(message, [], code)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -224,6 +210,7 @@ def edit_credit_note(cn_id, data, user_id):
             cn.debit_note_no = data["debitNoteNo"] or None
         if data.get("debitNoteDate") is not None:
             cn.debit_note_date = parse_date(data["debitNoteDate"])
+        set_number(KIND, cn, data.get("noteNumber"))
         fill_note(KIND, cn, data)
 
         if cn.workflow_status == "Reback":
@@ -237,7 +224,8 @@ def edit_credit_note(cn_id, data, user_id):
 
     except Exception as e:
         db.session.rollback()
-        return res(str(e), [], 400 if isinstance(e, ValueError) else 500)
+        message, code = save_error(KIND, e)
+        return res(message, [], code)
 
 
 # ══════════════════════════════════════════════════════════════════

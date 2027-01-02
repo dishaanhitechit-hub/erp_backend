@@ -9,7 +9,7 @@ Debit note (purchase invoice) and credit note (sale invoice): one set of rules.
     a line at 0 % is a commercial adjustment that leaves the tax as it is;
   * the GST % is the invoice's rate or 0, never another one;
   * the reason decides the account (reasons.py): a CC of the invoice, and for a recovery also another
-    Profit & Loss CC; never more on a CC than the invoice has on it. TDS, retention, advances … are
+    Profit & Loss CC; what the customer supplied goes to a cost CC only; never more on a CC than the invoice has on it. TDS, retention, advances … are
     refused, they belong in a journal. Accounts:
         Debit note   Dr vendor   Cr CC (the cost goes down)   Cr GST input
         Credit note  Dr CC (the sale goes down)   Dr GST output   Cr client
@@ -26,8 +26,8 @@ from app.modules.finance.gst_amounts import note_gst
 from app.utils.date_utils import parse_entry_date, today_ist
 from .balance import NOTE, figures, lock_invoice
 from .journal_link import ZERO, d2
-from .reasons import ANY_PL, NEVER, NOT_A_NOTE, RULES
-from .service import GST_TYPES, accounts_of, gst_of
+from .reasons import ANY_PL, COST, NEVER, NOT_A_NOTE, RULES, misfit
+from .service import GST_TYPES, accounts_of, gst_of, nature_of
 
 CHILDREN = {"purchase": (DebitNoteItem, DebitNoteGst, "debit_note_id", "purchase_bill_id"),
             "sale": (CreditNoteItem, CreditNoteGst, "credit_note_id", "sale_bill_id")}
@@ -48,6 +48,12 @@ def _in_profit_and_loss(cc):
     return bool(cc.pl_linked) or bool(cc.group and cc.group.head_under == "Profit & Loss")
 
 
+def is_cost(cc):
+    """An expense account of the Profit & Loss (the same test as the P&L report)."""
+    from app.modules.finance.accounting.ledger_service import _pl_is_income
+    return _in_profit_and_loss(cc) and not _pl_is_income(cc.pl_group if cc.pl_linked and cc.pl_group else cc.group)
+
+
 def _rate(value):
     return f"{value.normalize():f}%"
 
@@ -60,6 +66,7 @@ def _read_items(kind, rows, bill, note_id):
     own = accounts_of(kind, bill, note_id)
     types, percent = gst_of(bill)
     rates = {r for c in own.values() for r in c["gstRates"]} or {percent}
+    nature = nature_of(kind, bill)
     on_cc = {}
     out = []
     for n, r in enumerate(rows, start=1):
@@ -69,13 +76,19 @@ def _read_items(kind, rows, bill, note_id):
         if r.get("reasonCode") not in RULES[kind]:
             raise ValueError(f"Line {n}: select the reason")
         reason, account, gst = RULES[kind][r["reasonCode"]]
+        only = misfit(r["reasonCode"], nature)
+        if only:
+            raise ValueError(f"Line {n}: {reason} is only for a {only} invoice, this is a {nature} invoice. "
+                             "Select another reason or the right invoice")
         cc = ccs.get(str(r.get("ccCode") or "").strip().upper())
         if not cc:
             raise ValueError(f"Line {n}: select the CC code the amount goes back to")
         mine = own.get(cc.cc_code.upper())
         if cc.gst_account_type or (not mine and (cc.status != "Active" or cc.is_system)):
             raise ValueError(f"Line {n}: CC code {cc.cc_code} can't be used on a {WORD[kind]}")
-        if not mine and own and account != ANY_PL:
+        if account == COST and not is_cost(cc):
+            raise ValueError(f"Line {n}: {reason} is our cost, the sale does not change. Select a cost CC, not {cc.cc_code}")
+        if not mine and own and account not in (ANY_PL, COST):
             raise ValueError(f"Line {n}: {reason} goes back to the CC of the invoice ({', '.join(c['ccCode'] for c in own.values())}), "
                              f"not to {cc.cc_code}")
         if not mine and not _in_profit_and_loss(cc):
