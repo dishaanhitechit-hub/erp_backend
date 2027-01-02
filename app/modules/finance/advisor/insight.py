@@ -1,8 +1,7 @@
 """
 AI advice on top of the alerts. Nothing waits for it: alerts and lists are complete without it.
 
-When: once a day, and again for a new critical alert, at most every `ai_gap_hours`. Only from the
-scheduled job or the "Analyse now" button, never when a page opens.
+When: only when an admin presses "Analyse now". Never by itself, and never when a page opens.
 Not at all when: the data is the same as last time (the saved advice is used again), the token budget
 of the day or month would be passed, or the AI is switched off.
 What is sent: one batch with the worst alerts and a few totals. Names of parties, projects and banks go as
@@ -14,9 +13,9 @@ import logging
 import os
 import re
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.extensions import db
 from app.models.aiUsage import AiUsage
@@ -25,7 +24,6 @@ from app.modules.ai import finance_think
 from app.modules.ai.sarvam import DEFAULT_MODEL, IST, AiError, ask_json
 from app.modules.finance.advisor import settings
 from app.modules.finance.advisor.engine import RANK, last_scan
-from app.utils import runtime_store
 
 log = logging.getLogger(__name__)
 
@@ -100,7 +98,9 @@ def last_advice():
 # ── budget ───────────────────────────────────────────────────────
 
 def tokens_used(since, feature=None):
-    q = db.session.query(func.coalesce(func.sum(AiUsage.input_tokens + AiUsage.output_tokens), 0)).filter(AiUsage.created_at >= since)
+    """Of the finance AI (Ask AI and this advice). All AI together has a budget in rupees: Settings > AI Usage."""
+    q = db.session.query(func.coalesce(func.sum(AiUsage.input_tokens + AiUsage.output_tokens), 0)).filter(
+        AiUsage.created_at >= since, or_(AiUsage.module.is_(None), AiUsage.module == "finance"))
     return int((q.filter(AiUsage.feature == feature) if feature else q).scalar())
 
 
@@ -126,23 +126,6 @@ def _fits(limits, need):
 
 def enabled(limits):
     return bool(limits["ai_enabled"] and os.getenv("SARVAM_API_KEY"))
-
-
-def analyse_if_due(limits):
-    if not enabled(limits):
-        return
-    last, now = last_advice(), datetime.utcnow()
-    day_start, _ = _starts()
-    tried = last.checked_at if last else None
-    daily = (now + IST).hour >= limits["ai_hour"] and (tried is None or tried < day_start)
-    fresh = tried is None or FinAlert.query.filter(FinAlert.status == "open", FinAlert.severity == "critical", FinAlert.first_seen > tried).first()
-    if daily or (fresh and (tried is None or now - tried >= timedelta(hours=limits["ai_gap_hours"]))):
-        if not runtime_store.claim("finance_advisor_ai_try", 3600, owner="scheduler"):
-            return  # the last try failed: not again and again every few minutes
-        try:
-            analyse(limits)
-        except AiError as exc:
-            log.info("Financial Advisor: no AI advice now: %s", exc)
 
 
 def analyse(limits=None, user_id=None):

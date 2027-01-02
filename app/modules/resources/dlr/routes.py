@@ -118,7 +118,7 @@ def api_dlr_labour_by_supplier(supplier_id):
 @dlr_bp.route("/labour-sheet-match/<int:supplier_id>", methods=["POST"])
 @login_required
 def api_dlr_labour_sheet_match(supplier_id):
-    return match_labour_sheet(supplier_id, request.files.get("file"))
+    return match_labour_sheet(supplier_id, request.files.get("file"), request.form.get("ai") == "1")
 
 
 @dlr_bp.route("/pw-orders-by-supplier/<int:supplier_id>", methods=["GET"])

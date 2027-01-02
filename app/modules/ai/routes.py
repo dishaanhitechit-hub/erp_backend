@@ -1,9 +1,11 @@
+import hashlib
+
 from flask import g, request, jsonify
-from flask_jwt_extended import jwt_required
+from flask_jwt_extended import get_jwt_identity, jwt_required
 from . import ai_bp
-from .client import ask_claude
 from .finance_ask import ask
 from .gstr2b import match
+from . import gateway, usage, usage_report
 from .sarvam import AiError
 from app.extensions import db
 from app.middleware.auth_middleware import login_required
@@ -37,19 +39,28 @@ def finance_gstr2b():
 
 # ── Project Budget Insights ───────────────────────────────────────────────────
 
+INSIGHT = {"type": "object", "properties": {"insight": {"type": "string", "description": "The bullet points, one per line"}},
+           "required": ["insight"], "additionalProperties": False}
+
+
 @ai_bp.route("/insights/project", methods=["POST"])
 @jwt_required()
 def project_budget_insights():
     """
     Body: { "project_code": "..." }
     Compares approved budget vs actual purchase spend per CC code.
-    Claude flags overruns, high burn rates, and gives warnings.
+    The AI flags overruns, high burn rates, and gives warnings.
     """
     data = request.get_json(silent=True) or {}
     project_code = data.get("project_code", "")
 
     if not project_code:
         return jsonify({"error": "project_code is required"}), 400
+    user_id = int(get_jwt_identity())
+    from app.modules.traceability.access import TraceAccess
+    if not TraceAccess(user_id).can_view(("budget_master",), [project_code]):
+        return jsonify({"error": "You do not have permission for the budget of this project",
+                        "message": "You do not have permission for the budget of this project"}), 403
 
     # Approved budget for this project (latest approved budget)
     budget_row = db.session.execute(
@@ -143,7 +154,6 @@ def project_budget_insights():
         "Give 3-4 bullet-point warnings or recommendations. Be concise and direct."
     )
     user_message = (
-        f"Project: {project_code}\n\n"
         f"Budget summary: {budget_summary}\n"
         f"Total actual purchase spend: ₹{total_actual_spend:,.2f} ({burn_pct}% of budget)\n"
         f"Total sale revenue billed: ₹{total_revenue:,.2f}\n\n"
@@ -152,7 +162,14 @@ def project_budget_insights():
         "Give budget health analysis, flag overruns, and suggest actions."
     )
 
-    insight = ask_claude(system_prompt, user_message, max_tokens=900)
+    # the page asks when it opens: as long as the figures are the same, the saved answer is used and nothing is paid
+    try:
+        insight = gateway.ask(
+            gateway.Task(feature="project_budget_insight", system=system_prompt, schema=INSIGHT, max_tokens=1500), text=user_message,
+            user_id=user_id, module="project_management", project_code=project_code,
+            cache_key=hashlib.sha256(user_message.encode()).hexdigest()).data["insight"]
+    except AiError as exc:
+        return jsonify({"error": str(exc), "message": str(exc)}), exc.code
     return jsonify({
         "project_code":       project_code,
         "budget_summary":     budget_summary,
@@ -162,3 +179,42 @@ def project_budget_insights():
         "actual_by_cc":       actuals,
         "insight":            insight,
     }), 200
+
+
+# ── AI usage, cost and limits (admins) ───────────────────────────────────────
+
+def _admin(fn, *args):
+    from app.middleware.role_middleware import role_of
+    if role_of(g.current_user["id"]) not in ("admin", "super_admin"):
+        return res("Only an admin can see the AI usage", [], 403)
+    try:
+        return res("ok", fn(*args))
+    except ValueError as exc:
+        return res(str(exc), [], 400)
+
+
+@ai_bp.route("/usage/overview", methods=["GET"])
+@login_required
+def usage_overview():
+    """?month=2027-01 — totals by user, module, organisation, project and model; budget; settings"""
+    return _admin(usage_report.overview, request.args.get("month"))
+
+
+@ai_bp.route("/usage/requests", methods=["GET"])
+@login_required
+def usage_requests():
+    """?month &page &userId &module &status — every request, the newest first"""
+    return _admin(usage_report.requests, request.args)
+
+
+@ai_bp.route("/usage/suggestions", methods=["GET"])
+@login_required
+def usage_suggestions():
+    """?month &page &decision — what the AI layer proposed and what the users saved"""
+    return _admin(usage_report.suggestions, request.args)
+
+
+@ai_bp.route("/usage/settings", methods=["PUT"])
+@login_required
+def usage_settings():
+    return _admin(lambda: usage.save_settings(request.get_json(silent=True), g.current_user["id"]) and usage.describe_settings())

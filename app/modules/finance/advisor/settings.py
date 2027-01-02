@@ -26,8 +26,6 @@ FIELDS = {
     "margin_drop_points": (10, 1, 100, "Profit", "Alert when the profit margin falls by (points)"),
     "loan_days": (90, 1, 3650, "Loans", "Loan between projects is old after (days)"),
     "ai_enabled": (1, 0, 1, "AI advice", "AI advice on (1) or off (0)"),
-    "ai_hour": (8, 0, 23, "AI advice", "Daily analysis from (hour, 0 to 23)"),
-    "ai_gap_hours": (4, 1, 72, "AI advice", "For new critical alerts, analyse again after (hours)"),
     "ai_daily_tokens": (20000, 0, 10**7, "AI advice", "Most tokens per day for this advice"),
     "ai_monthly_tokens": (300000, 0, 10**8, "AI advice", "Most tokens per month for this advice"),
     "ai_total_monthly_tokens": (3000000, 0, 10**9, "AI advice", "Most tokens per month, Ask AI included"),

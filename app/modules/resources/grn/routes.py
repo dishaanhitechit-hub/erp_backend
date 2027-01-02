@@ -132,6 +132,60 @@ def api_bulk_grn_import():
 
 
 # ==========================================
+# READ A SUPPLIER'S DOCUMENT (AI) — proposes the form's values, saves no GRN
+# ==========================================
+
+def _ai(fn, *args):
+    """fn(*args) as an answer; a problem for the user comes as AiError."""
+    from app.modules.ai.usage import AiError
+    from app.response import res
+    try:
+        return res("ok", fn(*args))
+    except AiError as exc:
+        return res(str(exc), [], exc.code)
+
+
+@grn_bp.route("/ai/status", methods=["GET"])
+@jwt_required()
+def api_grn_ai_status():
+    from app.modules.resources.grn import ai_entry
+    return _ai(ai_entry.status)
+
+
+@grn_bp.route("/ai/read", methods=["POST"])
+@jwt_required()
+def api_grn_ai_read():
+    """Form: file, projectCode, careful=1 (read twice, costs more). Answer: {jobId}; ask /ai/read/<jobId> for the result."""
+    from app.modules.resources.grn import ai_entry
+    return _ai(lambda: {"jobId": ai_entry.start_read(request.files.get("file"), request.form.get("projectCode"), int(get_jwt_identity()),
+                                                     request.form.get("careful") == "1")})
+
+
+@grn_bp.route("/ai/read/<string:job_id>", methods=["GET"])
+@jwt_required()
+def api_grn_ai_result(job_id):
+    from app.modules.ai import jobs
+    return _ai(jobs.state, job_id, int(get_jwt_identity()))
+
+
+@grn_bp.route("/ai/match", methods=["POST"])
+@jwt_required()
+def api_grn_ai_match():
+    """{suggestionId, projectCode, vendorId, orderId}: compared again after the user's choice. No AI call."""
+    from app.modules.resources.grn import ai_entry
+    data = request.get_json(silent=True) or {}
+    return _ai(ai_entry.rematch, data.get("suggestionId"), data.get("projectCode"), int(get_jwt_identity()), data.get("vendorId"), data.get("orderId"))
+
+
+@grn_bp.route("/ai/discard", methods=["POST"])
+@jwt_required()
+def api_grn_ai_discard():
+    from app.modules.resources.grn import ai_entry
+    data = request.get_json(silent=True) or {}
+    return _ai(ai_entry.discard, data.get("suggestionId"), data.get("projectCode"), int(get_jwt_identity()))
+
+
+# ==========================================
 # LIST
 # ==========================================
 

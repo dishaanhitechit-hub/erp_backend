@@ -622,7 +622,7 @@ def get_labour_by_supplier(supplier_id):
 
 # ── MATCH WORKERS FROM AN UPLOADED LABOUR SHEET ──────────────────
 
-def match_labour_sheet(supplier_id, file):
+def match_labour_sheet(supplier_id, file, use_ai=False):
     """Read worker names from a labour sheet (PDF / photo) and match them to
     the supplier's workers. Nothing is saved."""
     from app.modules.resources.dlr.sheet_reader import SheetError, match_names, read_sheet_names
@@ -636,7 +636,7 @@ def match_labour_sheet(supplier_id, file):
 
     try:
         read = read_sheet_names(file.read(), file.filename,
-                                designations={w.get("category") for w in workers})
+                                designations={w.get("category") for w in workers}, use_ai=use_ai)
     except SheetError as exc:
         return res(str(exc), None, 400)
 

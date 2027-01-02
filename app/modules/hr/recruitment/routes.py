@@ -5,7 +5,7 @@ from app.response import res
 from .service import (
     get_job_openings, upload_job_picture, create_job_opening, update_job_opening,
     get_candidates, create_candidate, update_candidate, move_stage,
-    get_candidate_detail, parse_cv_upload, update_candidate_cv, check_duplicates,
+    get_candidate_detail, parse_cv_upload, update_candidate_cv, read_candidate_cv, check_duplicates,
     get_meta, get_pipeline_stats, get_offer_letter_data,
     get_interviews, create_interview, update_interview,
 )
@@ -80,7 +80,9 @@ def api_candidate_detail(candidate_id):
 @jwt_required()
 @page_permission("recruitment", "EDIT", hr=True)
 def api_parse_cv():
-    return parse_cv_upload(request.files.get("file"), request.form.get("job_opening_id") or None)
+    """Form: file, job_opening_id. ai=1 and resume_url: "Read with AI" was pressed for a file that is stored."""
+    return parse_cv_upload(request.files.get("file"), request.form.get("job_opening_id") or None,
+                           request.form.get("ai") == "1", request.form.get("resume_url") or None)
 
 
 @recruitment_bp.route("/candidates/<int:candidate_id>/cv", methods=["POST"])
@@ -88,6 +90,13 @@ def api_parse_cv():
 @page_permission("recruitment", "EDIT", hr=True)
 def api_candidate_cv(candidate_id):
     return update_candidate_cv(candidate_id, request.files.get("file"))
+
+
+@recruitment_bp.route("/candidates/<int:candidate_id>/cv/read", methods=["POST"])
+@jwt_required()
+@page_permission("recruitment", "EDIT", hr=True)
+def api_candidate_cv_read(candidate_id):
+    return read_candidate_cv(candidate_id)
 
 
 @recruitment_bp.route("/candidates/check-duplicates", methods=["POST"])

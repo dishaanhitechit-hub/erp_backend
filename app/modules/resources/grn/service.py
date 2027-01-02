@@ -464,6 +464,11 @@ def create_grn(data, user_id, files=None):
 
             db.session.add(grn_item)
 
+        if data.get("aiSuggestionId"):      # filled from a document: keep what was proposed beside what was saved
+            from app.modules.resources.grn.ai_entry import decide
+            db.session.flush()
+            decide(data["aiSuggestionId"], grn, data, items, user_id)
+
         db.session.commit()
 
         return res(

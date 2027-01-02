@@ -3,21 +3,18 @@
 read_photo(jpeg)          → what is in one site photo (structured)
 write_report(day_input)   → the day's report (structured)
 
-Provider is chosen with AI_PROVIDER in the server's .env:
-  claude (default)  — Claude API (needs ANTHROPIC_API_KEY)
-  local             — a model on this server (not built yet; photos stay "skipped")
-  off               — no AI; photos are kept, report is written by hand
-
-Models (Claude): DPR_VISION_MODEL (default claude-haiku-5-5) reads photos,
-DPR_REPORT_MODEL (default claude-sonnet-5-5) writes the report.
+Both go to Sarvam through app/modules/ai/gateway.py (limits, cost, records).
+AI_PROVIDER=off in the server's .env: no AI; photos are kept, the report is
+written by hand.
 """
 
-import base64
 import json
-import logging
-import os
 
-logger = logging.getLogger(__name__)
+from app.modules.ai import gateway, sarvam
+from app.modules.ai.documents import as_jpeg
+from app.modules.ai.usage import AiError
+
+PHOTO_SIDE = 1600       # pixels: enough to count people and see helmets
 
 
 class AiUnavailable(RuntimeError):
@@ -25,19 +22,15 @@ class AiUnavailable(RuntimeError):
 
 
 class AiFailed(RuntimeError):
-    """The AI call itself failed (network, refusal, bad output)."""
+    """The AI call itself failed (network, refusal, bad output). retry: it may work later."""
+
+    def __init__(self, message, retry=False):
+        super().__init__(message)
+        self.retry = retry
 
 
-def provider():
-    return (os.getenv("AI_PROVIDER") or "claude").strip().lower()
-
-
-def vision_model():
-    return os.getenv("DPR_VISION_MODEL") or "claude-haiku-5-5"
-
-
-def report_model():
-    return os.getenv("DPR_REPORT_MODEL") or "claude-sonnet-5-5"
+def model():
+    return sarvam.chat_model()
 
 
 # ── Schemas (structured output: the reply is always valid JSON of this shape) ──
@@ -182,6 +175,8 @@ You get, as JSON, everything recorded on site for one day: what the AI saw in ea
 (with photo id, time, location on site and who took it) and the site records entered in the ERP \
 (daily labour report, concrete pours, materials received, machinery log entries, hindrances).
 
+A photo whose "seen" is null was not looked at: use only its caption and location, never guess what it shows.
+
 Write the report from that data only:
 - summary: 2-3 plain sentences — the main work done, anything that needs the reader's attention \
 (delays, hindrances, high-severity safety issues). No greetings.
@@ -202,58 +197,22 @@ report short. Use plain English that a site engineer would use; Indian units (cu
 as given."""
 
 
-def _client():
-    if provider() == "off":
-        raise AiUnavailable("AI is switched off (AI_PROVIDER=off)")
-    if provider() == "local":
-        raise AiUnavailable("Local AI is not set up yet (AI_PROVIDER=local)")
-    if provider() != "claude":
-        raise AiUnavailable(f"Unknown AI_PROVIDER: {provider()}")
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise AiUnavailable("ANTHROPIC_API_KEY is not set on the server")
-    from app.modules.ai.client import get_client
-
-    return get_client()
-
-
-def _structured_call(model, system, content, schema, max_tokens, effort):
-    """One Messages call whose reply is JSON matching `schema`."""
-    import anthropic
-    from app.modules.ai.client import call_with_breaker
-    from app.utils.resilience import ServiceUnavailableError
-
-    # photo reading / report writing may take longer than a chat answer
-    client = _client().with_options(timeout=float(os.getenv("DPR_AI_TIMEOUT_SECONDS") or 90))
+def _ask(task, *, user_id, project_code, **what):
+    if not sarvam.available():
+        raise AiUnavailable("AI is switched off or not set up on the server")
     try:
-        msg = call_with_breaker(lambda: client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": content}],
-            # output_config isn't a named argument in the SDK version pinned here, so send it raw.
-            extra_body={"output_config": {"format": {"type": "json_schema", "schema": schema}, "effort": effort}},
-        ))
-    except ServiceUnavailableError as e:
-        raise AiFailed("AI service is temporarily unavailable — will retry") from e
-    except anthropic.RateLimitError as e:
-        raise AiFailed(f"AI is busy (rate limit) — will retry: {e}") from e
-    except anthropic.APIStatusError as e:
-        raise AiFailed(f"AI error {e.status_code}: {getattr(e, 'message', e)}") from e
-    except anthropic.APIConnectionError as e:
-        raise AiFailed(f"Could not reach the AI service: {e}") from e
-
-    if msg.stop_reason == "refusal":
-        raise AiFailed("The AI declined to read this photo")
-    if msg.stop_reason == "max_tokens":
-        raise AiFailed("The AI reply was cut off")
-    text = next((b.text for b in msg.content if getattr(b, "type", "") == "text"), "")
-    try:
-        return json.loads(text)
-    except (TypeError, ValueError) as e:
-        raise AiFailed("The AI reply was not valid JSON") from e
+        return gateway.ask(task, **what, user_id=user_id, module="project_management", project_code=project_code).data
+    except AiError as exc:
+        if exc.code == 429:         # the month's budget: nothing is wrong with the photo
+            raise AiUnavailable(str(exc)) from exc
+        raise AiFailed(str(exc), exc.retry) from exc
 
 
-def read_photo(jpeg: bytes, context: dict):
+PHOTO_TASK = gateway.Task(feature="site_photo", system=PHOTO_SYSTEM, schema=PHOTO_SCHEMA, max_tokens=4000)
+REPORT_TASK = gateway.Task(feature="daily_progress_report", system=REPORT_SYSTEM, schema=REPORT_SCHEMA, max_tokens=16000)
+
+
+def read_photo(jpeg: bytes, context: dict, user_id=None, project_code=None):
     """What is in one site photo. `context`: caption, sub_location, taken_at (all optional)."""
     hints = []
     if context.get("caption"):
@@ -262,17 +221,9 @@ def read_photo(jpeg: bytes, context: dict):
         hints.append(f"Location on site: {context['sub_location']}")
     if context.get("taken_at"):
         hints.append(f"Taken at: {context['taken_at']}")
-    content = [
-        {
-            "type": "image",
-            "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode()},
-        },
-        {"type": "text", "text": "\n".join(hints) or "Review this site photo."},
-    ]
-    return _structured_call(vision_model(), PHOTO_SYSTEM, content, PHOTO_SCHEMA, max_tokens=4000, effort="low")
+    return _ask(PHOTO_TASK, text="\n".join(hints) or "Review this site photo.", jpeg=as_jpeg(jpeg, PHOTO_SIDE), user_id=user_id, project_code=project_code)
 
 
-def write_report(day_input: dict):
+def write_report(day_input: dict, user_id=None, project_code=None):
     """The day's report from photos + site records (see service.build_day_input)."""
-    content = [{"type": "text", "text": json.dumps(day_input, ensure_ascii=False, default=str)}]
-    return _structured_call(report_model(), REPORT_SYSTEM, content, REPORT_SCHEMA, max_tokens=16000, effort="medium")
+    return _ask(REPORT_TASK, text=json.dumps(day_input, ensure_ascii=False, default=str), user_id=user_id, project_code=project_code)

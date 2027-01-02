@@ -272,7 +272,8 @@ def upload_photos(project_code, files, metas, user):
             width=prepared["width"],
             height=prepared["height"],
             sha256=prepared["sha256"],
-            ai_status="pending",
+            ai_status="skipped",        # kept only; the AI looks at it when somebody asks
+            ai_error="Not read by AI yet",
             uploaded_by=user["id"],
         )
         if dup:  # same photo was deleted before — reuse the row's unique hash slot
@@ -283,8 +284,6 @@ def upload_photos(project_code, files, metas, user):
         saved.append(p)
 
     db.session.commit()
-    for p in saved:
-        queue_photo(p.id)
     return res(
         f"{len(saved)} photo(s) saved" + (f", {len(skipped)} skipped" if skipped else ""),
         {"photos": [photo_dict(p) for p in saved], "skipped": skipped},
@@ -318,16 +317,10 @@ def edit_photo(photo_id, data, user):
         return res("Access denied", [], 403)
     if _report_locked(p.project_code, p.report_date):
         return res("The report for this day is already submitted", [], 400)
-    changed = False
     for key, col, size in (("caption", "caption", 500), ("subLocation", "sub_location", 200)):
         if key in data:
             setattr(p, col, (data.get(key) or "").strip()[:size] or None)
-            changed = True
-    if changed and data.get("reanalyse", True) and p.ai_status in ("done", "failed", "skipped"):
-        p.ai_status = "pending"
     db.session.commit()
-    if p.ai_status == "pending":
-        queue_photo(p.id)
     return res("Photo updated", photo_dict(p), 200)
 
 
@@ -358,6 +351,28 @@ def reanalyse_photo(photo_id, user):
     db.session.commit()
     queue_photo(p.id)
     return res("Photo queued for AI", photo_dict(p), 200)
+
+
+def read_day_photos(project_code, day, user):
+    """"Read photos with AI": every photo of the day that the AI has not read yet."""
+    project = _project(project_code)
+    if not project:
+        return res("Project not found", [], 404)
+    if not can_add(project, user):
+        return res("Access denied", [], 403)
+    if day is None:
+        return res("date required (YYYY-MM-DD)", [], 400)
+    if _report_locked(project_code, day):
+        return res("The report for this day is already submitted", [], 400)
+    photos = SitePhoto.query.filter(SitePhoto.project_code == project_code, SitePhoto.report_date == day, SitePhoto.status == "Active",
+                                    SitePhoto.ai_status.in_(("skipped", "failed"))).all()
+    ids = [p.id for p in photos]
+    for p in photos:
+        p.ai_status, p.ai_error = "pending", None
+    db.session.commit()
+    for pid in ids:
+        queue_photo(pid)
+    return res(f"AI is reading {len(ids)} photo(s)" if ids else "All photos are read already", {"queued": len(ids)}, 200)
 
 
 # ── AI reading of photos (background) ─────────────────────────────
@@ -408,20 +423,19 @@ def process_photo(photo_id):
             "caption": p.caption,
             "sub_location": p.sub_location,
             "taken_at": p.taken_at.strftime("%d %b %Y %H:%M") if p.taken_at else None,
-        })
+        }, user_id=p.uploaded_by, project_code=p.project_code)
     except ai.AiUnavailable as e:
         p.ai_status, p.ai_error = "skipped", str(e)
         db.session.commit()
         return
     except ai.AiFailed as e:
         # Busy/network errors go back to the queue for the sweeper; others stay failed.
-        retry = "rate limit" in str(e) or "reach the AI" in str(e) or "AI error 5" in str(e)
-        p.ai_status, p.ai_error = ("pending" if retry else "failed"), str(e)
+        p.ai_status, p.ai_error = ("pending" if e.retry else "failed"), str(e)
         db.session.commit()
         return
 
     p.ai_status, p.ai_result, p.ai_error = "done", result, None
-    p.ai_at, p.ai_model = datetime.utcnow(), ai.vision_model()
+    p.ai_at, p.ai_model = datetime.utcnow(), ai.model()
     db.session.commit()
     _maybe_safety_alert(p)
 
@@ -567,12 +581,12 @@ def _parse_day(value):
         return None
 
 
-def generate_report(project_code, day, user=None, auto=False):
-    """Write (or rewrite) the day's report with AI. Keeps it a Draft for review."""
+def generate_report(project_code, day, user):
+    """Write (or rewrite) the day's report with AI, when somebody presses the button. Keeps it a Draft for review."""
     project = _project(project_code)
     if not project:
         return res("Project not found", [], 404)
-    if user is not None and not can_add(project, user):
+    if not can_add(project, user):
         return res("You can't write the DPR in this project", [], 403)
     if day is None:
         return res("date required (YYYY-MM-DD)", [], 400)
@@ -582,19 +596,17 @@ def generate_report(project_code, day, user=None, auto=False):
     report = DailyProgressReport.query.filter_by(project_code=project_code, report_date=day).first()
     if report and report.workflow_status not in EDITABLE + ("Rejected",):
         return res(f"The report is already {report.workflow_status}", report_dict(report), 400)
-    if auto and report and report.edited:
-        return res("Kept the engineer's edited report", report_dict(report), 200)
 
     _, photos, day_input = build_day_input(project_code, day)
     records = day_input["site_records"]
     if not photos and not any(records[k] for k in ("labour", "concrete", "materials_received", "machinery_log", "hindrances")):
         return res("Nothing recorded on site for this day yet — add photos first", [], 400)
     waiting = sum(1 for p in photos if p.ai_status in ("pending", "working"))
-    if waiting and not auto:
+    if waiting:
         return res(f"{waiting} photo(s) are still being read by AI — try again in a minute", {"waiting": waiting}, 409)
 
     try:
-        out = ai.write_report(day_input)
+        out = ai.write_report(day_input, user_id=user["id"], project_code=project_code)
     except ai.AiUnavailable as e:
         return res(f"AI is not available: {e}", [], 503)
     except ai.AiFailed as e:
@@ -614,7 +626,7 @@ def generate_report(project_code, day, user=None, auto=False):
             dpr_uuid=str(_uuid.uuid4()),
             project_code=project_code,
             report_date=day,
-            created_by=user["id"] if user else None,
+            created_by=user["id"],
         )
         db.session.add(report)
     elif report.workflow_status == "Rejected":
@@ -628,10 +640,10 @@ def generate_report(project_code, day, user=None, auto=False):
     report.photo_count = len(photos)
     report.highlight_photo_ids = _ids(out.get("highlight_photo_ids"))[:6]
     report.generated_at = datetime.utcnow()
-    report.generated_by = "auto" if auto else "manual"
-    report.ai_model = ai.report_model()
+    report.generated_by = "manual"
+    report.ai_model = ai.model()
     report.edited = False
-    report.updated_by = user["id"] if user else report.updated_by
+    report.updated_by = user["id"]
     db.session.commit()
     return res("Report written — review and submit", report_dict(report), 200)
 
@@ -896,40 +908,3 @@ def by_uuid(report_uuid):
         "photos": [{k: v for k, v in photo_dict(p).items() if k in public} for p in photos],
         "siteRecords": day_records(r.project_code, r.report_date),
     }, 200)
-
-
-# ══════════════════════════════════════════════════════════════════
-# Scheduler: write the day's drafts in the evening
-# ══════════════════════════════════════════════════════════════════
-
-def auto_generate_today():
-    day = ph.now_ist().date()
-    codes = [r[0] for r in db.session.execute(
-        text("SELECT DISTINCT project_code FROM site_photos WHERE report_date = :d AND status = 'Active'"),
-        {"d": day},
-    ).fetchall()]
-    done = 0
-    for code in codes:
-        try:
-            # Read any photos still waiting before writing.
-            for (pid,) in db.session.execute(
-                text("SELECT id FROM site_photos WHERE project_code = :pc AND report_date = :d "
-                     "AND status = 'Active' AND ai_status = 'pending'"),
-                {"pc": code, "d": day},
-            ).fetchall():
-                process_photo(pid)
-            body, status = generate_report(code, day, user=None, auto=True)
-            if status == 200 and body["data"] and not body["data"].get("edited"):
-                done += 1
-                r = DailyProgressReport.query.get(body["data"]["id"])
-                project = _project(code)
-                _notify(
-                    _recipients(code),
-                    f"Today's DPR is ready — {project.project_name if project else code}",
-                    (r.summary or "")[:200] + " Review and submit.",
-                    {"module": MODULE_CODE, "id": r.id, "date": _iso(day)},
-                )
-        except Exception:
-            logger.exception("DPR auto-generate failed for %s", code)
-            db.session.rollback()
-    return done

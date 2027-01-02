@@ -416,11 +416,23 @@ def book_errors(f):
                            for d in c["detail"] if d.get("voucher_no")], action="Open Accounting Health to see and correct them.")
 
 
+def ai_spending(f):
+    """The AI budget of the month (Settings > AI Usage)."""
+    from app.modules.ai import usage
+    b = usage.budget_state()
+    if b["level"]:
+        full = b["level"] == 2
+        yield _alert(f"{f.today:%Y-%m}", "critical" if full else "high",
+                     f"AI budget of this month is used up ({rupees(b['spent'])})" if full else f"{b['percent']:g}% of this month's AI budget is used",
+                     f"{rupees(b['spent'])} of {rupees(b['budget'])}." + (" Documents and questions are not sent to the AI until next month." if full else ""),
+                     b["spent"], 99, action="See who and what used it under Settings > AI Usage, or change the budget there.")
+
+
 RULES = {
     "price_rise": price_rise, "stock_cost": stock_cost, "cash_shortage": cash_shortage, "overdue_payments": overdue_payments,
     "overdue_collections": overdue_collections, "double_payments": double_payments, "large_payments": large_payments,
     "duplicate_bills": duplicate_bills, "unusual_expenses": unusual_expenses, "project_losses": project_losses,
-    "old_loans": old_loans, "book_errors": book_errors,
+    "old_loans": old_loans, "book_errors": book_errors, "ai_spending": ai_spending,
 }
 
 

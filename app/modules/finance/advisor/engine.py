@@ -35,6 +35,7 @@ from app.models.purchaseBill import PurchaseBillMaster
 from app.models.saleBill import SaleBillMaster
 from app.models.saleReceiptBilling import SaleReceiptBillingMaster
 from app.models.stockLedger import StockBatch
+from app.modules.ai import usage
 from app.modules.finance.advisor import rules, settings
 from app.modules.finance.invoices.journal_link import DEAD
 from app.utils import runtime_store
@@ -61,6 +62,7 @@ def data_fingerprint(today, limits):
         parts.append(f"{M.__tablename__}:{db.session.execute(select(func.count(), func.max(M.id), func.max(stamp)).select_from(M)).one()}")
     A = AccountingLedger
     parts.append(str(db.session.execute(select(func.count(), func.max(A.id), func.count().filter(A.is_reversed.is_(True))).select_from(A)).one()))
+    parts.append(f"ai:{usage.budget_state()['level']}")      # only the step fine / warning / used up, not every call
     return hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest()
 
 
@@ -69,7 +71,7 @@ def last_scan():
 
 
 def tick():
-    """The scheduled job (one process at a time, see scheduler.py). Rules only when something changed; then the AI, if it is due."""
+    """The scheduled job (one process at a time, see scheduler.py). Rules only, and only when something changed: no AI."""
     limits, today = settings.load(), today_ist()
     scan, now_hash = last_scan(), data_fingerprint(today, limits)
     if scan is None or scan.input_hash != now_hash or scan.payload.get("failed"):
@@ -77,8 +79,6 @@ def tick():
     else:
         scan.checked_at = datetime.utcnow()
         db.session.commit()
-    from app.modules.finance.advisor import insight
-    insight.analyse_if_due(limits)
 
 
 def run_now():

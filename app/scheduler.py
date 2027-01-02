@@ -12,7 +12,6 @@ Where the jobs run — environment variable SCHEDULER_MODE:
 Run once, whatever the number of workers / processes (shared table
 `runtime_store`, app/utils/runtime_store.py):
     * monthly report  — one run per calendar month;
-    * DPR evening job — one run per day;
     * DPR photo sweep and cleanup — one run at a time (a lease that expires
       if the process running it dies).
 
@@ -119,31 +118,14 @@ def _single_run(app, job_name, fn, lease_seconds):
             db.session.remove()
 
 
-def _dpr_auto_generate_once(app, tz):
-    """The evening DPR draft job: once per day."""
-    from app.modules.project_mgmt.site_report import service as dpr
-
-    def run(app_):
-        _single_run(app_, "dpr_auto_generate", dpr.auto_generate_today, lease_seconds=2 * 3600)
-
-    day = datetime.now(ZoneInfo(tz)).strftime("%Y-%m-%d")
-    _run_once_per_period(app, "dpr_auto_generate", day, run, keep_seconds=3 * 86400)
-
-
-def _add_dpr_jobs(scheduler, app, tz):
-    """Daily Progress Report: retry photos waiting for AI; write drafts every evening."""
+def _add_dpr_jobs(scheduler, app):
+    """Daily Progress Report: go on with photos somebody asked the AI to read. Reports are written only on request."""
     from app.modules.project_mgmt.site_report import service as dpr
 
     scheduler.add_job(
         func=_single_run, args=[app, "dpr_photo_sweep", dpr.sweep_pending, 30 * 60],
         trigger="interval", minutes=5, id="dpr_photo_sweep", replace_existing=True,
         max_instances=1, coalesce=True,
-    )
-    hour = int(os.getenv("DPR_AUTO_HOUR") or 19)
-    scheduler.add_job(
-        func=_dpr_auto_generate_once, args=[app, tz],
-        trigger=CronTrigger(hour=hour, minute=0, timezone=tz), id="dpr_auto_generate",
-        replace_existing=True, max_instances=1, coalesce=True,
     )
 
 
@@ -312,7 +294,7 @@ def _bank_statement_auto_fetch():
 
 
 def _finance_advisor_tick():
-    """Financial Advisor: rules when the finance tables changed, AI advice when it is due."""
+    """Financial Advisor: the rules, when the finance tables changed. No AI."""
     from app.modules.finance.advisor import engine
     engine.tick()
 
@@ -339,7 +321,7 @@ def _add_bank_api_jobs(scheduler, app):
             func=_single_run, args=[app, "bank_statement_auto_fetch", _bank_statement_auto_fetch, 30 * 60],
             trigger="interval", hours=1, id="bank_statement_auto_fetch", replace_existing=True,
             max_instances=1, coalesce=True,
-        )
+        ) #BANK NOT HELD
 
 
 def _purge_runtime_store():
@@ -379,7 +361,7 @@ def init_scheduler(app, force=False):
             max_instances=1,
             coalesce=True,
         )
-        _add_dpr_jobs(scheduler, app, tz)
+        _add_dpr_jobs(scheduler, app)
         _add_perf_score_job(scheduler, app, tz)
         _add_mis_snapshot_job(scheduler, app, tz)
         _add_mis_clock_job(scheduler, app)
@@ -401,4 +383,4 @@ def init_scheduler(app, force=False):
             "Scheduler started (pid %s) — monthly report on day=%s at %s:00 (%s)",
             os.getpid(), day, hour, tz,
         )
-        return scheduler
+        return scheduler  #ADDED BY ROHAN ( BEFORE IT'S AI SCHEDULING)

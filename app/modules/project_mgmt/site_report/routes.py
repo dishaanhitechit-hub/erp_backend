@@ -56,6 +56,14 @@ def api_reanalyse_photo(photo_id):
     return svc.reanalyse_photo(photo_id, _user())
 
 
+@dpr_bp.route("/photos/read", methods=["POST"])
+@login_required
+def api_read_photos():
+    """{projectCode, date}: the AI reads the photos of the day that it has not read. Uploading alone never starts it."""
+    data = request.get_json(silent=True) or {}
+    return svc.read_day_photos(data.get("projectCode"), svc._parse_day(data.get("date")), _user())
+
+
 # ── Days & reports ─────────────────────────────────────────────────
 
 @dpr_bp.route("/list", methods=["GET"])

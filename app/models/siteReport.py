@@ -87,7 +87,7 @@ class DailyProgressReport(db.Model):
     highlight_photo_ids = db.Column(db.JSON)
 
     generated_at = db.Column(db.DateTime)
-    generated_by = db.Column(db.String(20))   # auto | manual
+    generated_by = db.Column(db.String(20))   # manual | auto (older reports, written every evening until Jan 2027)
     ai_model = db.Column(db.String(60))
     edited = db.Column(db.Boolean, default=False)
     remarks = db.Column(db.Text)              # engineer's own notes

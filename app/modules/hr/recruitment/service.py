@@ -677,8 +677,34 @@ def fill_from_cv(candidate, parsed):
     return filled
 
 
+def read_candidate_cv(candidate_id):
+    """"Read with AI": the stored CV of a candidate, for profile fields that are still blank."""
+    import os
+    from app.cloudinary_uploader import local_path_from_url
+    from .cv_reader import read_cv, CvError
+
+    candidate = Candidate.query.get(candidate_id)
+    if not candidate:
+        return res("Candidate not found", {}, 404)
+    path = local_path_from_url(candidate.resume_url) if candidate.resume_url else None
+    if not path or not os.path.isfile(path):
+        return res("The CV file was not found on the server. Please upload it again.", {}, 404)
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        parsed = read_cv(data, os.path.basename(path), candidate.job_opening, use_ai=True)
+    except CvError as e:
+        return res(str(e), {}, 400)
+    if parsed["method"] != "ai":
+        return res(parsed["warning"], {}, 503)
+    candidate = Candidate.query.get(candidate_id)
+    filled = fill_from_cv(candidate, parsed)
+    db.session.commit()
+    return res("CV read", {"candidate": candidate.to_dict(), "filled": filled, "method": "ai", "warning": parsed["warning"]})
+
+
 def update_candidate_cv(candidate_id, file):
-    """Attach / replace the CV of a candidate and fill profile fields that are still blank."""
+    """Attach / replace the CV of a candidate and fill profile fields that are still blank (without AI)."""
     from app.cloudinary_uploader import upload_file_to_bunny
     from .cv_reader import read_cv, CvError
 
@@ -704,8 +730,9 @@ def update_candidate_cv(candidate_id, file):
                               "method": parsed["method"], "warning": parsed["warning"]})
 
 
-def parse_cv_upload(file, job_opening_id=None):
-    """Upload a CV for a new candidate: store it and read the form fields from it."""
+def parse_cv_upload(file, job_opening_id=None, use_ai=False, resume_url=None):
+    """Upload a CV for a new candidate: store it and read the form fields from it.
+    use_ai: "Read with AI" was pressed; the file comes again with the address it is stored at already."""
     from app.cloudinary_uploader import upload_file_to_bunny
     from .cv_reader import read_cv, CvError
 
@@ -714,13 +741,15 @@ def parse_cv_upload(file, job_opening_id=None):
     data = file.read()
     job = JobOpening.query.get(job_opening_id) if job_opening_id else None
     try:
-        parsed = read_cv(data, file.filename, job)
+        parsed = read_cv(data, file.filename, job, use_ai)
     except CvError as e:
         return res(str(e), {}, 400)
 
-    file.stream.seek(0)
-    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
-    url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{int(time.time())}_{suffix}")
+    url = resume_url if use_ai else None
+    if not url:
+        file.stream.seek(0)
+        suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+        url = upload_file_to_bunny(file, "hr", "recruitment/cv", f"cv_{int(time.time())}_{suffix}")
     warning = parsed["warning"]
     if not url:
         # still give the read fields back — the CV can be attached later from the candidate
