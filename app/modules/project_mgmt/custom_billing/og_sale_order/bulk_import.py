@@ -33,7 +33,7 @@ from app.extensions import db
 from app.response import res
 from app.models.ogSaleOrder import OgSaleOrderMaster, OgSaleOrderItem, OgSaleOrderBoqItem
 from app.models.project import Project
-from app.models.vendor import Vendor
+from app.models.vendor import Vendor, VendorProject
 from app.modules.work_flow import is_creator
 
 _MODULE = "sale_order"
@@ -129,6 +129,14 @@ def _debtor_map():
     }
 
 
+def _linked_ids(project):
+    """Ids of the ledgers linked to this project in the master (Linked Projects)."""
+    return {
+        r[0] for r in db.session.query(VendorProject.vendor_id)
+        .filter(VendorProject.project_id == project.id).all()
+    }
+
+
 def _validate_item(raw):
     r = {
         "rowNo":           raw.get("rowNo"),
@@ -183,6 +191,7 @@ def _validate_item(raw):
 
 def _validate(orders_raw, items_raw, project):
     debtors = _debtor_map()
+    linked = _linked_ids(project)
 
     # items grouped by ref (file order kept)
     items_by_ref = {}
@@ -284,6 +293,9 @@ def _validate(orders_raw, items_raw, project):
                 o["debtorCode"], o["debtorId"], o["debtorName"] = v.ledger_code, v.id, v.ledger_name
                 if (v.status or "Active") != "Active":
                     o["warnings"].append(f"Debtor {v.ledger_code} is marked {v.status}")
+                if v.id not in linked:
+                    o["warnings"].append(
+                        f"Debtor {v.ledger_code} is not linked to project {project.project_code}")
 
         # items: the first order with a ref takes them (duplicates are errors anyway)
         items = [] if ref.upper() in seen_refs else items_by_ref.get(ref.upper(), [])
@@ -376,12 +388,14 @@ def _precheck(data, user_id, need_rows=True):
 
 def get_bulk_sale_order_reference(data, user_id):
     try:
-        _, _, _, err = _precheck(data, user_id, need_rows=False)
+        project, _, _, err = _precheck(data, user_id, need_rows=False)
         if err:
             return err
+        linked = _linked_ids(project)
         debtors = sorted(
             ({"code": v.ledger_code, "name": v.ledger_name, "gstin": v.gstin, "status": v.status}
-             for v in _debtor_map().values()),
+             for v in _debtor_map().values()
+             if v.id in linked and (v.status or "Active") == "Active"),
             key=lambda d: (d["name"] or "").lower(),
         )
         return res("Reference data fetched", {"debtors": debtors}, 200)
