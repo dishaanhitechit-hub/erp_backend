@@ -189,7 +189,7 @@ class OgSaleOrderAmendment(db.Model):
 
     __tablename__ = "og_sale_order_amendment"
     __table_args__ = (
-        db.UniqueConstraint("og_sale_order_id", "amendment_seq", name="uq_og_so_amendment_seq"),
+        db.UniqueConstraint("og_sale_order_id", "amendment_seq", "revision_no", name="uq_og_so_amendment_seq"),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -199,6 +199,11 @@ class OgSaleOrderAmendment(db.Model):
     )
     amendment_seq  = db.Column(db.Integer, nullable=False)          # 1, 2, 3 … per order
     amendment_no   = db.Column(db.String(60), nullable=False)       # e.g. OSO001/AMD-1
+    # An edit of an approved amendment: same number, its items are changes to the order as it is now.
+    # Once approved it is merged into that amendment (status "Merged") and stays as history.
+    revises_id     = db.Column(db.Integer, db.ForeignKey("og_sale_order_amendment.id", ondelete="CASCADE"),
+                               nullable=True, index=True)
+    revision_no    = db.Column(db.Integer, nullable=False, default=0, server_default="0")   # 0 = not an edit
     amendment_date = db.Column(db.Date, nullable=False)
     reason         = db.Column(db.Text, nullable=False)
     customer_ref   = db.Column(db.String(100), nullable=True)       # client's amendment letter / PO rev no
@@ -237,7 +242,7 @@ class OgSaleOrderAmendment(db.Model):
     og_sale_order = db.relationship(
         "OgSaleOrderMaster",
         backref=db.backref("amendments", cascade="all,delete-orphan", passive_deletes=True,
-                           order_by="OgSaleOrderAmendment.amendment_seq"),
+                           order_by="[OgSaleOrderAmendment.amendment_seq, OgSaleOrderAmendment.revision_no]"),
     )
     items = db.relationship(
         "OgSaleOrderAmendmentItem", backref="amendment",
@@ -247,6 +252,7 @@ class OgSaleOrderAmendment(db.Model):
     submitter = db.relationship("User", foreign_keys=[submitted_by])
     approver  = db.relationship("User", foreign_keys=[approved_by])
     rejector  = db.relationship("User", foreign_keys=[rejected_by])
+    revises   = db.relationship("OgSaleOrderAmendment", remote_side=[id], foreign_keys=[revises_id])
 
 
 class OgSaleOrderAmendmentItem(db.Model):

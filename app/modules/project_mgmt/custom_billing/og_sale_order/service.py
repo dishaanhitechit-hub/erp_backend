@@ -262,7 +262,7 @@ def _build_detail_payload(og_so):
             {"id": a.id, "label": f"AMD-{a.amendment_seq}", "amendmentNo": a.amendment_no,
              "workflowStatus": a.workflow_status, "totalAmount": float(a.total_amount or 0),
              "amendmentDate": _fmt_date(a.amendment_date)}
-            for a in og_so.amendments
+            for a in og_so.amendments if not a.revises_id
         ],
         "amendmentCount":   sum(1 for a in og_so.amendments if a.workflow_status == "Approved"),
     }

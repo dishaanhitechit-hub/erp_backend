@@ -91,6 +91,13 @@ def amendment_edit(amd_id):
     return edit_amendment(amd_id, request.form, request.files, get_jwt_identity())
 
 
+@og_sale_order_bp.route("/amendment/revise/<int:amd_id>", methods=["POST"])
+@jwt_required()
+def amendment_revise(amd_id):
+    from .amendment import revise_amendment
+    return revise_amendment(amd_id, request.form, request.files, get_jwt_identity())
+
+
 @og_sale_order_bp.route("/amendment/<int:amd_id>", methods=["DELETE"])
 @jwt_required()
 def amendment_delete(amd_id):
